@@ -3,6 +3,10 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.21
+
+- Fixed a startup error when opening an existing Feeder library after updating to 0.5.20. Feeder now upgrades the database so your saved updates and skills load again.
+
 ## 0.5.20
 
 - **Choose which skills agents can use.** Shared Skills shows what Feeder makes available over MCP. Installed on This Mac keeps the full imported inventory. Claude's synced bundles and known built-in skill folders stay installed-only by default. Share a skill or stop sharing it from its detail page without moving the source files.

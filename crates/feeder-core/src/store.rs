@@ -300,7 +300,7 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 impl Store {
     pub fn open_default() -> Result<Store> {
@@ -1829,6 +1829,30 @@ mod tests {
         std::thread::sleep(Duration::from_millis(5));
         s.post(a.id, note("second")).unwrap();
         assert!(s.projects().unwrap()[0].unseen());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn upgrades_version_seven_stores_with_existing_skills_and_updates() {
+        let (store, dir) = temp_store("skill-sharing-upgrade");
+        let project = store.project_named("Upgrade fixture", None).unwrap();
+        store.post(project.id, note("Saved update")).unwrap();
+        let draft = crate::skills::SkillDraft::new("upgrade-check", "Upgrade fixture.", "Preserve this skill body.");
+        let skill = store.create_skill(&draft).unwrap();
+        store.connection().execute_batch("DROP TABLE skill_sharing; PRAGMA user_version = 7;").unwrap();
+        drop(store);
+
+        let store = Store::open(&dir).unwrap();
+        let upgraded = store.skills().unwrap();
+        assert_eq!(upgraded, [skill]);
+        assert_eq!(store.timeline(10).unwrap()[0].body, "Saved update");
+        let content = store.read_skill_file("upgrade-check", crate::skills::SKILL_FILE).unwrap();
+        assert!(String::from_utf8(content.bytes).unwrap().contains("Preserve this skill body."));
+        store.set_skill_shared("upgrade-check", false).unwrap();
+        drop(store);
+
+        let store = Store::open(&dir).unwrap();
+        assert!(!store.skill("upgrade-check").unwrap().unwrap().is_shared());
         std::fs::remove_dir_all(dir).ok();
     }
 
