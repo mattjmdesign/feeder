@@ -143,18 +143,27 @@ searched for, what came back, and which skills they loaded. The log stays on thi
 #### Pruning skills
 
 A skill's page lists every place it's installed: Feeder, plus each agent folder that has a copy or
-a link, and which other tools read that folder. Disable turns a skill off everywhere after a review
-that says exactly what changes. Copies move to Feeder's saved copies, links are removed, and later
-imports skip it, so reinstalling with another tool doesn't bring it back. Disable Package does the
-same for a whole package. Skills → Disabled lists them with Restore, which puts everything back
-where it was, and Delete, which removes the saved files for good.
+a link, and which other tools read that folder. Two actions sit on every skill and package, each
+behind a review that says exactly what changes:
+
+- **Disable** turns it off everywhere but keeps the files. Copies move to Feeder's saved copies
+  and links are removed. Restore puts everything back where it was.
+- **Delete** removes it from Feeder and every agent folder for good, and drops its entry from the
+  `skills` CLI lock file. Links into folders outside the agent folders, such as your own checkout,
+  are removed but the folder they point to is kept. Deleting a package also keeps every skill from
+  that repository out of later imports, so a package you don't want never comes back.
+
+Skills → Removed lists disabled skills (Restore, Delete) and deleted skills and packages
+(Allow Again). Imports skip anything there, so reinstalling with another tool doesn't bring it back.
 
 ```sh
 feeder skills where vercel-deploy
 feeder skills disable vercel-deploy            # shows what would change
 feeder skills disable vercel-deploy --yes
-feeder skills disabled
 feeder skills restore vercel-deploy
+feeder skills delete --package anthropics/skills --yes
+feeder skills blocked
+feeder skills allow anthropics/skills --package
 ```
 
 Review with Curator on the Skills tab asks Curator to look over your skills. It can list them with

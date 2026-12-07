@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use feeder_core::skills::{
-    DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion, package_rank,
-    parse_frontmatter, read_file, read_tree, skill_package,
+    DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillBlock, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion,
+    package_rank, parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
 use rune_kit::{PaneState, TreeModel};
@@ -110,14 +110,22 @@ pub enum SkillShelf {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SkillReview {
+    pub action: ReviewAction,
     pub names: Vec<String>,
     pub package: Option<String>,
+    pub repo: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewAction {
+    Disable,
+    Delete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SceneReview {
-    Skill,
-    Package(String),
+    Skill(ReviewAction),
+    Package(String, ReviewAction),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,6 +197,7 @@ pub struct Skills {
     pub activity_summary: SkillActivitySummary,
     pub installs: BTreeMap<String, Vec<SkillInstall>>,
     pub disabled: Vec<DisabledSkill>,
+    pub blocks: Vec<SkillBlock>,
     pub review: Option<SkillReview>,
     pub confirm_delete: Option<String>,
     pub suggestion: Option<SkillSuggestion>,
@@ -225,6 +234,7 @@ impl Default for Skills {
             activity_summary: SkillActivitySummary::default(),
             installs: BTreeMap::new(),
             disabled: Vec::new(),
+            blocks: Vec::new(),
             review: None,
             confirm_delete: None,
             suggestion: None,
@@ -296,17 +306,18 @@ impl Skills {
         self.installs.get(name).map_or(&[], Vec::as_slice)
     }
 
-    pub fn review_skill(&mut self, name: &str) {
-        self.review = Some(SkillReview { names: vec![name.to_string()], package: None });
+    pub fn review_skill(&mut self, name: &str, action: ReviewAction) {
+        self.review = Some(SkillReview { action, names: vec![name.to_string()], package: None, repo: None });
     }
 
-    pub fn review_package(&mut self, id: &str) {
+    pub fn review_package(&mut self, id: &str, action: ReviewAction) {
         let Some(source) = self.source_by_id(id) else { return };
         let names: Vec<String> = source.members.iter().filter(|name| self.skill(name).is_some()).cloned().collect();
         if names.is_empty() {
             return;
         }
-        self.review = Some(SkillReview { names, package: Some(source.label.clone()) });
+        let repo = id.strip_prefix("repo:").map(str::to_string);
+        self.review = Some(SkillReview { action, names, package: Some(source.label.clone()), repo });
     }
 
     pub fn reviewing_skill(&self, name: &str) -> bool {
@@ -355,8 +366,9 @@ impl Skills {
         self.scene_candidates.clear();
         if let Some(name) = chosen {
             self.open = Some(name.clone());
-            if self.scene_review.take() == Some(SceneReview::Skill) {
-                self.review_skill(&name);
+            if let Some(SceneReview::Skill(action)) = self.scene_review {
+                self.scene_review = None;
+                self.review_skill(&name, action);
             }
             if self.active_file != SKILL_FILE {
                 let root = self.skill_root();
@@ -369,18 +381,18 @@ impl Skills {
     }
 
     pub fn set_scene_review(&mut self, review: SceneReview) {
-        if let SceneReview::Package(id) = &review {
+        if let SceneReview::Package(id, _) = &review {
             self.shelf = SkillShelf::Source(id.clone());
         }
         self.scene_review = Some(review);
     }
 
     fn resolve_scene_review(&mut self) {
-        if let Some(SceneReview::Package(id)) = self.scene_review.clone()
+        if let Some(SceneReview::Package(id, action)) = self.scene_review.clone()
             && self.source_by_id(&id).is_some()
         {
             self.scene_review = None;
-            self.review_package(&id);
+            self.review_package(&id, action);
         }
     }
 
@@ -1696,7 +1708,7 @@ mod tests {
         let mut skills = Skills::default();
         skills.set_skills(vec![sample_skill("coss", "", None, None)], None);
         skills.open_skill("coss", None);
-        skills.review_skill("coss");
+        skills.review_skill("coss", ReviewAction::Delete);
         assert!(skills.reviewing_skill("coss"));
         assert!(skills.escape(None));
         assert!(skills.review.is_none());

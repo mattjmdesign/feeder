@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
-use feeder_core::skills::{DisabledSkill, SkillEvent, SkillInstall, SkillSuggestion};
+use feeder_core::skills::{BlockKind, DisabledSkill, SkillBlock, SkillEvent, SkillInstall, SkillSuggestion};
 use feeder_core::{
     Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter, ProjectSummary,
     Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
@@ -49,7 +49,9 @@ enum Msg {
 pub enum SkillOp {
     Disable(Vec<String>),
     Restore(String),
-    Delete(String),
+    Delete(Vec<String>),
+    DeletePackage { repo: String, names: Vec<String> },
+    Allow(BlockKind, String),
     ApplySuggestion { id: i64, names: Vec<String> },
     DismissSuggestion(i64),
 }
@@ -160,6 +162,7 @@ struct Loaded {
     skill_activity: Vec<SkillEvent>,
     disabled_skills: Vec<DisabledSkill>,
     skill_suggestion: Option<SkillSuggestion>,
+    skill_blocks: Vec<SkillBlock>,
     gardener: GardenerView,
 }
 
@@ -180,6 +183,7 @@ pub struct Snapshot {
     pub skill_installs: Option<SkillInstalls>,
     pub disabled_skills: Option<Vec<DisabledSkill>>,
     pub skill_suggestion: Option<Option<SkillSuggestion>>,
+    pub skill_blocks: Option<Vec<SkillBlock>>,
     pub skills_notice: Option<SkillNotice>,
     pub gardener: Option<GardenerView>,
     pub agent_apps: Vec<(String, PathBuf)>,
@@ -421,6 +425,7 @@ impl Watcher {
                     let skill_activity = s.skill_events(SKILL_ACTIVITY_SHOWN)?;
                     let disabled_skills = s.disabled_skills()?;
                     let skill_suggestion = s.pending_skill_suggestion()?;
+                    let skill_blocks = s.skill_blocks()?;
                     Ok(Loaded {
                         projects,
                         feed,
@@ -433,6 +438,7 @@ impl Watcher {
                         skill_activity,
                         disabled_skills,
                         skill_suggestion,
+                        skill_blocks,
                         gardener,
                     })
                 });
@@ -479,6 +485,7 @@ impl Watcher {
                             skill_installs,
                             disabled_skills: Some(loaded.disabled_skills),
                             skill_suggestion: Some(loaded.skill_suggestion),
+                            skill_blocks: Some(loaded.skill_blocks),
                             skills_notice,
                             gardener: Some(loaded.gardener),
                             agent_apps,
@@ -624,6 +631,9 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             if snapshot.skill_suggestion.is_none() {
                 snapshot.skill_suggestion = prev.skill_suggestion;
             }
+            if snapshot.skill_blocks.is_none() {
+                snapshot.skill_blocks = prev.skill_blocks;
+            }
             if snapshot.skills_notice.is_none() {
                 snapshot.skills_notice = prev.skills_notice;
             }
@@ -655,7 +665,7 @@ fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
                 [one] => format!("Disabled {}", one.name),
                 many => format!("Disabled {} skills", many.len()),
             };
-            Ok(SkillNotice { title, description: "New agent sessions won't get it. Restore it from Disabled.".into() })
+            Ok(SkillNotice { title, description: "New agent sessions won't get it. Restore it from Removed.".into() })
         }
         SkillOp::ApplySuggestion { id, names } => {
             let disabled =
@@ -666,7 +676,7 @@ fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
                 [one] => format!("Disabled {}", one.name),
                 many => format!("Disabled {} skills", many.len()),
             };
-            Ok(SkillNotice { title, description: "Restore any of them from Disabled.".into() })
+            Ok(SkillNotice { title, description: "Restore any of them from Removed.".into() })
         }
         SkillOp::DismissSuggestion(id) => {
             s.resolve_skill_suggestion(*id, false).map_err(|e| e.to_string())?;
@@ -676,11 +686,29 @@ fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
             s.restore_skill(name).map_err(|e| format!("Couldn't restore: {e}"))?;
             Ok(SkillNotice { title: format!("Restored {name}"), description: "It's back where it was for every tool.".into() })
         }
-        SkillOp::Delete(name) => {
-            s.delete_disabled_skill(name).map_err(|e| format!("Couldn't delete: {e}"))?;
-            Ok(SkillNotice { title: format!("Deleted {name}"), description: "Its saved files are gone.".into() })
+        SkillOp::Delete(names) => {
+            let deleted = s.delete_skills(names).map_err(|e| format!("Couldn't delete: {e}"))?;
+            Ok(deleted_notice(&deleted))
+        }
+        SkillOp::DeletePackage { repo, names } => {
+            let deleted = s.delete_package(repo, names).map_err(|e| format!("Couldn't delete: {e}"))?;
+            let mut notice = deleted_notice(&deleted);
+            notice.description = format!("Feeder won't import anything from {repo} again unless you allow it under Removed.");
+            Ok(notice)
+        }
+        SkillOp::Allow(kind, value) => {
+            s.allow_skill_again(*kind, value).map_err(|e| format!("Couldn't allow it: {e}"))?;
+            Ok(SkillNotice { title: format!("{value} allowed"), description: "Sync Skills to bring it in again.".into() })
         }
     }
+}
+
+fn deleted_notice(deleted: &[String]) -> SkillNotice {
+    let title = match deleted {
+        [one] => format!("Deleted {one}"),
+        many => format!("Deleted {} skills", many.len()),
+    };
+    SkillNotice { title, description: "Removed from Feeder and every tool. Feeder won't import it again.".into() }
 }
 
 fn run_skills_sync(s: &Store) -> feeder_core::Result<String> {

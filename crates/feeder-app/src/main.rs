@@ -1339,6 +1339,9 @@ impl State {
         if let Some(disabled) = snap.disabled_skills {
             self.skills.disabled = disabled;
         }
+        if let Some(blocks) = snap.skill_blocks {
+            self.skills.blocks = blocks;
+        }
         if let Some(suggestion) = snap.skill_suggestion {
             self.skills.set_suggestion(suggestion);
         }

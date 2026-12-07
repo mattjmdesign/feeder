@@ -1,4 +1,5 @@
 mod activity;
+mod delete;
 mod disable;
 mod files;
 mod frontmatter;
@@ -14,6 +15,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value};
 
 pub use activity::{NewSkillEvent, SkillActivitySummary, SkillEvent, SkillEventKind, SkillHost};
+pub use delete::{BlockKind, SkillBlock};
 pub use disable::{
     DisablePlan, DisabledSkill, InstallKind, Moved, SkillInstall, agents_reached, and_list, scan_skill_installs, skill_installs,
 };
@@ -114,16 +116,18 @@ pub struct ImportReport {
     pub conflicts: Vec<SkillConflict>,
     pub skipped: Vec<SkillSkip>,
     pub disabled: Vec<String>,
+    pub blocked: Vec<String>,
 }
 
 impl ImportReport {
-    fn merge(&mut self, other: ImportReport) {
+    pub(crate) fn merge(&mut self, other: ImportReport) {
         self.imported.extend(other.imported);
         self.updated.extend(other.updated);
         self.unchanged.extend(other.unchanged);
         self.conflicts.extend(other.conflicts);
         self.skipped.extend(other.skipped);
         self.disabled.extend(other.disabled);
+        self.blocked.extend(other.blocked);
     }
 
     pub fn changed(&self) -> usize {
@@ -214,6 +218,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     crate::ensure_column(conn, "skills", "source_repo", "TEXT")?;
     activity::migrate(conn)?;
     disable::migrate(conn)?;
+    delete::migrate(conn)?;
     suggest::migrate(conn)
 }
 
@@ -261,15 +266,17 @@ impl Store {
         let mut report = ImportReport::default();
         let roots = default_skill_roots();
         let disabled = self.disabled_names()?;
+        let blocks = self.blocks()?;
         for dir in
             discover(root)?.into_iter().filter(|dir| !is_skipped(dir, skip) && (!skip_managed || !dir.join(MANAGED_MARKER).is_file()))
         {
-            match self.import_one(&dir, force, &roots, &disabled) {
+            match self.import_one(&dir, force, &roots, &disabled, &blocks) {
                 Ok(ImportOutcome::New(name)) => report.imported.push(name),
                 Ok(ImportOutcome::Updated(name)) => report.updated.push(name),
                 Ok(ImportOutcome::Unchanged(name)) => report.unchanged.push(name),
                 Ok(ImportOutcome::Conflict(conflict)) => report.conflicts.push(conflict),
                 Ok(ImportOutcome::Disabled(name)) => report.disabled.push(name),
+                Ok(ImportOutcome::Blocked(name)) => report.blocked.push(name),
                 Err(Error::Invalid(reason) | Error::NotFound(reason)) => {
                     report.skipped.push(SkillSkip { name: dir.display().to_string(), reason });
                 }
@@ -291,10 +298,20 @@ impl Store {
         Ok(report)
     }
 
-    fn import_one(&self, dir: &Path, force: bool, roots: &[SkillRoot], disabled: &HashSet<String>) -> Result<ImportOutcome> {
+    fn import_one(
+        &self,
+        dir: &Path,
+        force: bool,
+        roots: &[SkillRoot],
+        disabled: &HashSet<String>,
+        blocks: &delete::Blocks,
+    ) -> Result<ImportOutcome> {
         let parsed = frontmatter::parse(&std::fs::read_to_string(dir.join(SKILL_FILE))?)?;
         if disabled.contains(&parsed.name) {
             return Ok(ImportOutcome::Disabled(parsed.name));
+        }
+        if blocks.excludes(&parsed.name, dir, roots) {
+            return Ok(ImportOutcome::Blocked(parsed.name));
         }
         let tree = read_tree(dir)?;
         if !tree.files.iter().any(|file| file.path == SKILL_FILE) {
@@ -533,6 +550,7 @@ enum ImportOutcome {
     Unchanged(String),
     Conflict(SkillConflict),
     Disabled(String),
+    Blocked(String),
 }
 
 fn insert_files(conn: &Connection, skill_id: i64, files: &[SkillFile]) -> Result<()> {

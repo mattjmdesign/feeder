@@ -23,13 +23,13 @@ fn skills_detail_demo(s: &mut State, file: Option<&str>) {
 }
 
 fn skills_review_demo(s: &mut State) {
-    s.skills.set_scene_review(crate::skills::SceneReview::Skill);
+    s.skills.set_scene_review(crate::skills::SceneReview::Skill(crate::skills::ReviewAction::Delete));
     skills_detail_demo(s, None);
 }
 
 fn skills_package_review_demo(s: &mut State) {
     s.nav.tab = Tab::Skills;
-    s.skills.set_scene_review(crate::skills::SceneReview::Package("repo:example/coss-ui".into()));
+    s.skills.set_scene_review(crate::skills::SceneReview::Package("repo:example/coss-ui".into(), crate::skills::ReviewAction::Delete));
 }
 
 fn skills_disabled_demo(s: &mut State) {

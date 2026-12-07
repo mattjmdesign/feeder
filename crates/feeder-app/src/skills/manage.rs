@@ -1,9 +1,9 @@
 use feeder_core::ago;
-use feeder_core::skills::{DisabledSkill, InstallKind, Moved, SkillInstall, agents_reached, and_list};
+use feeder_core::skills::{BlockKind, DisabledSkill, InstallKind, Moved, SkillBlock, SkillInstall, agents_reached, and_list};
 use rune::{El, Icon, col, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Kit};
 
-use super::{INDEX_MAX_W, SkillReview, SkillShelf};
+use super::{INDEX_MAX_W, ReviewAction, SkillReview, SkillShelf};
 use crate::State;
 use crate::style::{self, Palette, home_relative};
 use crate::watch::SkillOp;
@@ -19,21 +19,27 @@ const CURATOR_PROMPT: &str = "Look over my skills and suggest which ones to disa
 const FEEDER_REACH: &str = "Served to every agent connected to Feeder";
 
 impl State {
-    pub fn skills_review_skill(&mut self, name: &str) {
-        self.skills.review_skill(name);
+    pub fn skills_review_skill(&mut self, name: &str, action: ReviewAction) {
+        self.skills.review_skill(name, action);
     }
 
-    pub fn skills_review_package(&mut self, id: &str) {
-        self.skills.review_package(id);
+    pub fn skills_review_package(&mut self, id: &str, action: ReviewAction) {
+        self.skills.review_package(id, action);
     }
 
     pub fn skills_cancel_review(&mut self) {
         self.skills.review = None;
     }
 
-    pub fn skills_disable(&mut self, review: &SkillReview) {
+    pub fn skills_apply_review(&mut self, review: &SkillReview) {
         let Some(watcher) = &self.watcher else { return };
-        watcher.skills(SkillOp::Disable(review.names.clone()));
+        let names = review.names.clone();
+        let op = match (review.action, &review.repo) {
+            (ReviewAction::Disable, _) => SkillOp::Disable(names),
+            (ReviewAction::Delete, Some(repo)) => SkillOp::DeletePackage { repo: repo.clone(), names },
+            (ReviewAction::Delete, None) => SkillOp::Delete(names),
+        };
+        watcher.skills(op);
         let leaving_package = review.package.is_some() && matches!(self.skills.shelf, SkillShelf::Source(_));
         let next = if leaving_package { SkillShelf::All } else { self.skills.shelf.clone() };
         self.skills.set_shelf(next);
@@ -72,29 +78,47 @@ impl State {
     pub fn skills_delete_disabled(&mut self, name: &str) {
         self.skills.confirm_delete = None;
         if let Some(watcher) = &self.watcher {
-            watcher.skills(SkillOp::Delete(name.to_string()));
+            watcher.skills(SkillOp::Delete(vec![name.to_string()]));
+        }
+    }
+
+    pub fn skills_allow(&mut self, kind: BlockKind, value: &str) {
+        self.skills.blocks.retain(|block| !(block.kind == kind && block.value == value));
+        if let Some(watcher) = &self.watcher {
+            watcher.skills(SkillOp::Allow(kind, value.to_string()));
         }
     }
 }
 
-pub(super) fn disable_button(name: &str, k: &Kit) -> El {
-    let name = name.to_string();
-    Button::new("Disable")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State| s.skills_review_skill(&name))
-        .build(k)
-        .key("skill-detail-disable")
+pub(super) fn skill_buttons(name: &str, k: &Kit) -> [El; 2] {
+    [ReviewAction::Disable, ReviewAction::Delete].map(|action| {
+        let name = name.to_string();
+        Button::new(action_word(action))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.skills_review_skill(&name, action))
+            .build(k)
+            .key(format!("skill-detail-{}", action_word(action).to_lowercase()))
+    })
 }
 
-pub(super) fn disable_package_button(source_id: &str, k: &Kit) -> El {
-    let id = source_id.to_string();
-    Button::new("Disable Package")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(move |s: &mut State| s.skills_review_package(&id))
-        .build(k)
-        .key("skills-disable-package")
+pub(super) fn package_buttons(source_id: &str, k: &Kit) -> [El; 2] {
+    [ReviewAction::Disable, ReviewAction::Delete].map(|action| {
+        let id = source_id.to_string();
+        Button::new(format!("{} Package", action_word(action)))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| s.skills_review_package(&id, action))
+            .build(k)
+            .key(format!("skills-{}-package", action_word(action).to_lowercase()))
+    })
+}
+
+fn action_word(action: ReviewAction) -> &'static str {
+    match action {
+        ReviewAction::Disable => "Disable",
+        ReviewAction::Delete => "Delete",
+    }
 }
 
 pub(super) fn curator_button(k: &Kit) -> El {
@@ -162,7 +186,7 @@ pub(super) fn suggestion_card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
         section
             .child(list)
             .child(
-                text("Untick any you want to keep. Feeder saves the files, so you can restore them from Disabled.")
+                text("Untick any you want to keep. Feeder saves the files, so you can restore them from Removed.")
                     .font(style::META)
                     .color(p.text_3)
                     .wrap(),
@@ -200,7 +224,10 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
         "Feeder",
         FEEDER_REACH.to_string(),
         None,
-        review.map(|_| "Feeder stops serving it and keeps a saved copy."),
+        review.map(|review| match review.action {
+            ReviewAction::Disable => "Feeder stops serving it and keeps a saved copy.",
+            ReviewAction::Delete => "Removed from Feeder.",
+        }),
         p,
     ));
     for install in installs {
@@ -208,7 +235,10 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
             install.tool,
             home_relative(&install.path),
             install_note(install),
-            review.map(|_| install.effect(installs)),
+            review.map(|review| match review.action {
+                ReviewAction::Disable => install.effect(installs),
+                ReviewAction::Delete => install.delete_effect(installs),
+            }),
             p,
         ));
     }
@@ -216,11 +246,12 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
     match review {
         Some(review) => {
             let tools = agents_reached(installs);
+            let verb = action_word(review.action);
             section = section
-                .child(text(format!("Disable {name}?")).font(style::SECTION_TITLE).color(p.text))
-                .child(text(review_summary(&tools, 1)).font(style::BODY).color(p.text_2).wrap())
+                .child(text(format!("{verb} {name}?")).font(style::SECTION_TITLE).color(p.text))
+                .child(text(review_summary(review, &tools, 1)).font(style::BODY).color(p.text_2).wrap())
                 .child(list)
-                .child(review_actions(review, "Disable Skill".to_string(), k));
+                .child(review_actions(review, format!("{verb} Skill"), k));
         }
         None => {
             section = section.child(text("Installed in").font(style::SECTION_TITLE).color(p.text)).child(list);
@@ -246,7 +277,10 @@ pub(super) fn package_review(s: &State, review: &SkillReview, p: &Palette, k: &K
         "Feeder",
         format!("{count} {}", plural(count, "skill", "skills")),
         Some(FEEDER_REACH.to_string()),
-        Some("Feeder stops serving them and keeps saved copies."),
+        Some(match review.action {
+            ReviewAction::Disable => "Feeder stops serving them and keeps saved copies.",
+            ReviewAction::Delete => "Removed from Feeder.",
+        }),
         p,
     ));
     let owned: Vec<SkillInstall> = installs.iter().map(|install| (*install).clone()).collect();
@@ -268,37 +302,51 @@ pub(super) fn package_review(s: &State, review: &SkillReview, p: &Palette, k: &K
             counts.push(format!("{links} {}", plural(links, "link", "links")));
         }
         let targets_stay = of_tool.iter().any(|install| install.is_link() && !install.points_into(&owned));
+        let folders_effect = match review.action {
+            ReviewAction::Disable => "Folders move to Feeder's saved copies.",
+            ReviewAction::Delete => "Folders are deleted.",
+        };
         let effect = match (folders, links, targets_stay) {
-            (_, 0, _) => "Folders move to Feeder's saved copies.",
-            (0, _, true) => "Links are removed. The folders they point to stay.",
-            (0, _, false) => "Links are removed.",
-            _ => "Folders move to saved copies. Links are removed.",
+            (_, 0, _) => folders_effect.to_string(),
+            (0, _, true) => "Links are removed. The folders they point to stay.".to_string(),
+            (0, _, false) => "Links are removed.".to_string(),
+            _ => format!("{folders_effect} Links are removed."),
         };
         let note = of_tool.first().and_then(|install| install.also_read_by());
-        list = list.child(divider(p)).child(install_row(tool, counts.join(", "), note, Some(effect), p));
+        list = list.child(divider(p)).child(install_row(tool, counts.join(", "), note, Some(&effect), p));
     }
     let tools = agents_reached(installs.iter().copied());
-    let label = format!("Disable {count} {}", plural(count, "Skill", "Skills"));
+    let verb = action_word(review.action);
+    let label = format!("{verb} {count} {}", plural(count, "Skill", "Skills"));
     col()
         .key("skills-package-review")
         .w_full()
         .gap(12.0)
-        .child(text(format!("Disable everything in {package}?")).font(style::SECTION_TITLE).color(p.text))
-        .child(text(review_summary(&tools, count)).font(style::BODY).color(p.text_2).wrap())
+        .child(text(format!("{verb} everything in {package}?")).font(style::SECTION_TITLE).color(p.text))
+        .child(text(review_summary(review, &tools, count)).font(style::BODY).color(p.text_2).wrap())
         .child(list)
         .child(text(review.names.join(", ")).font(style::META).color(p.text_3).wrap())
         .child(review_actions(review, label, k))
 }
 
-fn review_summary(tools: &[&str], count: usize) -> String {
+fn review_summary(review: &SkillReview, tools: &[&str], count: usize) -> String {
     let what = if count == 1 { "this skill" } else { "these skills" };
-    let restore = if count == 1 { "it" } else { "them" };
+    let them = if count == 1 { "it" } else { "them" };
     let who = if tools.is_empty() {
         "Agents connected to Feeder".to_string()
     } else {
         format!("Agents connected to Feeder and new sessions in {}", and_list(tools))
     };
-    format!("{who} won't get {what}. Feeder keeps the files, so you can restore {restore} from Disabled.")
+    match (review.action, &review.repo) {
+        (ReviewAction::Disable, _) => format!("{who} won't get {what}. Feeder keeps the files, so you can restore {them} from Removed."),
+        (ReviewAction::Delete, Some(repo)) => format!(
+            "{who} won't get {what}. They're deleted from every place below, and Feeder won't import anything from {repo} again. This can't be undone."
+        ),
+        (ReviewAction::Delete, None) => format!(
+            "{who} won't get {what}. {} deleted from every place below, and Feeder won't import {them} again. This can't be undone.",
+            if count == 1 { "It's" } else { "They're" }
+        ),
+    }
 }
 
 fn review_actions(review: &SkillReview, label: String, k: &Kit) -> El {
@@ -310,7 +358,7 @@ fn review_actions(review: &SkillReview, label: String, k: &Kit) -> El {
             Button::new(label)
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.skills_disable(&review))
+                .on_press(move |s: &mut State| s.skills_apply_review(&review))
                 .build(k)
                 .key("skills-review-confirm"),
         )
@@ -359,26 +407,71 @@ fn install_row(tool: &str, detail: String, note: Option<String>, effect: Option<
         .child(body)
 }
 
-pub(super) fn disabled_view(s: &State, p: &Palette, k: &Kit) -> El {
+pub(super) fn removed_view(s: &State, p: &Palette, k: &Kit) -> El {
     let sk = &s.skills;
-    let page =
-        col().key("skills-disabled").w_full().max_w(INDEX_MAX_W).gap(20.0).child(text("Disabled").font(style::DISPLAY).color(p.text));
-    if sk.disabled.is_empty() {
+    let mut page =
+        col().key("skills-removed").w_full().max_w(INDEX_MAX_W).gap(20.0).child(text("Removed").font(style::DISPLAY).color(p.text));
+    if sk.disabled.is_empty() && sk.blocks.is_empty() {
         return page.child(
-            text("Skills you disable land here. Agents don't get them, and you can restore them where they were.")
+            text("Skills you disable or delete land here. Disabled ones can be restored where they were.")
                 .font(style::BODY)
                 .color(p.text_2)
                 .wrap(),
         );
     }
-    let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
-    for (index, skill) in sk.disabled.iter().enumerate() {
-        if index > 0 {
-            list = list.child(divider(p));
+    if !sk.disabled.is_empty() {
+        let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
+        for (index, skill) in sk.disabled.iter().enumerate() {
+            if index > 0 {
+                list = list.child(divider(p));
+            }
+            list = list.child(disabled_row(s, skill, p, k));
         }
-        list = list.child(disabled_row(s, skill, p, k));
+        page = page.child(col().w_full().gap(12.0).child(text("Disabled").font(style::SECTION_TITLE).color(p.text)).child(list));
     }
-    page.child(list)
+    if !sk.blocks.is_empty() {
+        let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
+        for (index, block) in sk.blocks.iter().enumerate() {
+            if index > 0 {
+                list = list.child(divider(p));
+            }
+            list = list.child(blocked_row(s, block, p, k));
+        }
+        page = page.child(col().w_full().gap(12.0).child(text("Deleted").font(style::SECTION_TITLE).color(p.text)).child(list));
+    }
+    page
+}
+
+fn blocked_row(s: &State, block: &SkillBlock, p: &Palette, k: &Kit) -> El {
+    let what = match block.kind {
+        BlockKind::Skill => "Skill, kept out of imports",
+        BlockKind::Package => "Package, every skill from it kept out of imports",
+    };
+    let kind = block.kind;
+    let value = block.value.clone();
+    row()
+        .key(format!("skills-blocked-{}-{}", kind_key(block.kind), block.value))
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(block.value.clone()).font(style::NAME).color(p.text).truncate())
+                .child(text(format!("{what} · deleted {}", ago(block.created_at, s.now))).font(style::META).color(p.text_3)),
+        )
+        .child(
+            Button::new("Allow Again")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.skills_allow(kind, &value))
+                .build(k)
+                .key(format!("skills-allow-{}", block.value)),
+        )
 }
 
 fn disabled_row(s: &State, skill: &DisabledSkill, p: &Palette, k: &Kit) -> El {
@@ -447,6 +540,13 @@ fn disabled_row(s: &State, skill: &DisabledSkill, p: &Palette, k: &Kit) -> El {
     row().key(format!("skills-disabled-row-{}", skill.name)).w_full().px(16.0).py(12.0).gap(16.0).center_y().child(info).child(actions)
 }
 
+fn kind_key(kind: BlockKind) -> &'static str {
+    match kind {
+        BlockKind::Skill => "skill",
+        BlockKind::Package => "package",
+    }
+}
+
 fn has_links_only(skill: &DisabledSkill) -> bool {
     !skill.moved.is_empty() && skill.moved.iter().all(|item| matches!(item, Moved::Link { .. }))
 }
@@ -472,11 +572,18 @@ mod tests {
     }
 
     #[test]
-    fn review_summary_says_who_loses_the_skill() {
+    fn review_summary_says_who_loses_the_skill_and_whether_it_comes_back() {
+        let review = |action, repo: Option<&str>| SkillReview { action, names: vec![], package: None, repo: repo.map(str::to_string) };
         assert_eq!(
-            review_summary(&["Claude Code", "Codex"], 1),
-            "Agents connected to Feeder and new sessions in Claude Code and Codex won't get this skill. Feeder keeps the files, so you can restore it from Disabled."
+            review_summary(&review(ReviewAction::Disable, None), &["Claude Code", "Codex"], 1),
+            "Agents connected to Feeder and new sessions in Claude Code and Codex won't get this skill. Feeder keeps the files, so you can restore it from Removed."
         );
-        assert!(review_summary(&[], 3).starts_with("Agents connected to Feeder won't get these skills."));
+        assert!(
+            review_summary(&review(ReviewAction::Disable, None), &[], 3).starts_with("Agents connected to Feeder won't get these skills.")
+        );
+        let delete = review_summary(&review(ReviewAction::Delete, None), &[], 1);
+        assert!(delete.contains("It's deleted from every place below") && delete.ends_with("This can't be undone."), "{delete}");
+        let package = review_summary(&review(ReviewAction::Delete, Some("anthropics/skills")), &[], 2);
+        assert!(package.contains("won't import anything from anthropics/skills again"), "{package}");
     }
 }

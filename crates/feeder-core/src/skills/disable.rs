@@ -34,6 +34,14 @@ impl SkillInstall {
         }
     }
 
+    pub fn delete_effect(&self, others: &[SkillInstall]) -> &'static str {
+        match &self.kind {
+            InstallKind::Folder => "The folder is deleted.",
+            InstallKind::Link(_) if self.points_into(others) => "The link is removed.",
+            InstallKind::Link(_) => "The link is removed. The folder it points to stays.",
+        }
+    }
+
     pub fn points_into(&self, others: &[SkillInstall]) -> bool {
         let Ok(target) = std::fs::canonicalize(&self.path) else { return false };
         others
@@ -232,7 +240,7 @@ impl Store {
         plans.iter().map(|plan| self.apply_disable(plan, roots)).collect()
     }
 
-    fn apply_disable(&self, plan: &DisablePlan, roots: &[SkillRoot]) -> Result<DisabledSkill> {
+    pub(super) fn apply_disable(&self, plan: &DisablePlan, roots: &[SkillRoot]) -> Result<DisabledSkill> {
         let hub = self.skill(&plan.name)?;
         let first_install = plan.installs.iter().find(|install| install.kind == InstallKind::Folder).or(plan.installs.first());
         let description = hub

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use feeder_core::skills::{DisablePlan, InstallKind, and_list};
+use feeder_core::skills::{BlockKind, DisablePlan, InstallKind, and_list};
 use feeder_core::{SkillDraft, SkillState, Store, SyncOutcome, UpdateState, ago, default_skill_roots, now_ms, terminal_text};
 use serde_json::json;
 
@@ -14,7 +14,9 @@ Each skill keeps the folder it came from, so `feeder skills check` shows upstrea
 Locally edited skills are never overwritten unless you pass `--force`.
 `feeder skills where <name>` shows every tool folder that has a copy. `feeder skills disable <name>` previews what turning
 it off changes; add `--yes` to do it. Disabled skills are saved, stay out of every tool and Feeder, and come back with
-`feeder skills restore <name>`. `feeder skills delete <name> --yes` removes a disabled skill's saved files for good.
+`feeder skills restore <name>`. `feeder skills delete <name> --yes` removes a skill from Feeder and every tool folder for
+good, and `--package owner/repo` does it for a whole package; Feeder then skips them on later imports until
+`feeder skills allow`.
 Add a hand-written skill with `feeder skills create`.
 
 Agents see skills progressively: `list_skills` gives only names and descriptions, `read_skill` loads one SKILL.md,
@@ -114,12 +116,24 @@ pub enum SkillsCmd {
     },
     #[command(about = "Put a disabled skill back where it was.")]
     Restore { name: String },
-    #[command(about = "Delete a disabled skill's saved files for good.")]
+    #[command(about = "Delete skills from Feeder and every tool folder for good, and keep them out of later imports.")]
     Delete {
-        name: String,
-        #[arg(help = "Required: confirms the deletion.")]
+        #[arg(required_unless_present = "package")]
+        names: Vec<String>,
+        #[arg(help = "Delete every skill from this package (owner/repo) and never import from it again.", long, value_name = "REPO")]
+        package: Option<String>,
+        #[arg(help = "Apply the change instead of only showing it.")]
         #[arg(long)]
         yes: bool,
+    },
+    #[command(about = "List deleted skills and packages that Feeder keeps out.")]
+    Blocked,
+    #[command(about = "Let Feeder import a deleted skill or package again.")]
+    Allow {
+        name: String,
+        #[arg(help = "NAME is a package (owner/repo) rather than a skill.")]
+        #[arg(long)]
+        package: bool,
     },
     #[command(about = "How the shared skills hub works (the same guide agents get).")]
     Guide,
@@ -146,6 +160,7 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
                         "conflicts": report.conflicts.iter().map(|c| json!({"name": c.name, "existing": c.existing, "incoming": c.incoming})).collect::<Vec<_>>(),
                         "skipped": report.skipped.iter().map(|s| json!({"name": s.name, "reason": s.reason})).collect::<Vec<_>>(),
                         "disabled": report.disabled,
+                        "blocked": report.blocked,
                     })
                 );
                 return Ok(());
@@ -177,7 +192,15 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
                     terminal_text(&report.disabled.join(", "))
                 );
             }
+            if !report.blocked.is_empty() {
+                println!(
+                    "Skipped {} you deleted: {}. See `feeder skills blocked`.",
+                    report.blocked.len(),
+                    terminal_text(&report.blocked.join(", "))
+                );
+            }
             if report.changed() == 0
+                && report.blocked.is_empty()
                 && report.unchanged.is_empty()
                 && report.skipped.is_empty()
                 && report.conflicts.is_empty()
@@ -302,12 +325,23 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
             println!("Restored {} for Feeder and every tool that had it.", terminal_text(&name));
             Ok(())
         }
-        SkillsCmd::Delete { name, yes } => {
-            if !yes {
-                return Err(format!("this deletes the saved files of disabled skill {name}; run again with --yes").into());
+        SkillsCmd::Delete { names, package, yes } => delete(store, names, package.as_deref(), yes),
+        SkillsCmd::Blocked => {
+            let blocks = store.skill_blocks()?;
+            if blocks.is_empty() {
+                println!("Nothing is blocked.");
             }
-            store.delete_disabled_skill(&name)?;
-            println!("Deleted the saved files of {}.", terminal_text(&name));
+            let now = now_ms();
+            for block in blocks {
+                let kind = if block.kind == BlockKind::Package { "package" } else { "skill" };
+                println!("{:<40} {kind:<8} deleted {}", terminal_text(&block.value), ago(block.created_at, now));
+            }
+            Ok(())
+        }
+        SkillsCmd::Allow { name, package } => {
+            let kind = if package { BlockKind::Package } else { BlockKind::Skill };
+            store.allow_skill_again(kind, &name)?;
+            println!("Feeder can import {} again. Run `feeder skills install` to bring it in.", terminal_text(&name));
             Ok(())
         }
         SkillsCmd::Guide => {
@@ -346,6 +380,50 @@ fn disable(store: &Store, names: &[String], yes: bool) -> CliResult<()> {
         println!();
     }
     println!("Nothing changed yet. Run again with --yes to disable.");
+    Ok(())
+}
+
+fn delete(store: &Store, mut names: Vec<String>, package: Option<&str>, yes: bool) -> CliResult<()> {
+    if let Some(repo) = package {
+        names.extend(store.skills()?.into_iter().filter(|skill| skill.source_repo.as_deref() == Some(repo)).map(|skill| skill.name));
+        names.sort();
+        names.dedup();
+    }
+    if yes {
+        let deleted = match package {
+            Some(repo) => store.delete_package(repo, &names)?,
+            None => store.delete_skills(&names)?,
+        };
+        for name in deleted {
+            println!("Deleted {}.", terminal_text(&name));
+        }
+        if let Some(repo) = package {
+            println!(
+                "Feeder won't import anything from {} again. Undo with `feeder skills allow {} --package`.",
+                terminal_text(repo),
+                terminal_text(repo)
+            );
+        }
+        return Ok(());
+    }
+    for plan in store.disable_plans(&names)? {
+        if plan.is_empty() && store.disabled_skill(&plan.name)?.is_none() {
+            return Err(format!("no skill `{}` is installed", plan.name).into());
+        }
+        println!("{}", terminal_text(&plan.name));
+        if plan.in_hub {
+            println!("  {:<16} removed from Feeder", "Feeder");
+        }
+        for install in &plan.installs {
+            println!("  {:<16} {}", terminal_text(install.tool), terminal_text(&install.path.display().to_string()));
+            println!("  {:<16} {}", "", install.delete_effect(&plan.installs));
+        }
+        println!();
+    }
+    if let Some(repo) = package {
+        println!("Feeder would also stop importing anything from {}.", terminal_text(repo));
+    }
+    println!("Nothing changed yet. This can't be undone; run again with --yes to delete.");
     Ok(())
 }
 
