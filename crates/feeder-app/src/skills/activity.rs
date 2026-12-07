@@ -52,8 +52,8 @@ fn stats_row(s: &State, p: &Palette) -> El {
         .gap(12.0)
         .flex_wrap()
         .child(stat_tile("Searches", summary.searches.to_string(), p))
-        .child(stat_tile("Found a match", share(summary.found), p))
-        .child(stat_tile("Led to a skill being loaded", share(summary.led_to_read), p))
+        .child(stat_tile("Returned skills", share(summary.found), p))
+        .child(stat_tile("Followed by a skill load", share(summary.led_to_read), p))
         .child(stat_tile("Typical lookup time", typical, p))
 }
 
@@ -104,7 +104,7 @@ fn host_line(host: &SkillHost) -> String {
             let skills = if host.left_out == 1 { "1 skill".to_string() } else { format!("{} skills", host.left_out) };
             format!("Recognised as {tool}. Leaves out {skills} it already loads · {visits}")
         }
-        None => format!("Not recognised, so it sees every skill · {visits}"),
+        None => format!("Unrecognized tool · sees the shared catalog · {visits}"),
     }
 }
 
@@ -146,7 +146,7 @@ fn event_body(s: &State, event: &SkillEvent, p: &Palette) -> El {
         SkillEventKind::Connect => plain(
             &match &event.detail {
                 Some(tool) => format!("Connected as {tool} · left out {} it already loads", event.left_out),
-                None => "Connected · not recognised, so it sees every skill".to_string(),
+                None => "Connected · unrecognized tool · sees the shared catalog".to_string(),
             },
             p,
         ),
@@ -177,6 +177,11 @@ fn skill_line(lead: &str, skill: &str, file: Option<&str>, p: &Palette) -> El {
 }
 
 fn results_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
+    if matches!(event.kind, SkillEventKind::Search | SkillEventKind::Suggest)
+        && let Some(name) = &event.detail
+    {
+        return plain(&format!("Already available locally · {name}"), p);
+    }
     if event.results.is_empty() {
         return row().child(
             row().h(20.0).px(7.0).center_y().radius(6.0).fill(p.amber.alpha(0.14)).child(text("No match").font(style::META).color(p.amber)),
@@ -246,7 +251,7 @@ mod tests {
         let known = SkillHost { client: "codex".into(), loads_own: Some("Codex".into()), left_out: 3, connections: 2, last_seen: 0 };
         assert_eq!(host_line(&known), "Recognised as Codex. Leaves out 3 skills it already loads · 2 connections");
         let unknown = SkillHost { client: "x".into(), connections: 1, ..SkillHost::default() };
-        assert_eq!(host_line(&unknown), "Not recognised, so it sees every skill · 1 connection");
+        assert_eq!(host_line(&unknown), "Unrecognized tool · sees the shared catalog · 1 connection");
     }
 
     #[test]
@@ -255,6 +260,6 @@ mod tests {
         assert_eq!(host_line(&one), "Recognised as Codex. Leaves out 1 skill it already loads · 4 connections");
 
         let none_seen = SkillHost { client: "cursor".into(), connections: 0, ..SkillHost::default() };
-        assert_eq!(host_line(&none_seen), "Not recognised, so it sees every skill · 0 connections");
+        assert_eq!(host_line(&none_seen), "Unrecognized tool · sees the shared catalog · 0 connections");
     }
 }

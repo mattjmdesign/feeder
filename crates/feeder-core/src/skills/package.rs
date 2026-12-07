@@ -5,6 +5,7 @@ use super::{SKILL_FILE, Skill, discover, frontmatter};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SkillPackageKind {
+    Collection,
     Repo,
     Tool,
     Local,
@@ -51,9 +52,35 @@ pub fn skill_package(skill: &Skill) -> SkillPackage {
     SkillPackage { id: format!("local:{folder}"), label: folder.to_string(), kind: SkillPackageKind::Local }
 }
 
+pub fn catalog_package(skill: &Skill) -> SkillPackage {
+    let owner = skill.source_repo.as_deref().and_then(|repo| repo.split_once('/')).map(|(owner, _)| owner);
+    let collection = if owner.is_some_and(|owner| owner.eq_ignore_ascii_case("vercel") || owner.eq_ignore_ascii_case("vercel-labs")) {
+        Some(("vercel", "Vercel"))
+    } else if skill.name == "design-engineering" || skill.name.starts_with("design-engineering-") {
+        Some(("design-engineering", "Design Engineering"))
+    } else {
+        None
+    };
+    collection.map_or_else(
+        || skill_package(skill),
+        |(id, label)| SkillPackage { id: format!("collection:{id}"), label: label.into(), kind: SkillPackageKind::Collection },
+    )
+}
+
+pub(super) fn is_host_managed(path: &Path) -> bool {
+    let components: Vec<_> = path.components().filter_map(|part| part.as_os_str().to_str()).collect();
+    let claude_synced = components
+        .windows(4)
+        .any(|parts| (parts[0] == ".claude" || parts[0].starts_with(".claude-")) && parts[1..3] == ["skills", "synced"]);
+    claude_synced
+        || components.windows(3).any(|parts| {
+            parts == [".codex", "skills", ".system"] || parts == [".codex", "plugins", "cache"] || parts == [".claude", "plugins", "cache"]
+        })
+}
+
 pub fn package_rank(kind: SkillPackageKind) -> u8 {
     match kind {
-        SkillPackageKind::Repo => 0,
+        SkillPackageKind::Repo | SkillPackageKind::Collection => 0,
         SkillPackageKind::Tool => 1,
         SkillPackageKind::Local => 2,
         SkillPackageKind::Manual => 3,
@@ -99,6 +126,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             synced_at: None,
+            shared_override: None,
         }
     }
 

@@ -16,7 +16,7 @@ pub(super) static DISABLED_ICON: Icon = Icon {
 
 const TOOL_COLUMN_W: f32 = 132.0;
 const CURATOR_PROMPT: &str = "Look over my skills and suggest which ones to disable: duplicates, old or scattered copies, and skills my agents never load. Ask me if you're unsure about a package.";
-const FEEDER_REACH: &str = "Served to every agent connected to Feeder";
+const FEEDER_REACH: &str = "Available through Feeder MCP";
 
 impl State {
     pub fn skills_review_skill(&mut self, name: &str, action: ReviewAction) {
@@ -220,9 +220,11 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
     let sk = &s.skills;
     let installs = sk.installs_for(name);
     let review = sk.review.as_ref().filter(|_| sk.reviewing_skill(name));
+    let shared = sk.skill(name).is_some_and(feeder_core::skills::Skill::is_shared);
+    let reach = if shared { FEEDER_REACH } else { "Installed only" };
     let mut list = card(p, review.is_some()).child(install_row(
         "Feeder",
-        FEEDER_REACH.to_string(),
+        reach.to_string(),
         None,
         review.map(|review| match review.action {
             ReviewAction::Disable => "Feeder stops serving it and keeps a saved copy.",
@@ -254,8 +256,29 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
                 .child(review_actions(review, format!("{verb} Skill"), k));
         }
         None => {
-            section = section.child(text("Installed in").font(style::SECTION_TITLE).color(p.text)).child(list);
-            if installs.is_empty() {
+            let name = name.to_string();
+            let share = Button::new(if shared { "Stop Sharing" } else { "Share with Agents" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| {
+                    if let Some(watcher) = &s.watcher {
+                        watcher.skills(SkillOp::SetShared { name: name.clone(), shared: !shared });
+                    }
+                })
+                .build(k)
+                .key("skills-toggle-sharing");
+            section = section
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.0)
+                        .child(text("Installed in").font(style::SECTION_TITLE).color(p.text))
+                        .child(rune::spacer())
+                        .child(share),
+                )
+                .child(list);
+            if installs.is_empty() && shared {
                 section = section.child(
                     text("No agent folder has its own copy, so agents only get it through Feeder.")
                         .font(style::META)

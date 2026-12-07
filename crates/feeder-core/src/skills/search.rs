@@ -33,14 +33,14 @@ pub fn query_words(text: &str) -> Vec<String> {
     words
 }
 
-pub fn rank_skills<'a>(skills: &'a [Skill], query: &str) -> Vec<&'a Skill> {
+pub fn rank_skills<'a>(skills: impl IntoIterator<Item = &'a Skill>, query: &str) -> Vec<&'a Skill> {
     let words = query_words(query);
     if words.is_empty() {
         return Vec::new();
     }
     let joined = words.join("-");
     let mut scored: Vec<(u32, &Skill)> = skills
-        .iter()
+        .into_iter()
         .filter_map(|skill| {
             let score = score(skill, &words)?;
             let whole = if skill.name.eq_ignore_ascii_case(&joined) { WHOLE_NAME_BONUS } else { 0 };
@@ -60,9 +60,12 @@ fn score(skill: &Skill, words: &[String]) -> Option<u32> {
     let mut matched = 0;
     let mut named = false;
     for word in words {
-        let identity = best_match(word, &name).map_or(0, |m| pick(m, NAME_EXACT, NAME_STEM))
-            + best_match(word, &package).map_or(0, |m| pick(m, PACKAGE_EXACT, PACKAGE_STEM));
-        let points = identity + best_match(word, &description).map_or(0, |m| pick(m, DESCRIPTION_EXACT, DESCRIPTION_STEM));
+        let title_match = best_match(word, &name);
+        let package_match = best_match(word, &package);
+        let description_match = best_match(word, &description);
+        let identity =
+            title_match.map_or(0, |m| pick(m, NAME_EXACT, NAME_STEM)) + package_match.map_or(0, |m| pick(m, PACKAGE_EXACT, PACKAGE_STEM));
+        let points = identity + description_match.map_or(0, |m| pick(m, DESCRIPTION_EXACT, DESCRIPTION_STEM));
         if points > 0 {
             matched += 1;
             total += points;
@@ -98,7 +101,7 @@ fn shares_stem(a: &str, b: &str) -> bool {
         return false;
     }
     let common = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    common >= 4.max(shortest.saturating_sub(2))
+    common >= 4.max(shortest.saturating_sub(1))
 }
 
 pub fn summary(description: &str) -> String {
@@ -131,6 +134,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
             synced_at: None,
+            shared_override: None,
         }
     }
 
@@ -161,6 +165,8 @@ mod tests {
         ];
         assert_eq!(names(&rank_skills(&skills, "make the drawer feel springy")), ["animate"]);
         assert!(rank_skills(&skills, "set up kubernetes cluster nodes").is_empty());
+        let unrelated = [skill("remove-animations", "Remove decorative motion from an interface.", Some("emil/skills"))];
+        assert!(rank_skills(&unrelated, "Remotion captions").is_empty());
     }
 
     #[test]

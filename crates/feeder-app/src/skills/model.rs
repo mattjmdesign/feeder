@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use feeder_core::skills::{
     DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillBlock, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion,
-    package_rank, parse_frontmatter, read_file, read_tree, skill_package,
+    catalog_package, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
 use rune_kit::{PaneState, TreeModel};
@@ -102,6 +102,7 @@ pub struct SkillSource {
 pub enum SkillShelf {
     #[default]
     All,
+    Installed,
     Collection(String),
     Source(String),
     Activity,
@@ -181,6 +182,7 @@ pub struct Skills {
     pub tree: TreeModel<SkillNavNode>,
     pub query: TextEdit,
     pub shelf: SkillShelf,
+    pub browse_installed: bool,
     pub status_filter: StatusFilter,
     pub open: Option<String>,
     pub active_file: String,
@@ -218,6 +220,7 @@ impl Default for Skills {
             tree: TreeModel::new(),
             query: TextEdit::new(""),
             shelf: SkillShelf::All,
+            browse_installed: false,
             status_filter: StatusFilter::All,
             open: None,
             active_file: SKILL_FILE.to_string(),
@@ -416,7 +419,7 @@ impl Skills {
                 skill_collection.insert(member.clone(), idx);
             }
         }
-        let (sources, skill_source) = group_sources(&self.list);
+        let (sources, skill_source) = group_sources(&self.list, self.browse_installed);
         self.collections = collections;
         self.skill_collection = skill_collection;
         self.sources = sources;
@@ -481,17 +484,28 @@ impl Skills {
     }
 
     pub fn set_shelf(&mut self, shelf: SkillShelf) {
+        let browse_installed = match shelf {
+            SkillShelf::All => false,
+            SkillShelf::Installed => true,
+            _ => self.browse_installed,
+        };
         self.shelf = shelf;
         self.review = None;
         self.confirm_delete = None;
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
         self.loading_file = None;
-        self.sync_tree_selection();
+        if self.browse_installed == browse_installed {
+            self.sync_tree_selection();
+        } else {
+            self.browse_installed = browse_installed;
+            self.rebuild_derived();
+            self.sync_tree();
+        }
     }
 
     pub fn reset_to_all(&mut self) {
-        self.shelf = SkillShelf::All;
+        self.set_shelf(SkillShelf::All);
         self.status_filter = StatusFilter::All;
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
@@ -636,8 +650,9 @@ impl Skills {
     pub fn shelf_skills(&self) -> Vec<&Skill> {
         self.list
             .iter()
+            .filter(|skill| self.browse_installed || skill.is_shared())
             .filter(|skill| match &self.shelf {
-                SkillShelf::All => true,
+                SkillShelf::All | SkillShelf::Installed => true,
                 SkillShelf::Collection(col_id) => self.collection_for(&skill.name).is_some_and(|c| c.id == *col_id),
                 SkillShelf::Source(src_id) => self.skill_source.get(&skill.name).is_some_and(|id| id == src_id),
                 SkillShelf::Activity | SkillShelf::Disabled => false,
@@ -1099,11 +1114,16 @@ pub fn package_node_id(source_id: &str) -> String {
     format!("pkg:{source_id}")
 }
 
-pub fn group_sources(skills: &[Skill]) -> (Vec<SkillSource>, HashMap<String, String>) {
+pub fn group_sources(skills: &[Skill], installed: bool) -> (Vec<SkillSource>, HashMap<String, String>) {
     let mut by_id: HashMap<String, SkillSource> = HashMap::new();
     let mut skill_source = HashMap::new();
-    for skill in skills {
-        let (id, label, kind) = detect_source(skill);
+    for skill in skills.iter().filter(|skill| installed || skill.is_shared()) {
+        let (id, label, kind) = if installed {
+            detect_source(skill)
+        } else {
+            let group = catalog_package(skill);
+            (group.id, group.label, group.kind)
+        };
         skill_source.insert(skill.name.clone(), id.clone());
         by_id.entry(id.clone()).or_insert_with(|| SkillSource { id, label, kind, members: Vec::new() }).members.push(skill.name.clone());
     }
@@ -1253,6 +1273,7 @@ mod tests {
             created_at: 1000,
             updated_at: 2000,
             synced_at: source.map(|_| 2000),
+            shared_override: None,
         }
     }
 
@@ -1480,6 +1501,29 @@ mod tests {
         assert_eq!(names(&skills.related_skills("a", 1)), vec!["b"]);
         assert_eq!(names(&skills.related_skills("a", 5)), vec!["b", "c"]);
         assert!(skills.related_skills("missing", 5).is_empty());
+    }
+
+    #[test]
+    fn shared_catalog_groups_publishers_and_inventory_keeps_provenance() {
+        let mut skills = Skills::default();
+        skills.set_skills(
+            vec![
+                sample_skill("browser-helper", "Bundled.", Some("/u/.claude/skills/synced/vendor/browser-helper"), None),
+                sample_skill("react-rules", "React guidance.", None, Some("vercel-labs/agent-skills")),
+                sample_skill("deployment-rules", "Deployment guidance.", None, Some("vercel-labs/vercel-plugin")),
+            ],
+            None,
+        );
+
+        assert_eq!(names(&skills.shelf_skills()), ["deployment-rules", "react-rules"]);
+        assert_eq!(skills.sources.len(), 1);
+        assert_eq!(skills.sources[0].label, "Vercel");
+        skills.set_shelf(SkillShelf::Installed);
+        assert_eq!(names(&skills.shelf_skills()), ["browser-helper", "deployment-rules", "react-rules"]);
+        assert!(skills.source_by_id("repo:vercel-labs/agent-skills").is_some());
+        assert!(skills.source_by_id("repo:vercel-labs/vercel-plugin").is_some());
+        skills.set_shelf(SkillShelf::All);
+        assert_eq!(skills.sources[0].label, "Vercel");
     }
 
     #[test]

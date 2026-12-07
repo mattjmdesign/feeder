@@ -308,6 +308,8 @@ enum Command {
     },
     #[command(about = "Run the MCP server on stdio (agent tools start this themselves; it's local only).")]
     Mcp {
+        #[arg(long, conflicts_with_all = ["gardener", "gardener_run"], help = "Offer only read-only skill discovery and retrieval.")]
+        skills_only: bool,
         #[arg(help = "Offer only the Notebook gardener's tools (Feeder starts this for a gardener session).")]
         #[arg(long, hide = true, requires = "gardener_run")]
         gardener: bool,
@@ -401,7 +403,10 @@ pub(crate) enum TodoCmd {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result: CliResult<()> = match cli.command {
-        Command::Mcp { gardener_run, .. } => mcp::serve(gardener_run.map_or(mcp::Role::Agent, mcp::Role::Gardener)).map_err(CliError::from),
+        Command::Mcp { gardener_run, skills_only, .. } => {
+            let role = if skills_only { mcp::Role::Skills } else { gardener_run.map_or(mcp::Role::Agent, mcp::Role::Gardener) };
+            mcp::serve(role).map_err(CliError::from)
+        }
         Command::Serve { bind, token } => web::serve(&bind, token.as_deref()).map_err(CliError::from),
         Command::Guide => {
             print!("{GUIDE}");

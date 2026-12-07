@@ -154,6 +154,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, _
     let scroll_key = match (&sk.open, &sk.shelf) {
         (Some(name), _) => format!("skills-scroll-detail-{name}-{}", sk.active_file),
         (None, SkillShelf::All) => "skills-scroll-all".to_string(),
+        (None, SkillShelf::Installed) => "skills-scroll-installed".to_string(),
         (None, SkillShelf::Collection(id)) => format!("skills-scroll-col-{id}"),
         (None, SkillShelf::Source(id)) => format!("skills-scroll-src-{id}"),
         (None, SkillShelf::Activity) => "skills-scroll-activity".to_string(),
@@ -242,7 +243,8 @@ fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
     }
 
     match &sk.shelf {
-        SkillShelf::All => row_el.child(text("Skills").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+        SkillShelf::All => row_el.child(text("Shared skills").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+        SkillShelf::Installed => row_el.child(text("Installed on this Mac").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
         SkillShelf::Collection(col_id) => {
             let label = sk.collection_by_id(col_id).map_or("Collection", |c| c.label.as_str());
             row_el
@@ -298,13 +300,21 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
     let sync_row = SidebarRow::new(sync_label).icon(&SYNC_ICON).on_select(|s: &mut State, _| s.sync_skills()).build(k).key("skills-sync");
 
     let all_selected = sk.open.is_none() && sk.shelf == SkillShelf::All;
-    let all_row = SidebarRow::new("All Skills")
+    let all_row = SidebarRow::new("Shared Skills")
         .icon(&SKILLS_ICON)
-        .badge(sk.list.len().to_string())
+        .badge(sk.list.iter().filter(|skill| skill.is_shared()).count().to_string())
         .selected(all_selected)
         .on_select(|s: &mut State, _| s.skills_shelf(SkillShelf::All))
         .build(k)
         .key("skills-shelf-all");
+
+    let installed_row = SidebarRow::new("Installed on This Mac")
+        .icon(&TOOL_ICON)
+        .badge(sk.list.len().to_string())
+        .selected(sk.open.is_none() && sk.shelf == SkillShelf::Installed)
+        .on_select(|s: &mut State, _| s.skills_shelf(SkillShelf::Installed))
+        .build(k)
+        .key("skills-shelf-installed");
 
     let activity_row = SidebarRow::new("Activity")
         .icon(&activity::ACTIVITY_ICON)
@@ -334,6 +344,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
             .label("Skills library")
             .child(sync_row)
             .child(all_row)
+            .child(installed_row)
             .child(activity_row)
             .children(disabled_row),
     );
@@ -386,8 +397,9 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     let max_w = INDEX_MAX_W;
     let query_active = !sk.query.text.trim().is_empty();
     let heading_title = match &sk.shelf {
-        SkillShelf::All if query_active => "Search results".to_string(),
-        SkillShelf::All => "Skills".to_string(),
+        SkillShelf::All | SkillShelf::Installed if query_active => "Search results".to_string(),
+        SkillShelf::All => "Shared skills".to_string(),
+        SkillShelf::Installed => "Installed on this Mac".to_string(),
         SkillShelf::Collection(id) => sk.collection_by_id(id).map_or("Collection", |c| c.label.as_str()).to_string(),
         SkillShelf::Source(id) => sk.source_by_id(id).map_or("Source", |src| src.label.as_str()).to_string(),
         SkillShelf::Activity => "Activity".to_string(),
@@ -399,7 +411,9 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     let mut top = row().w_full().gap(12.0).center_y().child(text(heading_title).font(style::DISPLAY).color(p.text));
     let status_strip = status_filter_strip(sk, p, k);
     let package_id = match &sk.shelf {
-        SkillShelf::Source(id) if !query_active && sk.source_by_id(id).is_some() => Some(id.clone()),
+        SkillShelf::Source(id) if !query_active && sk.source_by_id(id).is_some_and(|src| src.kind != SkillSourceKind::Collection) => {
+            Some(id.clone())
+        }
         _ => None,
     };
     let on_home = sk.shelf == SkillShelf::All && !query_active && !sk.list.is_empty();
@@ -428,8 +442,32 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     if sk.list.is_empty() {
         return page.child(empty_library_view(sk.syncing, p, k));
     }
+    if sk.shelf == SkillShelf::All && sk.sources.is_empty() {
+        return page.child(
+            col()
+                .w_full()
+                .py(48.0)
+                .gap(12.0)
+                .child(
+                    text("No shared skills yet. Open an installed skill to share it with agents through Feeder.")
+                        .font(style::BODY)
+                        .color(p.text_2)
+                        .wrap(),
+                )
+                .child(
+                    row().child(
+                        Button::new("View Installed Skills")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.skills_shelf(SkillShelf::Installed))
+                            .build(k),
+                    ),
+                ),
+        );
+    }
 
-    let show_grouped = sk.shelf == SkillShelf::All && !query_active && sk.status_filter == StatusFilter::All;
+    let show_grouped =
+        matches!(sk.shelf, SkillShelf::All | SkillShelf::Installed) && !query_active && sk.status_filter == StatusFilter::All;
     if show_grouped {
         let mut sections = col().w_full().gap(28.0);
         for src in &sk.sources {
@@ -718,6 +756,12 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
         strip = strip.child(src_pill.child(text(src.label.clone()).font(style::META).color(p.text_2)));
     }
 
+    if let Some(repo) = skill.source_repo.as_deref()
+        && s.skills.source_for(&skill.name).is_some_and(|src| src.label != repo)
+    {
+        strip = strip.child(text(repo.to_string()).font(style::META).color(p.text_3));
+    }
+
     let state_badge = match skill.state() {
         SkillState::Synced => Badge::new("Synced").variant(BadgeVariant::Subtle).build(k),
         SkillState::Edited => status_pill("Edited locally", p.amber, p),
@@ -994,6 +1038,7 @@ fn source_mark(s: &State, src: &SkillSource, p: &Palette, size: f32) -> El {
 
 fn source_icon(kind: &SkillSourceKind) -> &'static Icon {
     match kind {
+        SkillSourceKind::Collection => &FOLDER_ICON,
         SkillSourceKind::Repo => &crate::logos::GITHUB,
         SkillSourceKind::Tool => &TOOL_ICON,
         SkillSourceKind::Local => &FOLDER_ICON,

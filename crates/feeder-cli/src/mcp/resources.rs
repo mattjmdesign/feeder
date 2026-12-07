@@ -33,7 +33,7 @@ impl Server {
             json!({
                 "uri": "feeder://skills",
                 "name": "Skills",
-                "description": "Shared skills served to every connected agent, with descriptions (Markdown).",
+                "description": "Shared skills available through Feeder, filtered for this client (Markdown).",
                 "mimeType": "text/markdown"
             }),
             json!({

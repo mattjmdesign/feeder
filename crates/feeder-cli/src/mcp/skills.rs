@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 
 use std::time::Instant;
@@ -32,12 +32,36 @@ struct ListArgs {
 }
 
 pub(super) struct VisibleSkills {
+    native_names: HashSet<String>,
+    native_skills: Vec<Skill>,
     pub skills: Vec<Skill>,
     pub hidden: usize,
     pub host: Option<&'static str>,
 }
 
+enum TaskMatches<'a> {
+    Native(&'a str),
+    Shared(Vec<&'a Skill>),
+}
+
 impl VisibleSkills {
+    fn matches_for(&self, query: &str) -> TaskMatches<'_> {
+        if let Some(name) = self.exact_native(query) {
+            return TaskMatches::Native(name);
+        }
+        let mut ranked = rank_skills(self.skills.iter().chain(&self.native_skills), query);
+        if let Some(skill) = ranked.first().filter(|skill| self.native_names.contains(&skill.name)) {
+            return TaskMatches::Native(&skill.name);
+        }
+        ranked.retain(|skill| !self.native_names.contains(&skill.name));
+        TaskMatches::Shared(ranked)
+    }
+
+    fn exact_native(&self, query: &str) -> Option<&str> {
+        let normalized = feeder_core::skills::query_words(query).join("-");
+        self.native_names.get(query.trim()).or_else(|| self.native_names.get(&normalized)).map(String::as_str)
+    }
+
     fn hidden_note(&self) -> Option<String> {
         let host = self.host?;
         (self.hidden > 0).then(|| {
@@ -52,10 +76,10 @@ struct PackageGroup<'a> {
     skills: Vec<&'a Skill>,
 }
 
-fn group_by_package(skills: &[Skill]) -> Vec<PackageGroup<'_>> {
+fn group_by_package(skills: &[Skill], curated: bool) -> Vec<PackageGroup<'_>> {
     let mut groups: Vec<PackageGroup<'_>> = Vec::new();
     for skill in skills {
-        let package = skill_package(skill);
+        let package = if curated { feeder_core::skills::catalog_package(skill) } else { skill_package(skill) };
         match groups.iter_mut().find(|group| group.package.id == package.id) {
             Some(group) => group.skills.push(skill),
             None => groups.push(PackageGroup { package, skills: vec![skill] }),
@@ -75,12 +99,17 @@ fn skill_line(skill: &Skill) -> String {
     format!("- {}{manual} ({}): {}", skill.name, skill_package(skill).label, summary(&skill.description))
 }
 
+fn result_line(skill: &Skill, compact: bool) -> String {
+    if compact { format!("- `{}` · {}", skill_uri(&skill.name, SKILL_FILE), summary(&skill.description)) } else { skill_line(skill) }
+}
+
 fn skill_json(skill: &Skill) -> Value {
     json!({
         "name": skill.name,
         "summary": summary(&skill.description),
         "package": skill_package(skill).label,
         "files": skill.files,
+        "uri": skill_uri(&skill.name, SKILL_FILE),
     })
 }
 
@@ -241,27 +270,30 @@ impl Server {
     }
 
     pub(super) fn visible_skills(&self, store: &Store) -> Result<VisibleSkills, String> {
-        let all = store.skills().map_err(|e| e.to_string())?;
+        let shared: Vec<Skill> = store.skills().map_err(|e| e.to_string())?.into_iter().filter(Skill::is_shared).collect();
         let native = self
             .client
             .as_deref()
             .zip(self.home.as_deref())
             .and_then(|(client, home)| native_skill_dirs(client, home, self.claude_config_dir.as_deref()));
         let Some(native) = native else {
-            return Ok(VisibleSkills { skills: all, hidden: 0, host: None });
+            return Ok(VisibleSkills { skills: shared, native_names: HashSet::new(), native_skills: Vec::new(), hidden: 0, host: None });
         };
-        let owned = skill_names_in(&native.dirs);
-        let total = all.len();
-        let skills: Vec<Skill> = all.into_iter().filter(|skill| !owned.contains(&skill.name)).collect();
-        Ok(VisibleSkills { hidden: total - skills.len(), skills, host: Some(native.tool) })
+        let native_names = skill_names_in(&native.dirs);
+        let (native_skills, skills): (Vec<_>, Vec<_>) = shared.into_iter().partition(|skill| native_names.contains(&skill.name));
+        Ok(VisibleSkills { hidden: native_skills.len(), skills, native_names, native_skills, host: Some(native.tool) })
     }
 
     pub(super) fn skills_for_task(&self, store: &Store, task: &str) -> Result<Vec<Skill>, String> {
         let started = Instant::now();
         let visible = self.visible_skills(store)?;
-        let found: Vec<Skill> = rank_skills(&visible.skills, task).into_iter().take(TASK_SKILLS).cloned().collect();
+        let (available_locally, found): (Option<&str>, Vec<Skill>) = match visible.matches_for(task) {
+            TaskMatches::Native(name) => (Some(name), Vec::new()),
+            TaskMatches::Shared(skills) => (None, skills.into_iter().take(TASK_SKILLS).cloned().collect()),
+        };
         let mut event = self.skill_event(SkillEventKind::Suggest);
         event.query = Some(task.to_string());
+        event.detail = available_locally.map(str::to_string);
         event.results = found.iter().map(|skill| skill.name.clone()).collect();
         event.left_out = visible.hidden;
         self.log_skill_event(store, event, started);
@@ -288,24 +320,47 @@ impl Server {
     }
 
     fn list_skills(&self, args: &Value) -> Result<ToolOutput, String> {
+        self.search_skill_catalog(args, false)
+    }
+
+    pub(super) fn search_skill_catalog(&self, args: &Value, compact: bool) -> Result<ToolOutput, String> {
         let started = Instant::now();
-        let parsed: ListArgs = decode_args("list_skills", args)?;
+        let tool = if compact { "skills_search" } else { "list_skills" };
+        let parsed: ListArgs = decode_args(tool, args)?;
         let store = self.open_store()?;
         let visible = self.visible_skills(&store)?;
-        let limit = parsed.limit.map(|n| usize::try_from(n.clamp(1, MAX_LISTED as u64)).unwrap_or(MAX_LISTED));
+        let max_limit = if compact { 20 } else { MAX_LISTED };
+        let limit = parsed.limit.map(|n| usize::try_from(n.clamp(1, max_limit as u64)).unwrap_or(max_limit));
         let query = parsed.query.unwrap_or_default();
         let package = parsed.package.unwrap_or_default();
-        let (kind, asked) = if !package.trim().is_empty() {
-            (SkillEventKind::Package, Some(package.trim().to_string()))
-        } else if !query.trim().is_empty() {
+        let package = package.trim();
+        let (kind, asked) = if !query.trim().is_empty() {
             (SkillEventKind::Search, Some(query.trim().to_string()))
+        } else if !package.is_empty() {
+            (SkillEventKind::Package, Some(package.to_string()))
         } else {
             (SkillEventKind::Overview, None)
         };
+        let mut available_locally = None;
         let listing = match (kind, asked.as_deref()) {
-            (SkillEventKind::Package, Some(package)) => list_package(&visible.skills, package, limit.unwrap_or(MAX_LISTED)),
-            (SkillEventKind::Search, Some(query)) => list_matches(&visible.skills, query, limit.unwrap_or(DEFAULT_MATCHES)),
-            _ => list_overview(&visible.skills),
+            (SkillEventKind::Package, Some(package)) => {
+                list_package(&visible.skills, package, None, limit.unwrap_or(if compact { DEFAULT_MATCHES } else { MAX_LISTED }), compact)
+            }
+            (SkillEventKind::Search, Some(query)) if !package.is_empty() => {
+                list_package(&visible.skills, package, Some(query), limit.unwrap_or(DEFAULT_MATCHES), compact)
+            }
+            (SkillEventKind::Search, Some(query)) => match visible.matches_for(query) {
+                TaskMatches::Native(name) => {
+                    available_locally = Some(name);
+                    Listing {
+                        text: format!("`{name}` is already available in {}. Use its local skill.", visible.host.unwrap_or("this tool")),
+                        data: json!({ "skills": [], "available_locally": name }),
+                        results: Vec::new(),
+                    }
+                }
+                TaskMatches::Shared(ranked) => list_matches(ranked, limit.unwrap_or(DEFAULT_MATCHES), compact),
+            },
+            _ => list_overview(&visible.skills, compact),
         };
         let Listing { mut text, data, results } = listing;
         if let Some(note) = visible.hidden_note() {
@@ -315,6 +370,7 @@ impl Server {
         data["left_out"] = json!(visible.hidden);
         let mut event = self.skill_event(kind);
         event.query = asked;
+        event.detail = available_locally.map(str::to_string);
         event.results = results;
         event.left_out = visible.hidden;
         self.log_skill_event(&store, event, started);
@@ -325,6 +381,7 @@ impl Server {
         let started = Instant::now();
         let parsed: NameArgs = decode_args("read_skill", args)?;
         let store = self.open_store()?;
+        ensure_shared(&store, &parsed.name)?;
         let manifest = store.skill_manifest(&parsed.name).map_err(|e| e.to_string())?;
         let content = store.read_skill_file(&parsed.name, SKILL_FILE).map_err(|e| e.to_string())?;
         let instructions = String::from_utf8(content.bytes).map_err(|_| format!("{} is not valid UTF-8", SKILL_FILE))?;
@@ -341,6 +398,7 @@ impl Server {
         let started = Instant::now();
         let parsed: ReadFileArgs = decode_args("read_skill_file", args)?;
         let store = self.open_store()?;
+        ensure_shared(&store, &parsed.name)?;
         let content = store.read_skill_file(&parsed.name, &parsed.path).map_err(|e| e.to_string())?;
         let mut event = self.skill_event(SkillEventKind::ReadFile);
         event.skill = Some(parsed.name.clone());
@@ -510,6 +568,7 @@ impl Server {
         let uri = params.get("uri").and_then(Value::as_str).ok_or((-32602, "`uri` is required".to_string()))?;
         let (name, _) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
         let store = self.open_store().map_err(|e| (-32603, e))?;
+        ensure_shared(&store, name).map_err(|e| (-32602, e))?;
         let manifest = store.skill_manifest(name).map_err(|e| (-32602, e.to_string()))?;
         Ok(json!({
             "resultType": "complete",
@@ -520,10 +579,23 @@ impl Server {
     }
 
     pub(super) fn skills_resource_read(&self, uri: &str) -> Result<Value, (i64, String)> {
+        self.read_skill_resource(uri, None)
+    }
+
+    pub(super) fn read_skill_resource(&self, uri: &str, text_budget: Option<usize>) -> Result<Value, (i64, String)> {
         let started = Instant::now();
         let (name, path) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
         let store = self.open_store().map_err(|e| (-32603, e))?;
+        ensure_shared(&store, name).map_err(|e| (-32602, e))?;
         let content = store.read_skill_file(name, &path).map_err(|e| (-32602, e.to_string()))?;
+        if let Some(remaining) = text_budget {
+            if content.bytes.len() > remaining {
+                return Err((-32602, "Text budget exceeded. Read fewer files, or use MCP resources/read for this URI.".into()));
+            }
+            if std::str::from_utf8(&content.bytes).is_err() {
+                return Err((-32602, "Binary file. Use MCP resources/read for this URI.".into()));
+            }
+        }
         let kind = if path == SKILL_FILE { SkillEventKind::Read } else { SkillEventKind::ReadFile };
         let mut event = self.skill_event(kind);
         event.skill = Some(name.to_string());
@@ -546,6 +618,7 @@ impl Server {
         let uri = params.get("uri").and_then(Value::as_str).ok_or((-32602, "`uri` is required".to_string()))?;
         let (name, path) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
         let store = self.open_store().map_err(|e| (-32603, e))?;
+        ensure_shared(&store, name).map_err(|e| (-32602, e))?;
         let entries = store.skill_directory(name, (!path.is_empty()).then_some(path.as_str())).map_err(|e| (-32602, e.to_string()))?;
         Ok(json!({
             "resultType": "complete",
@@ -566,7 +639,7 @@ impl Server {
         if visible.skills.is_empty() {
             out.push_str("\nNo skills yet.\n");
         }
-        for group in group_by_package(&visible.skills) {
+        for group in group_by_package(&visible.skills, false) {
             let _ = writeln!(out, "\n## {}\n", group.package.label);
             for skill in group.skills {
                 let _ = writeln!(out, "- {}: {}", skill.name, summary(&skill.description));
@@ -576,6 +649,13 @@ impl Server {
             let _ = writeln!(out, "\n{note}");
         }
         Ok(out)
+    }
+}
+
+fn ensure_shared(store: &Store, name: &str) -> Result<(), String> {
+    match store.skill(name).map_err(|e| e.to_string())? {
+        Some(skill) if skill.is_shared() => Ok(()),
+        _ => Err(format!("No shared skill named `{name}`.")),
     }
 }
 
@@ -589,37 +669,55 @@ fn names(skills: &[&Skill]) -> Vec<String> {
     skills.iter().map(|skill| skill.name.clone()).collect()
 }
 
-fn list_matches(skills: &[Skill], query: &str, limit: usize) -> Listing {
-    let ranked: Vec<&Skill> = rank_skills(skills, query).into_iter().take(limit).collect();
+fn list_matches(mut ranked: Vec<&Skill>, limit: usize, compact: bool) -> Listing {
+    ranked.truncate(limit);
     let text = if ranked.is_empty() {
-        "No skills match. Try other words, or call list_skills with no arguments to see every package.".to_string()
+        "No skills match. Try other search terms.".to_string()
     } else {
-        let lines: Vec<String> = ranked.iter().map(|skill| skill_line(skill)).collect();
-        format!("Best matches, best first (load one with read_skill):\n{}", lines.join("\n"))
+        let lines: Vec<String> = ranked.iter().map(|skill| result_line(skill, compact)).collect();
+        let reader = if compact { "skills_read" } else { "read_skill" };
+        format!("Best matches, best first (load one with {reader}):\n{}", lines.join("\n"))
     };
     Listing { text, data: json!({ "skills": ranked.iter().map(|skill| skill_json(skill)).collect::<Vec<_>>() }), results: names(&ranked) }
 }
 
-fn list_package(skills: &[Skill], package: &str, limit: usize) -> Listing {
-    let groups = group_by_package(skills);
-    let Some(group) = groups.iter().find(|group| group.package.label.eq_ignore_ascii_case(package)) else {
+fn list_package(skills: &[Skill], package: &str, query: Option<&str>, limit: usize, compact: bool) -> Listing {
+    let curated = group_by_package(skills, true);
+    let upstreams = group_by_package(skills, false);
+    let groups = if compact { &curated } else { &upstreams };
+    let Some(group) = curated.iter().chain(upstreams.iter()).find(|group| group.package.label.eq_ignore_ascii_case(package)) else {
         let known: Vec<&str> = groups.iter().map(|group| group.package.label.as_str()).collect();
         let text = format!("No package named {package}. Packages: {}.", known.join(", "));
         return Listing { text, data: json!({ "skills": [] }), results: Vec::new() };
     };
-    let shown: Vec<&Skill> = group.skills.iter().copied().take(limit).collect();
-    let lines: Vec<String> = shown.iter().map(|skill| skill_line(skill)).collect();
-    let text = format!("{} ({} skills):\n{}", group.package.label, group.skills.len(), lines.join("\n"));
+    let matches = query.map_or_else(|| group.skills.clone(), |query| rank_skills(group.skills.iter().copied(), query));
+    let count = matches.len();
+    let shown: Vec<&Skill> = matches.into_iter().take(limit).collect();
+    let lines: Vec<String> = shown.iter().map(|skill| result_line(skill, compact)).collect();
+    let text = format!("{} ({count} skills):\n{}", group.package.label, lines.join("\n"));
     let data = json!({ "package": group.package.label, "skills": shown.iter().map(|skill| skill_json(skill)).collect::<Vec<_>>() });
     Listing { text, data, results: names(&shown) }
 }
 
-fn list_overview(skills: &[Skill]) -> Listing {
+fn list_overview(skills: &[Skill], compact: bool) -> Listing {
     if skills.is_empty() {
         let text = "No skills yet. The user can add them from the Skills tab in Feeder.".to_string();
         return Listing { text, data: json!({ "packages": [] }), results: Vec::new() };
     }
-    let groups = group_by_package(skills);
+    let groups = group_by_package(skills, compact);
+    if compact {
+        let mut text = format!("{} shared skills. Use a collection to narrow a task search.\n", skills.len());
+        let packages: Vec<Value> = groups
+            .iter()
+            .map(|group| {
+                let label = &group.package.label;
+                let count = group.skills.len();
+                let _ = writeln!(text, "- {label} ({count})");
+                json!({ "package": label, "count": count })
+            })
+            .collect();
+        return Listing { text, data: json!({ "packages": packages }), results: Vec::new() };
+    }
     let mut text = format!(
         "{} skills in {} packages. Pass `query` with task words for the best matches, or `package` to list one package.\n",
         skills.len(),
@@ -844,6 +942,77 @@ mod tests {
     }
 
     #[test]
+    fn skills_only_guides_discovery_and_enforces_sharing_on_reads() {
+        let workspace = TempDir::new("mcp-compact");
+        let bundle = workspace.path().join(".claude/skills/synced/vendor-bundle");
+        write_skill(&bundle, "vendor-pdf", "A bundled PDF workflow.");
+        let own = workspace.path().join("mine");
+        write_skill(&own, "design-engineering-smoke", "Responsive grid and layout guidance.");
+        let upstream = upstream(workspace.path());
+        let store_dir = workspace.path().join("store");
+        let mut server = Server::new(None, workspace.path().to_path_buf(), Some(store_dir));
+        server.role = super::super::Role::Skills;
+        server.home = Some(workspace.path().to_path_buf());
+        {
+            let store = server.open_store().unwrap();
+            for path in [bundle, own, upstream] {
+                assert_eq!(store.import_skills(&path, false).unwrap().imported.len(), 1);
+            }
+        }
+
+        let init = rpc(
+            &mut server,
+            1,
+            "initialize",
+            json!({
+                "protocolVersion": "2025-11-25", "clientInfo": { "name": "smoke-client" }
+            }),
+        );
+        assert!(init["result"]["instructions"].as_str().unwrap().contains("collection glossary"));
+        let tools = rpc(&mut server, 2, "tools/list", json!({}));
+        let names: Vec<_> = tools["result"]["tools"].as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["skills_search", "skills_read"]);
+        let setup_bytes =
+            serde_json::to_string(&tools["result"]["tools"]).unwrap().len() + init["result"]["instructions"].as_str().unwrap().len();
+        assert!(setup_bytes <= 1600, "skills-only setup uses {setup_bytes} bytes");
+
+        assert_eq!(call(&mut server, "manage_skills", json!({ "action": "remove", "name": "my-skill" }))["result"]["isError"], true);
+        assert!(rpc(&mut server, 3, "resources/read", json!({ "uri": "feeder://library" }))["error"].is_object());
+
+        let overview = call(&mut server, "skills_search", json!({}));
+        assert!(text(&overview).contains("Design Engineering (1)"));
+        assert!(!text(&overview).contains("design-engineering-smoke"));
+        let filtered = call(&mut server, "skills_search", json!({ "query": "responsive layout", "package": "Design Engineering" }));
+        assert_eq!(filtered["result"]["structuredContent"]["skills"][0]["uri"], "skill://design-engineering-smoke/SKILL.md");
+        let miss = call(&mut server, "skills_search", json!({ "query": "sharing skills", "package": "Design Engineering" }));
+        assert_eq!(miss["result"]["structuredContent"]["skills"], json!([]));
+
+        let hidden = "skill://vendor-pdf/SKILL.md";
+        let listing = rpc(&mut server, 4, "skills/list", json!({}));
+        assert_eq!(listing["result"]["skills"].as_array().unwrap().len(), 2);
+        assert!(rpc(&mut server, 5, "skills/get", json!({ "uri": hidden }))["error"].is_object());
+        assert!(rpc(&mut server, 6, "resources/read", json!({ "uri": hidden }))["error"].is_object());
+        assert!(rpc(&mut server, 7, "resources/directory/read", json!({ "uri": "skill://vendor-pdf/" }))["error"].is_object());
+
+        let read = call(
+            &mut server,
+            "skills_read",
+            json!({
+                "uris": ["skill://my-skill/SKILL.md", "skill://my-skill/references/check.md", hidden], "file_list": true
+            }),
+        );
+        assert!(text(&read).contains("# My skill") && text(&read).contains("check one"));
+        let files = read["result"]["structuredContent"]["files"].as_array().unwrap();
+        assert_eq!(files.iter().map(|file| file["status"].as_str().unwrap()).collect::<Vec<_>>(), ["read", "read", "error"]);
+
+        server.open_store().unwrap().set_skill_shared("vendor-pdf", true).unwrap();
+        assert!(rpc(&mut server, 8, "skills/get", json!({ "uri": hidden }))["result"]["skill"].is_object());
+        server.open_store().unwrap().set_skill_shared("vendor-pdf", false).unwrap();
+        server.role = super::super::Role::Agent;
+        assert_eq!(call(&mut server, "read_skill", json!({ "name": "vendor-pdf" }))["result"]["isError"], true);
+    }
+
+    #[test]
     fn agents_find_skills_by_task_and_package_without_ones_their_host_already_loads() {
         let store_dir = TempDir::new("mcp-skills-find");
         let home = TempDir::new("mcp-skills-home");
@@ -876,6 +1045,11 @@ mod tests {
 
         let extension = rpc(&mut server, 2, "skills/list", json!({}));
         assert_eq!(extension.pointer("/result/skills").and_then(Value::as_array).map(Vec::len), Some(2));
+        let exact = call(&mut server, "list_skills", json!({ "query": "PDF" }));
+        assert_eq!(exact["result"]["structuredContent"]["available_locally"], "pdf");
+        assert_eq!(exact["result"]["structuredContent"]["skills"], json!([]));
+        let task = call(&mut server, "list_skills", json!({ "query": "read and fill PDF documents" }));
+        assert_eq!(task["result"]["structuredContent"]["available_locally"], "pdf");
         let read = call(&mut server, "read_skill", json!({ "name": "pdf" }));
         assert_eq!(read.pointer("/result/isError"), Some(&json!(false)), "a left-out skill still loads by name");
 
@@ -884,8 +1058,8 @@ mod tests {
         assert_eq!(feed.pointer("/result/structuredContent/related_skills/0/name"), Some(&json!("rust-review")));
 
         let events = server.open_store().unwrap().skill_events(50).unwrap();
-        let search = events.iter().find(|event| event.kind == SkillEventKind::Search).unwrap();
-        assert_eq!(search.query.as_deref(), Some("spring animation for a drawer"));
+        let search = events.iter().find(|event| event.query.as_deref() == Some("spring animation for a drawer")).unwrap();
+        assert_eq!(search.kind, SkillEventKind::Search);
         assert_eq!(search.results.first().map(String::as_str), Some("animate"));
         assert_eq!((search.left_out, search.client.as_deref()), (1, Some("claude-code")));
         assert!(events.iter().any(|event| event.kind == SkillEventKind::Read && event.skill.as_deref() == Some("pdf")));

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use self::protocol::{PROTOCOL_VERSIONS, rpc_error, supports_batching};
 
+mod compact_skills;
 mod curator_skills;
 mod feed;
 mod gardener;
@@ -22,6 +23,7 @@ const BLOCKED_PROJECT_ROOTS: [&str; 8] = ["/Users", "/Applications", "/System", 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Agent,
+    Skills,
     Gardener(i64),
 }
 
@@ -153,16 +155,16 @@ fn is_blocked_project_root(root: &Path) -> bool {
 
 fn agent_instructions() -> String {
     format!(
-        "Feeder is the user's local project update centre and shared engineering Library.\n\n\
-         Feed workflow:\n\
-         - Start or resume with `list_projects` (`filter: \"pending\"`) or `get_feed` (pass `task` keywords for relevant Library notes and skills).\n\
-         - Show live activity on longer tasks via `update_project` (`pulse`).\n\
-         - Post meaningful milestones with `post_update` in 1-{MAX_PARAGRAPHS} short Markdown blocks under {MAX_CHARS} chars separated by blank lines (`Done:`/`Shipped:`/`Fixed:` outcome + proof, `Why:`/`Benefit:`, `Next:` or `Decision needed:`/`Blocked:` for Needs you). Pass `media` paths when visual, plus optional `mark_replies_read`, `complete_todos`, `add_todos`, `helped_notes`, and `flag_lesson` in the same call.\n\n\
-         Library workflow:\n\
-         - Call `search_library` before non-trivial debugging or unfamiliar choices, then `read_library` on matching IDs.\n\
-         - On user corrections or non-obvious fixes/pitfalls/patterns, call `flag_knowledge` with a full Markdown draft in `suggestion` for Curator review; never write shared notes directly.\n\
-         Skills: `list_skills` with `query` finds skills for a task; load one with `read_skill`, then `read_skill_file`.\n\
-         - Never include secrets, tokens, or keys anywhere in Feeder."
+        "Feeder is the user's local project feed and shared engineering Library.\n\n\
+         Feed: Start with `list_projects` (`filter: \"pending\"`) or `get_feed` with `task` keywords. Show longer work with an `update_project` pulse. \
+         Post milestones with `post_update` in 1-{MAX_PARAGRAPHS} Markdown blocks under {MAX_CHARS} characters, separated by blank lines. \
+         Include what changed, proof, and any next step or decision. Pass media, to-dos, replies, and Library feedback in the same call when useful.\n\n\
+         Library: Use `search_library` before unfamiliar work, then `read_library` on matching IDs. \
+         Submit corrections and reusable lessons with `flag_knowledge` and a Markdown draft in `suggestion` for Curator review.\n\n\
+         Skills: If asked to check Feeder for skills, call `list_skills` with the task in `query`. \
+         Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch needed files with `read_skill_file`. \
+         Omit `query` to browse packages. Continue without a skill if none fits.\n\n\
+         Keep secrets, tokens, and keys out of Feeder."
     )
 }
 
@@ -281,6 +283,7 @@ impl Server {
             "tools/list" => {
                 let res = match self.role {
                     Role::Agent => Ok(json!({ "tools": all_tools() })),
+                    Role::Skills => Ok(json!({ "tools": compact_skills::tools() })),
                     Role::Gardener(run) => self.curator_mode(run).map(|(mode, is_chat)| json!({ "tools": gardener::tools(mode, is_chat) })),
                 };
                 Some(match res {
@@ -292,31 +295,41 @@ impl Server {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
+            "resources/list" if self.role == Role::Skills => Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "resources": [] } })),
             "resources/list" if self.role == Role::Agent => Some(match self.resources_list() {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err(msg) => rpc_error(&id, -32603, &msg),
             }),
+            "resources/templates/list" if self.role == Role::Skills => {
+                Some(json!({ "jsonrpc": "2.0", "id": id, "result": { "resourceTemplates": [] } }))
+            }
             "resources/templates/list" if self.role == Role::Agent => {
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": self.resource_templates_list() }))
             }
+            "resources/read" if self.role == Role::Skills => Some(match self.skills_only_resource_read(&params) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
+            }),
             "resources/read" if self.role == Role::Agent => Some(match self.resources_read(&params) {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
             "prompts/list" if self.role == Role::Agent => Some(json!({ "jsonrpc": "2.0", "id": id, "result": self.prompts_list() })),
             "prompts/get" if self.role == Role::Agent => Some(self.prompts_get(&id, &params)),
-            "skills/list" if self.role == Role::Agent => Some(match self.skills_list(&params) {
+            "skills/list" if matches!(self.role, Role::Agent | Role::Skills) => Some(match self.skills_list(&params) {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
-            "skills/get" if self.role == Role::Agent => Some(match self.skills_get(&params) {
+            "skills/get" if matches!(self.role, Role::Agent | Role::Skills) => Some(match self.skills_get(&params) {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
                 Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
-            "resources/directory/read" if self.role == Role::Agent => Some(match self.skills_directory_read(&params) {
-                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err((code, msg)) => rpc_error(&id, code, &msg),
-            }),
+            "resources/directory/read" if matches!(self.role, Role::Agent | Role::Skills) => {
+                Some(match self.skills_directory_read(&params) {
+                    Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                    Err((code, msg)) => rpc_error(&id, code, &msg),
+                })
+            }
             _ => Some(rpc_error(&id, -32601, &format!("method not found: {method}"))),
         }
     }
@@ -336,9 +349,13 @@ impl Server {
                 }),
                 agent_instructions(),
             ),
+            Role::Skills => (
+                json!({ "tools": {}, "resources": {}, "extensions": { "io.modelcontextprotocol/skills": { "directoryRead": true } } }),
+                compact_skills::INSTRUCTIONS.to_string(),
+            ),
             Role::Gardener(run) => (json!({ "tools": {} }), self.curator_mode(run)?.0.instructions().to_string()),
         };
-        if matches!(self.role, Role::Agent) {
+        if matches!(self.role, Role::Agent | Role::Skills) {
             self.log_connection();
         }
         Ok(json!({
@@ -359,6 +376,7 @@ impl Server {
         let args = params.get("arguments").cloned().unwrap_or(json!({}));
         match (self.role, name) {
             (Role::Gardener(run), _) => Ok(tool_result(self.gardener_call(run, name, &args))),
+            (Role::Skills, _) => Ok(tool_result(self.compact_skill_call(name, &args))),
             (Role::Agent, _) if library::TOOLS.contains(&name) => Ok(tool_result(self.library_call(name, &args))),
             (Role::Agent, "write_page" | "archive_page" | "dismiss_flag") => Ok(tool_result(Err(
                 "everyday agents cannot edit shared Library notes directly; use `flag_knowledge` with a draft in `suggestion`".into(),

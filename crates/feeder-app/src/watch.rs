@@ -47,6 +47,7 @@ enum Msg {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SkillOp {
+    SetShared { name: String, shared: bool },
     Disable(Vec<String>),
     Restore(String),
     Delete(Vec<String>),
@@ -659,6 +660,17 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
 
 fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
     match op {
+        SkillOp::SetShared { name, shared } => {
+            s.set_skill_shared(name, *shared).map_err(|e| format!("Couldn't change skill sharing: {e}"))?;
+            let title = if *shared { "Skill shared" } else { "Skill unshared" };
+            let description = if *shared {
+                format!("Feeder can now serve {name} over MCP.")
+            } else {
+                format!("{name} is now available under Installed on This Mac.")
+            };
+            Ok(SkillNotice { title: title.into(), description })
+        }
+
         SkillOp::Disable(names) => {
             let disabled = s.disable_skills(names).map_err(|e| format!("Couldn't disable: {e}"))?;
             let title = match disabled.as_slice() {

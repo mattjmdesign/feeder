@@ -24,7 +24,9 @@ pub use files::{
     read_file, read_tree, skill_uri,
 };
 pub use frontmatter::{Frontmatter, parse as parse_frontmatter};
-pub use package::{NativeSkills, SkillPackage, SkillPackageKind, native_skill_dirs, package_rank, skill_names_in, skill_package};
+pub use package::{
+    NativeSkills, SkillPackage, SkillPackageKind, catalog_package, native_skill_dirs, package_rank, skill_names_in, skill_package,
+};
 pub use search::{query_words, rank_skills, summary};
 pub use suggest::{MAX_SUGGESTED_SKILLS, SkillSuggestion, SuggestedSkill};
 
@@ -37,7 +39,8 @@ pub const SKILL_FILE: &str = "SKILL.md";
 const SKILL_COLS: &str = "s.id, s.name, s.description, s.source, s.source_hash, s.content_hash,
     (SELECT COUNT(*) FROM skill_files f WHERE f.skill_id = s.id),
     (SELECT COALESCE(SUM(f.size), 0) FROM skill_files f WHERE f.skill_id = s.id),
-    s.created_at, s.updated_at, s.synced_at, s.source_repo";
+    s.created_at, s.updated_at, s.synced_at, s.source_repo,
+    (SELECT shared FROM skill_sharing WHERE name = s.name)";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -53,6 +56,7 @@ pub struct Skill {
     pub created_at: i64,
     pub updated_at: i64,
     pub synced_at: Option<i64>,
+    pub shared_override: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +67,10 @@ pub enum SkillState {
 }
 
 impl Skill {
+    pub fn is_shared(&self) -> bool {
+        self.shared_override.unwrap_or_else(|| !self.source.as_deref().is_some_and(package::is_host_managed))
+    }
+
     pub fn state(&self) -> SkillState {
         match (&self.source, &self.source_hash) {
             (None, _) => SkillState::Manual,
@@ -206,6 +214,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             synced_at INTEGER,
             source_repo TEXT
         );
+        CREATE TABLE IF NOT EXISTS skill_sharing (
+            name TEXT PRIMARY KEY NOT NULL,
+            shared INTEGER NOT NULL CHECK (shared IN (0, 1))
+        );
         CREATE INDEX IF NOT EXISTS skills_by_source ON skills(source) WHERE source IS NOT NULL;
         CREATE TABLE IF NOT EXISTS skill_files (
             skill_id INTEGER NOT NULL REFERENCES skills(id) ON DELETE CASCADE,
@@ -236,6 +248,7 @@ fn skill_row(row: &Row<'_>) -> rusqlite::Result<Skill> {
         updated_at: row.get(9)?,
         synced_at: row.get(10)?,
         source_repo: row.get(11)?,
+        shared_override: row.get(12)?,
     })
 }
 
@@ -252,6 +265,19 @@ impl Store {
 
     pub fn skill(&self, name: &str) -> Result<Option<Skill>> {
         Ok(self.connection().query_row(&format!("SELECT {SKILL_COLS} FROM skills s WHERE s.name = ?1"), [name], skill_row).optional()?)
+    }
+
+    pub fn set_skill_shared(&self, name: &str, shared: bool) -> Result<()> {
+        let changed = self.connection().execute(
+            "INSERT INTO skill_sharing (name, shared)
+             SELECT name, ?2 FROM skills WHERE name = ?1
+             ON CONFLICT (name) DO UPDATE SET shared = excluded.shared",
+            params![name, shared],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no skill `{name}`")));
+        }
+        Ok(())
     }
 
     pub fn import_skills(&self, root: &Path, force: bool) -> Result<ImportReport> {

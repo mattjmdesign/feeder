@@ -3,6 +3,13 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.20
+
+- **Choose which skills agents can use.** Shared Skills shows what Feeder makes available over MCP. Installed on This Mac keeps the full imported inventory. Claude's synced bundles and known built-in skill folders stay installed-only by default. Share a skill or stop sharing it from its detail page without moving the source files.
+- **Browse related skills together.** Vercel and Design Engineering have their own collections. The installed inventory keeps each skill's original package.
+- **Ask an agent to find the right skill.** Feeder ranks skills for the task and tells agents when a relevant skill is already available locally. Activity shows when a search returned skills and when a skill was loaded afterward.
+- **Connect with `feeder mcp --skills-only`** when an agent only needs the skills catalog. It supports Skills over MCP and offers two fallback tools for searching the catalog and reading selected files. Existing Feeder connections still support the Feed and Library.
+
 ## 0.5.19
 
 - **Manage your skills from the Skills tab.** Each skill now lists every place it's installed: Feeder, plus each agent folder that has a copy or a link, and which other tools read that folder.

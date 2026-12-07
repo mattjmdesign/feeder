@@ -122,9 +122,13 @@ from and updates flow from there. `feeder skills check` shows which have upstrea
 overwritten (`--force` replaces it). `feeder skills remove <name> --yes` removes one, and
 `feeder skills create` adds a hand-written one.
 
-The Skills tab in the app groups the hub by the package each skill came from, such as
-`emilkowalski/skills`. Packages installed with the `skills` CLI are read from its
-`.skill-lock.json`; git checkouts use their GitHub remote.
+The Skills tab opens on **Shared Skills**, the catalog Feeder can serve over MCP.
+**Installed on This Mac** shows the imported inventory and the original packages. Claude's
+synced bundles and known host system and plugin folders start as installed-only. Open a skill
+and choose **Share with Agents** or **Stop Sharing** to change its MCP availability without
+moving local copies. Shared Skills groups Vercel and Design Engineering into collections,
+while each skill keeps its source. Package provenance comes from the `skills` CLI lock file or
+the checkout's GitHub remote.
 
 Connected agents use the hub through `feeder mcp` without downloading anything into their own
 tool. `list_skills` with `query` returns the best matches for a task, with `package` it lists one
@@ -136,6 +140,15 @@ so agents don't see them twice. The server also implements the official
 [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) extension
 (`skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) for clients that
 support it.
+
+For a client that only needs the skill library, configure a local stdio MCP server with the
+same Feeder executable and arguments `mcp --skills-only`. It offers two tools alongside the
+Skills extension. `skills_search` returns a collection glossary without arguments. Pass a task in `query` to
+get ranked matches and their `skill://` URIs, and optionally pass `package` to narrow the search.
+`skills_read` reads up to eight selected text files in one call. It returns instructions
+and references on demand. Use standard MCP `resources/read` for binary files. Existing
+`feeder mcp` connections still support the Feed and Library tools. To try the compact mode,
+add it in a separate client profile or use it in a profile that only needs Skills.
 
 Skills → Activity in the app shows how agents use the hub: which tools connected, what they
 searched for, what came back, and which skills they loaded. The log stays on this Mac.
