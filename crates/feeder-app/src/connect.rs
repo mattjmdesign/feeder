@@ -4,7 +4,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use feeder_core::setup::{self, Outcome, Status, TOOL_NICKNAME_CHARS, Tool, ToolPrefs};
+use feeder_core::setup::{self, Outcome, Status, Tool, ToolPrefs, cap_nickname};
 use rune::{TextEdit, Waker};
 
 const NICKNAME_DEBOUNCE: Duration = Duration::from_millis(600);
@@ -91,7 +91,10 @@ impl Agents {
 
     pub fn load_at(data_dir: Option<PathBuf>) -> Self {
         let dir = data_dir.as_deref().map_or_else(feeder_core::data_dir, Path::to_path_buf);
-        Self { prefs: ToolPrefs::load(&dir), data_dir, ..Self::default() }
+        let mut agents = Self::default();
+        agents.prefs = ToolPrefs::load(&dir);
+        agents.data_dir = data_dir;
+        agents
     }
 
     pub fn is_preview(&self) -> bool {
@@ -141,7 +144,7 @@ impl Agents {
 
     pub fn on_nickname_change(&mut self, tool: Tool) {
         let raw = self.nickname_edits.get(&tool).map_or_default(|edit| edit.text.clone());
-        let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(TOOL_NICKNAME_CHARS).collect();
+        let cleaned = cap_nickname(&raw);
         if cleaned != raw
             && let Some(edit) = self.nickname_edits.get_mut(&tool)
         {
@@ -483,6 +486,12 @@ fn run(rx: &mpsc::Receiver<Job>, inbox: &Mutex<Vec<Msg>>) {
     }
 }
 
+impl Drop for Agents {
+    fn drop(&mut self) {
+        self.flush_nicknames();
+    }
+}
+
 fn unlink(tool: Tool, bin: &Path) -> Link {
     let skipped = setup::disconnect(tool).into_iter().find_map(|(_, outcome)| match outcome {
         Outcome::Skipped(why) => Some(why),
@@ -530,7 +539,10 @@ mod tests {
     fn stopped_worker() -> Agents {
         let (tx, rx) = mpsc::channel();
         drop(rx);
-        Agents { rows: Some(vec![(Tool::ClaudeCode, Link::Missing)]), worker: Some(tx), ..Agents::default() }
+        let mut agents = Agents::default();
+        agents.rows = Some(vec![(Tool::ClaudeCode, Link::Missing)]);
+        agents.worker = Some(tx);
+        agents
     }
 
     #[test]
@@ -548,6 +560,24 @@ mod tests {
         let mut agents = stopped_worker();
         agents.install_cli(None);
         assert!(matches!(agents.cli, CliStatus::Failed(_)));
+    }
+
+    #[test]
+    fn quitting_with_a_pending_nickname_still_saves_it() {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("feeder-nickname-drop-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        {
+            let mut agents = Agents::load_at(Some(dir.clone()));
+            agents.start_nickname_edit(Tool::ClaudeCode);
+            agents.nickname_edit_mut(Tool::ClaudeCode).replace_text("Work Claude".to_string());
+            agents.on_nickname_change(Tool::ClaudeCode);
+            assert!(agents.next_nickname_due().is_some(), "the save is still debounced");
+        }
+        assert_eq!(ToolPrefs::load(&dir).nickname(Tool::ClaudeCode), Some("Work Claude"));
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -602,7 +632,9 @@ mod tests {
 
     #[test]
     fn stale_scan_generation_does_not_overwrite_newer_link() {
-        let mut agents = Agents { scan_generation: 2, rows: Some(vec![(Tool::ClaudeCode, Link::Connected)]), ..Agents::default() };
+        let mut agents = Agents::default();
+        agents.scan_generation = 2;
+        agents.rows = Some(vec![(Tool::ClaudeCode, Link::Connected)]);
         send(&agents.inbox, None, Msg::Scanned(1, vec![(Tool::ClaudeCode, Link::Missing)], Vec::new(), CliStatus::NotInstalled));
         assert!(!agents.take());
         assert_eq!(agents.link(Tool::ClaudeCode), Some(&Link::Connected));

@@ -255,19 +255,6 @@ pub struct ReplyArgs {
     pub json: bool,
 }
 
-fn reply_json(reply: &feeder_core::Reply) -> serde_json::Value {
-    json!({
-        "id": reply.id,
-        "update_id": reply.update_id,
-        "project_id": reply.project_id,
-        "author": reply.author,
-        "from_human": reply.from_human,
-        "body": reply.body,
-        "created_at": reply.created_at,
-        "read_at": reply.read_at,
-    })
-}
-
 pub fn reply(store: &Store, args: ReplyArgs, out: &mut dyn Write) -> CliResult<()> {
     let body = read_body(&args.message)?;
     let from_human = !args.from_agent;
@@ -278,7 +265,7 @@ pub fn reply(store: &Store, args: ReplyArgs, out: &mut dyn Write) -> CliResult<(
     };
     let reply = store.add_reply(args.id, &author, from_human, &body)?;
     if args.json {
-        writeln!(out, "{}", reply_json(&reply))?;
+        writeln!(out, "{}", crate::render::reply_json(&reply, crate::render::ReplyShape::Record))?;
     } else {
         writeln!(out, "Replied to update #{} as {}.", args.id, terminal_text(&reply.author))?;
     }
@@ -324,7 +311,7 @@ pub fn replies(store: &Store, args: &RepliesArgs, out: &mut dyn Write) -> CliRes
         let list: Vec<_> = replies
             .iter()
             .map(|reply| {
-                let mut value = reply_json(reply);
+                let mut value = crate::render::reply_json(reply, crate::render::ReplyShape::Record);
                 value["project"] = json!(names.get(&reply.project_id).cloned().unwrap_or_default());
                 value
             })

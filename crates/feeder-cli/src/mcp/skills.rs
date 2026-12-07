@@ -116,6 +116,24 @@ struct ManageArgs {
     skip: Option<Vec<String>>,
 }
 
+impl ManageArgs {
+    fn reject_unused(&self, allowed: &[&str]) -> Result<(), String> {
+        let given = [
+            ("name", self.name.is_some()),
+            ("path", self.path.is_some()),
+            ("force", self.force.is_some()),
+            ("description", self.description.is_some()),
+            ("body", self.body.is_some()),
+            ("files", self.files.is_some()),
+            ("skip", self.skip.is_some()),
+        ];
+        match given.iter().find(|(field, present)| *present && !allowed.contains(field)) {
+            Some((field, _)) => Err(format!("`{field}` doesn't apply to `{}`", self.action)),
+            None => Ok(()),
+        }
+    }
+}
+
 pub(super) fn has_tool(name: &str) -> bool {
     SKILL_TOOLS.contains(&name)
 }
@@ -376,6 +394,7 @@ impl Server {
         let force = parsed.force.unwrap_or(false);
         match parsed.action.as_str() {
             "install" => {
+                parsed.reject_unused(&["path", "force", "skip"])?;
                 let skip = parsed.skip.unwrap_or_default();
                 let report = match parsed.path.as_deref() {
                     Some(path) => store.import_skills_excluding(&self.base(Some(path)), force, &skip),
@@ -401,6 +420,7 @@ impl Server {
                 Ok(ToolOutput::text(text, data))
             }
             "update" => {
+                parsed.reject_unused(&["name", "force"])?;
                 let names: Option<Vec<String>> = parsed.name.map(|name| vec![name]);
                 let reports = store.sync_skills(names.as_deref(), force).map_err(|e| e.to_string())?;
                 let updated: Vec<&str> =
@@ -422,17 +442,20 @@ impl Server {
                             feeder_core::SyncOutcome::Updated => "updated",
                             feeder_core::SyncOutcome::Diverged => "diverged",
                             feeder_core::SyncOutcome::MissingUpstream(_) => "missing",
+                            feeder_core::SyncOutcome::LocalUnreadable(_) => "unreadable",
                         }
                     })).collect::<Vec<_>>(),
                 });
                 Ok(ToolOutput::text(text, data))
             }
             "remove" => {
+                parsed.reject_unused(&["name"])?;
                 let name = parsed.name.ok_or("`name` is required to remove a skill")?;
                 store.remove_skill(&name).map_err(|e| e.to_string())?;
                 Ok(ToolOutput::text(format!("Removed skill {name}."), json!({ "action": "remove", "name": name })))
             }
             "create" => {
+                parsed.reject_unused(&["name", "description", "body", "files"])?;
                 let name = parsed.name.ok_or("`name` is required to create a skill")?;
                 let description = parsed.description.ok_or("`description` is required to create a skill")?;
                 let mut draft = SkillDraft::new(name, description, parsed.body.unwrap_or_default());
@@ -457,7 +480,11 @@ impl Server {
         event.detail = Some(format!("{} skills listed", visible.skills.len()));
         event.left_out = visible.hidden;
         let all = visible.skills;
-        let offset: usize = params.get("cursor").and_then(Value::as_str).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let offset: usize = match params.get("cursor") {
+            None | Some(Value::Null) => 0,
+            Some(Value::String(raw)) => raw.parse().map_err(|_| (-32602, format!("invalid cursor: {raw}")))?,
+            Some(_) => return Err((-32602, "`cursor` must be a string".into())),
+        };
         let mut skills = Vec::new();
         for skill in all.iter().skip(offset).take(PAGE) {
             let manifest = store.skill_manifest(&skill.name).map_err(|e| (-32603, e.to_string()))?;
@@ -469,8 +496,9 @@ impl Server {
             "ttlMs": TTL_MS,
             "cacheScope": "private",
         });
-        if offset + PAGE < all.len() {
-            result["nextCursor"] = json!((offset + PAGE).to_string());
+        let next = offset.saturating_add(PAGE);
+        if next < all.len() {
+            result["nextCursor"] = json!(next.to_string());
         }
         if offset == 0 {
             self.log_skill_event(&store, event, started);
@@ -740,6 +768,53 @@ mod tests {
         let removed = call(&mut server, "manage_skills", json!({ "action": "remove", "name": "my-skill" }));
         assert!(text(&removed).contains("Removed skill my-skill"));
         assert!(call(&mut server, "list_skills", json!({})).pointer("/result/structuredContent/skills/0").is_none());
+    }
+
+    #[test]
+    fn manage_skills_rejects_arguments_for_another_action() {
+        let store_dir = TempDir::new("mcp-skills-args");
+        let mut server = Server::new(None, store_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        let wrong = call(&mut server, "manage_skills", json!({ "action": "remove", "name": "x", "path": "/tmp" }));
+        assert!(text(&wrong).contains("`path` doesn't apply to `remove`"), "{wrong}");
+        let created =
+            call(&mut server, "manage_skills", json!({ "action": "create", "name": "ok-skill", "description": "Fine.", "body": "Body" }));
+        assert_eq!(created.pointer("/result/isError"), Some(&json!(false)), "{created}");
+        let extra = call(&mut server, "manage_skills", json!({ "action": "create", "name": "other", "force": true }));
+        assert!(text(&extra).contains("`force` doesn't apply to `create`"), "{extra}");
+    }
+
+    #[test]
+    fn every_callable_skill_tool_is_advertised_and_dispatched() {
+        let list = tools();
+        let advertised: Vec<&str> = list.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for name in SKILL_TOOLS {
+            assert!(advertised.contains(&name), "{name} is callable but never advertised");
+            assert!(has_tool(name));
+        }
+        for name in &advertised {
+            assert!(SKILL_TOOLS.contains(name), "{name} is advertised but not dispatched");
+        }
+    }
+
+    #[test]
+    fn skills_list_rejects_a_bad_cursor_and_pages_by_offset() {
+        let store_dir = TempDir::new("mcp-skills-cursor");
+        let store = Store::open(store_dir.path()).unwrap();
+        for name in ["alpha", "beta", "gamma"] {
+            store.create_skill(&SkillDraft::new(name, format!("{name} skill"), "Body")).unwrap();
+        }
+        drop(store);
+        let mut server = Server::new(None, store_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        for cursor in [json!("not-a-number"), json!("999999999999999999999999999"), json!(3)] {
+            let response = rpc(&mut server, 1, "skills/list", json!({ "cursor": cursor }));
+            assert_eq!(response.pointer("/error/code"), Some(&json!(-32602)), "{response}");
+        }
+        let all = rpc(&mut server, 2, "skills/list", json!({}));
+        let names: Vec<&str> = all["result"]["skills"].as_array().unwrap().iter().filter_map(|s| s["uri"].as_str()).collect();
+        assert_eq!(names, ["skill://alpha/SKILL.md", "skill://beta/SKILL.md", "skill://gamma/SKILL.md"]);
+        let page = rpc(&mut server, 3, "skills/list", json!({ "cursor": "2" }));
+        assert_eq!(page["result"]["skills"][0]["uri"], "skill://gamma/SKILL.md");
+        assert_eq!(page["result"]["skills"].as_array().unwrap().len(), 1);
     }
 
     #[test]

@@ -982,3 +982,30 @@ fn collection_tint(kind: CollectionKind, id: &str, p: &Palette) -> (Color, Color
     };
     if p.dark { (oklch(0.28, 0.04, hue).alpha(0.6), oklch(0.80, 0.11, hue)) } else { (oklch(0.93, 0.035, hue), oklch(0.46, 0.12, hue)) }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn domain_tints_follow_the_domain_not_the_id() {
+        let light = style::palette(false);
+        let engineering = CollectionKind::Domain(DomainCategory::Engineering);
+        let design = CollectionKind::Domain(DomainCategory::DesignMotion);
+
+        assert_eq!(collection_tint(engineering, "one", &light), collection_tint(engineering, "two", &light));
+        assert_ne!(collection_tint(engineering, "one", &light), collection_tint(design, "one", &light));
+    }
+
+    #[test]
+    fn suite_tints_stay_stable_per_package_and_spread_across_packages() {
+        let light = style::palette(false);
+        let dark = style::palette(true);
+        let ids = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"];
+        let tints: Vec<_> = ids.iter().map(|id| collection_tint(CollectionKind::Suite, id, &light)).collect();
+
+        assert_eq!(tints[0], collection_tint(CollectionKind::Suite, ids[0], &light));
+        assert!(tints.windows(2).any(|pair| pair[0] != pair[1]));
+        assert_ne!(collection_tint(CollectionKind::Suite, ids[0], &dark), tints[0]);
+    }
+}

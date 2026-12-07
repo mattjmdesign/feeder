@@ -187,6 +187,9 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
             for report in &reports {
                 match &report.outcome {
                     SyncOutcome::Diverged => println!("Kept your edits: {} (use --force to replace them)", terminal_text(&report.name)),
+                    SyncOutcome::LocalUnreadable(reason) => {
+                        println!("Kept {} because its local copy can't be read: {}", terminal_text(&report.name), terminal_text(reason))
+                    }
                     SyncOutcome::MissingUpstream(path) => {
                         println!("Missing upstream for {}: {}", terminal_text(&report.name), terminal_text(&path.display().to_string()));
                     }
@@ -337,5 +340,6 @@ fn outcome_name(outcome: &SyncOutcome) -> &'static str {
         SyncOutcome::Updated => "updated",
         SyncOutcome::Diverged => "diverged",
         SyncOutcome::MissingUpstream(_) => "missing",
+        SyncOutcome::LocalUnreadable(_) => "unreadable",
     }
 }

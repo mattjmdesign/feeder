@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use super::Server;
 use super::protocol::rpc_error;
 use crate::project_json;
+use crate::render::{media_lines, pending_decision_line, unread_reply_line};
 use std::fmt::Write as _;
 
 impl Server {
@@ -130,16 +131,14 @@ impl Server {
                     let _ = write!(md, "\n## Unread human replies ({})\n", unread.len());
                     for r in &unread {
                         let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
-                        let _ =
-                            write!(md, "\n- reply #{} ({pname}, update #{}, {}): {}\n", r.id, r.update_id, ago(r.created_at, now), r.body);
+                        let _ = write!(md, "\n{}\n", unread_reply_line(pname, r, now));
                     }
                 }
                 if !needs_you.is_empty() {
                     let _ = write!(md, "\n## Open Decision / Blocked cards ({})\n", needs_you.len());
                     for s in &needs_you {
                         let Some(pending) = s.pending.as_ref() else { continue };
-                        let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
-                        let _ = write!(md, "\n- {} #{} ({when}): {}\n", s.project.name, pending.update_id, pending.body);
+                        let _ = write!(md, "\n{}\n", pending_decision_line(&s.project.name, pending, s.last_at, now));
                     }
                 }
             }
@@ -192,12 +191,8 @@ impl Server {
                     let branch = u.branch.as_deref().map_or_default(|b| format!(" · `{b}`"));
                     let diff = u.diff_stat.as_deref().map_or_default(|d| format!(" · `{d}`"));
                     let _ = write!(md, "\n## {} · {}{branch}{diff} (#{})\n\n{}\n", u.agent, ago(u.created_at, now), u.id, u.body);
-                    if !u.media.is_empty() {
-                        for m in &u.media {
-                            let _ = write!(md, "\n[media: {}]\n", m.path.display());
-                        }
-                    } else if let Some(shot) = &u.screenshot {
-                        let _ = write!(md, "\n[media: {}]\n", shot.display());
+                    for line in media_lines(&u) {
+                        let _ = write!(md, "\n{line}\n");
                     }
                     for r in replies.iter().filter(|r| r.update_id == u.id) {
                         let _ = write!(md, "\n- **{}** ({}): {}\n", r.author, ago(r.created_at, now), r.body);
@@ -266,5 +261,159 @@ impl Server {
             }),
             _ => rpc_error(id, -32602, "unknown prompt; use `update` or `lesson`"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use feeder_core::{HUMAN_AUTHOR, NewUpdate, OnSimilar, PageDraft, Project, Store};
+
+    fn test_server(tag: &str) -> (TempDir, TempDir, Server) {
+        let home = TempDir::new(tag);
+        let work = TempDir::new(&format!("{tag}-work"));
+        let server = Server::new(Some("codex".into()), work.path().to_path_buf(), Some(home.path().to_path_buf()));
+        (home, work, server)
+    }
+
+    fn read(server: &Server, uri: &str) -> Result<Value, (i64, String)> {
+        server.resources_read(&json!({ "uri": uri }))
+    }
+
+    fn markdown(result: &Value) -> &str {
+        result["contents"][0]["text"].as_str().unwrap()
+    }
+
+    fn post(store: &Store, project: &Project, body: &str) {
+        store.post(project.id, NewUpdate { agent: "Codex".into(), body: body.into(), ..NewUpdate::default() }).unwrap();
+    }
+
+    #[test]
+    fn reading_without_a_uri_is_invalid_params() {
+        let (_home, _work, server) = test_server("mcp-resource-uri-required");
+        for params in [json!({}), json!({ "uri": "   " }), json!({ "uri": 7 })] {
+            let (code, message) = server.resources_read(&params).unwrap_err();
+            assert_eq!(code, -32602);
+            assert_eq!(message, "`uri` is required");
+        }
+    }
+
+    #[test]
+    fn documented_uris_resolve_to_markdown_and_json() {
+        let (home, _work, server) = test_server("mcp-resources-parse");
+        let page = {
+            let store = Store::open(home.path()).unwrap();
+            let project = store.project_named("Alpha", None).unwrap();
+            post(&store, &project, "Done: shipped the feed resource.");
+            store
+                .create_page(PageDraft::new("Busy timeout", "Set PRAGMA busy_timeout = 5000."), HUMAN_AUTHOR, None, OnSimilar::Allow)
+                .unwrap()
+        };
+
+        let index = read(&server, "feeder://library").unwrap();
+        assert_eq!(index["contents"][0]["uri"], json!("feeder://library"));
+        assert_eq!(index["contents"][0]["mimeType"], json!("text/markdown"));
+        assert!(markdown(&index).contains("# Feeder Library"));
+        assert!(markdown(&index).contains("Busy timeout"));
+
+        let legacy_index = read(&server, "feeder://notebook").unwrap();
+        assert!(markdown(&legacy_index).contains("Busy timeout"));
+
+        let note_uri = format!("feeder://library/{}", page.id);
+        let note = read(&server, &note_uri).unwrap();
+        assert_eq!(note["contents"][0]["uri"], json!(note_uri));
+        assert!(markdown(&note).contains("PRAGMA busy_timeout = 5000."));
+
+        let legacy_note_uri = format!("feeder://notebook/{}", page.id);
+        let legacy_note = read(&server, &legacy_note_uri).unwrap();
+        assert!(markdown(&legacy_note).contains("PRAGMA busy_timeout = 5000."));
+
+        let feed = read(&server, "feeder://project/alpha/feed").unwrap();
+        assert!(markdown(&feed).starts_with("# Alpha"), "{}", markdown(&feed));
+        assert!(markdown(&feed).contains("shipped the feed resource"));
+
+        let projects = read(&server, "feeder://projects").unwrap();
+        assert_eq!(projects["contents"][0]["mimeType"], json!("application/json"));
+        let list: Value = serde_json::from_str(markdown(&projects)).unwrap();
+        assert_eq!(list[0]["name"], json!("Alpha"));
+        assert!(list[0].get("updates").is_some());
+        assert!(list[0].get("active_pulse").is_some());
+    }
+
+    #[test]
+    fn unknown_uris_and_missing_targets_are_resource_not_found() {
+        let (home, _work, server) = test_server("mcp-resources-missing");
+        {
+            let store = Store::open(home.path()).unwrap();
+            store.project_named("Alpha", None).unwrap();
+        }
+        for uri in [
+            "feeder://nope",
+            "feeder://library/",
+            "feeder://library/not-a-number",
+            "feeder://library/999",
+            "feeder://project/missing/feed",
+            "feeder://project/alpha",
+            "feeder://project//feed",
+            "feeder://project/alpha/feed/extra",
+        ] {
+            let (code, message) = read(&server, uri).unwrap_err();
+            assert_eq!(code, -32002, "{uri}");
+            assert!(message.contains("not found"), "{uri}: {message}");
+        }
+    }
+
+    #[test]
+    fn listings_cover_live_projects_and_the_templates_resolve() {
+        let (home, _work, server) = test_server("mcp-resources-list");
+        let page = {
+            let store = Store::open(home.path()).unwrap();
+            store.project_named("Alpha", None).unwrap();
+            let beta = store.project_named("Beta", None).unwrap();
+            store.set_archived(beta.id, true).unwrap();
+            store
+                .create_page(PageDraft::new("Release order", "Run scripts/changelog.sh --check."), HUMAN_AUTHOR, None, OnSimilar::Allow)
+                .unwrap()
+        };
+
+        let listed = server.resources_list().unwrap();
+        let resources = listed["resources"].as_array().unwrap();
+        let uris: Vec<&str> = resources.iter().filter_map(|entry| entry["uri"].as_str()).collect();
+        for fixed in ["feeder://projects", "feeder://pending", "feeder://library", "feeder://skills", "feeder://health"] {
+            assert!(uris.contains(&fixed), "{fixed} is missing from resources/list");
+        }
+        assert!(uris.contains(&"feeder://project/alpha/feed"));
+        assert!(!uris.contains(&"feeder://project/beta/feed"), "archived projects get no feed resource");
+        for entry in resources {
+            assert!(entry["name"].is_string(), "{entry} has no name");
+            assert!(entry["mimeType"].is_string(), "{entry} has no mime type");
+        }
+
+        let templates = server.resource_templates_list();
+        let templates = templates["resourceTemplates"].as_array().unwrap();
+        let feed_template = templates.iter().find(|t| t["uriTemplate"] == "feeder://project/{slug}/feed").unwrap();
+        let note_template = templates.iter().find(|t| t["uriTemplate"] == "feeder://library/{id}").unwrap();
+        let feed_uri = feed_template["uriTemplate"].as_str().unwrap().replace("{slug}", "alpha");
+        let note_uri = note_template["uriTemplate"].as_str().unwrap().replace("{id}", &page.id.to_string());
+        assert!(read(&server, &feed_uri).is_ok(), "the feed template resolves");
+        assert!(read(&server, &note_uri).is_ok(), "the note template resolves");
+    }
+
+    #[test]
+    fn prompts_are_listed_and_unknown_names_report_invalid_params() {
+        let (_home, _work, server) = test_server("mcp-prompts");
+        let listed = server.prompts_list();
+        let names: Vec<&str> = listed["prompts"].as_array().unwrap().iter().filter_map(|prompt| prompt["name"].as_str()).collect();
+        assert_eq!(names, ["update", "lesson"]);
+
+        let got = server.prompts_get(&json!(7), &json!({ "name": "update" }));
+        assert_eq!(got["id"], json!(7));
+        assert_eq!(got["result"]["messages"][0]["role"], json!("user"));
+        let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.contains("post_update"), "{text}");
+
+        let missing = server.prompts_get(&json!(8), &json!({ "name": "nope" }));
+        assert_eq!(missing["error"]["code"], json!(-32602));
     }
 }

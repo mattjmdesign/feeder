@@ -1,10 +1,10 @@
 mod activity;
 mod files;
 mod frontmatter;
+pub(crate) mod homes;
 mod package;
 mod search;
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -74,54 +74,7 @@ pub fn default_skill_roots() -> Vec<SkillRoot> {
         return Vec::new();
     };
     let claude_config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
-    skill_roots_under(&home, claude_config.as_deref())
-}
-
-fn skill_roots_under(home: &Path, claude_config_dir: Option<&Path>) -> Vec<SkillRoot> {
-    let mut candidates = vec![
-        ("Shared agents", home.join(".agents/skills")),
-        ("Claude Code", home.join(".claude/skills")),
-        ("Codex", home.join(".codex/skills")),
-        ("OpenCode", home.join(".config/opencode/skills")),
-        ("Antigravity", home.join(".gemini/antigravity/skills")),
-        ("Gemini", home.join(".gemini/skills")),
-        ("Cursor", home.join(".cursor/skills")),
-    ];
-    for dir in t3_config_dirs_under(home) {
-        candidates.push(("T3 Code", dir.join("skills")));
-    }
-    if let Some(dir) = claude_config_dir
-        && !dir.as_os_str().is_empty()
-    {
-        candidates.push(("Claude Code", dir.join("skills")));
-    }
-    let mut seen = HashSet::new();
-    let mut roots = Vec::new();
-    for (tool, path) in candidates {
-        if !path.is_dir() {
-            continue;
-        }
-        let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen.insert(key) {
-            roots.push(SkillRoot { tool, path });
-        }
-    }
-    roots
-}
-
-fn t3_config_dirs_under(home: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(home) else {
-        return Vec::new();
-    };
-    let mut dirs: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_dir() && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".claude-") && n.ends_with("-t3"))
-        })
-        .collect();
-    dirs.sort();
-    dirs
+    homes::roots(&home, claude_config.as_deref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +134,7 @@ pub enum SyncOutcome {
     Updated,
     Diverged,
     MissingUpstream(PathBuf),
+    LocalUnreadable(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,11 +201,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             PRIMARY KEY (skill_id, path)
         );",
     )?;
-    let mut stmt = conn.prepare("PRAGMA table_info(skills)")?;
-    let cols: Vec<String> = stmt.query_map([], |row| row.get(1))?.collect::<rusqlite::Result<_>>()?;
-    if !cols.iter().any(|col| col == "source_repo") {
-        conn.execute("ALTER TABLE skills ADD COLUMN source_repo TEXT", [])?;
-    }
+    crate::ensure_column(conn, "skills", "source_repo", "TEXT")?;
     activity::migrate(conn)
 }
 
@@ -297,10 +247,11 @@ impl Store {
 
     fn import_skills_inner(&self, root: &Path, force: bool, skip: &[String], skip_managed: bool) -> Result<ImportReport> {
         let mut report = ImportReport::default();
+        let roots = default_skill_roots();
         for dir in
             discover(root)?.into_iter().filter(|dir| !is_skipped(dir, skip) && (!skip_managed || !dir.join(MANAGED_MARKER).is_file()))
         {
-            match self.import_one(&dir, force) {
+            match self.import_one(&dir, force, &roots) {
                 Ok(ImportOutcome::New(name)) => report.imported.push(name),
                 Ok(ImportOutcome::Updated(name)) => report.updated.push(name),
                 Ok(ImportOutcome::Unchanged(name)) => report.unchanged.push(name),
@@ -326,7 +277,7 @@ impl Store {
         Ok(report)
     }
 
-    fn import_one(&self, dir: &Path, force: bool) -> Result<ImportOutcome> {
+    fn import_one(&self, dir: &Path, force: bool, roots: &[SkillRoot]) -> Result<ImportOutcome> {
         let parsed = frontmatter::parse(&std::fs::read_to_string(dir.join(SKILL_FILE))?)?;
         let tree = read_tree(dir)?;
         if !tree.files.iter().any(|file| file.path == SKILL_FILE) {
@@ -334,17 +285,17 @@ impl Store {
         }
         let source = dir.canonicalize()?;
         let Some(existing) = self.skill(&parsed.name)? else {
-            self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source))?;
+            self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source), roots)?;
             return Ok(ImportOutcome::New(parsed.name));
         };
         if existing.content_hash == tree.hash {
             if existing.source.is_none() {
                 self.connection().execute(
                     "UPDATE skills SET source = ?1, source_repo = ?2, source_hash = ?3, synced_at = ?4 WHERE id = ?5",
-                    params![source.display().to_string(), package_repo(&source), tree.hash, now_ms(), existing.id],
+                    params![source.display().to_string(), package_repo(&source, roots), tree.hash, now_ms(), existing.id],
                 )?;
             } else if existing.source_repo.is_none()
-                && let Some(repo) = package_repo(&source)
+                && let Some(repo) = package_repo(&source, roots)
             {
                 self.connection().execute("UPDATE skills SET source_repo = ?1 WHERE id = ?2", params![repo, existing.id])?;
             }
@@ -357,16 +308,24 @@ impl Store {
                 incoming: source,
             }));
         }
-        self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source))?;
+        self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source), roots)?;
         Ok(ImportOutcome::Updated(parsed.name))
     }
 
-    fn install_tree(&self, name: &str, source_dir: &Path, tree: &SkillTree, description: &str, source: Option<&Path>) -> Result<()> {
+    fn install_tree(
+        &self,
+        name: &str,
+        source_dir: &Path,
+        tree: &SkillTree,
+        description: &str,
+        source: Option<&Path>,
+        roots: &[SkillRoot],
+    ) -> Result<()> {
         let staging = self.stage_tree(name, |staging| files::copy_tree(source_dir, staging, &tree.files))?;
         self.swap_in(name, &staging)?;
         let now = now_ms();
         let recorded = source.map(|path| path.display().to_string());
-        let source_repo = source.and_then(package_repo);
+        let source_repo = source.and_then(|path| package_repo(path, roots));
         let source_hash = source.map(|_| tree.hash.as_str());
         self.in_transaction(|store| {
             let conn = store.connection();
@@ -429,10 +388,11 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?,
             None => self.skills()?,
         };
-        targets.iter().map(|skill| Ok(SyncReport { name: skill.name.clone(), outcome: self.sync_one(skill, force)? })).collect()
+        let roots = default_skill_roots();
+        targets.iter().map(|skill| Ok(SyncReport { name: skill.name.clone(), outcome: self.sync_one(skill, force, &roots)? })).collect()
     }
 
-    fn sync_one(&self, skill: &Skill, force: bool) -> Result<SyncOutcome> {
+    fn sync_one(&self, skill: &Skill, force: bool, roots: &[SkillRoot]) -> Result<SyncOutcome> {
         let Some(source) = &skill.source else {
             return Ok(SyncOutcome::Manual);
         };
@@ -444,12 +404,19 @@ impl Store {
         if skill.source_hash.as_deref() == Some(tree.hash.as_str()) {
             return Ok(SyncOutcome::UpToDate);
         }
-        let local = read_tree(&self.skill_root().join(&skill.name))
-            .map_or_else(|_| skill.source_hash.clone().unwrap_or_default(), |tree| tree.hash);
+        let local_dir = self.skill_root().join(&skill.name);
+        let local = if local_dir.exists() {
+            match read_tree(&local_dir) {
+                Ok(tree) => tree.hash,
+                Err(error) => return Ok(SyncOutcome::LocalUnreadable(format!("{}: {error}", local_dir.display()))),
+            }
+        } else {
+            skill.source_hash.clone().unwrap_or_default()
+        };
         if !force && skill.source_hash.as_deref() != Some(local.as_str()) {
             return Ok(SyncOutcome::Diverged);
         }
-        self.install_tree(&skill.name, source, &tree, &parsed.description, Some(source))?;
+        self.install_tree(&skill.name, source, &tree, &parsed.description, Some(source), roots)?;
         Ok(SyncOutcome::Updated)
     }
 
@@ -592,8 +559,8 @@ fn is_skipped(dir: &Path, skip: &[String]) -> bool {
 const SKILL_LOCK_FILE: &str = ".skill-lock.json";
 const SKILL_LOCK_SEARCH_DEPTH: usize = 3;
 
-fn package_repo(path: &Path) -> Option<String> {
-    let in_agent_folder = default_skill_roots().iter().any(|root| path.starts_with(&root.path));
+fn package_repo(path: &Path, roots: &[SkillRoot]) -> Option<String> {
+    let in_agent_folder = roots.iter().any(|root| path.starts_with(&root.path));
     let shared_lock_dir = dirs::home_dir().filter(|_| in_agent_folder).map(|home| home.join(".agents"));
     package_repo_with_shared_lock(path, shared_lock_dir.as_deref())
 }
@@ -849,6 +816,19 @@ mod tests {
     }
 
     #[test]
+    fn sync_never_overwrites_a_local_copy_it_cannot_read() {
+        let t = Scratch::new("sync-unreadable");
+        t.store.import_skills(&t.upstream, false).unwrap();
+        std::os::unix::fs::symlink(t.dir.join("missing-target"), t.local("references/broken.md")).unwrap();
+        t.edit_upstream("check two\n");
+        let report = &t.store.sync_skills(None, false).unwrap()[0];
+        assert!(matches!(&report.outcome, SyncOutcome::LocalUnreadable(reason) if reason.contains("No such file")), "{report:?}");
+        assert_eq!(std::fs::read(t.local("references/check.md")).unwrap(), b"check one\n");
+        std::fs::remove_file(t.local("references/broken.md")).unwrap();
+        assert_eq!(t.store.sync_skills(None, false).unwrap()[0].outcome, SyncOutcome::Updated);
+    }
+
+    #[test]
     fn removing_a_skill_deletes_its_folder_and_row() {
         let t = Scratch::new("remove");
         t.store.import_skills(&t.upstream, false).unwrap();
@@ -981,7 +961,7 @@ mod tests {
         std::fs::write(managed.join(MANAGED_MARKER), "feeder\n").unwrap();
         std::fs::write(user_skill.join(SKILL_FILE), "---\nname: custom-skill\ndescription: Custom.\n---\nBody\n").unwrap();
 
-        let roots = skill_roots_under(&home, Some(&home.join(".claude")));
+        let roots = homes::roots(&home, Some(&home.join(".claude")));
         let tools: Vec<&str> = roots.iter().map(|r| r.tool).collect();
         assert_eq!(tools, vec!["Claude Code", "Antigravity", "T3 Code"]);
 

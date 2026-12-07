@@ -111,14 +111,14 @@ fn desired_slides(s: &State) -> Vec<MediaSlide> {
             let visible = feed::visible_feed(s);
             let range = row_window(s.project_visible_rows.as_ref(), visible.len());
             for u in &visible[range] {
-                collect_update_slides(s, u, false, &mut add);
+                collect_update_slides(s, u, &mut add);
             }
         }
     } else if s.nav.tab == Tab::Feed {
         let visible = s.filtered_timeline();
         let range = row_window(s.feed_visible_rows.as_ref(), visible.len());
         for (u, _) in &visible[range] {
-            collect_update_slides(s, u, false, &mut add);
+            collect_update_slides(s, u, &mut add);
         }
     }
 
@@ -139,19 +139,13 @@ fn desired_slides(s: &State) -> Vec<MediaSlide> {
     needed.into_values().collect()
 }
 
-fn collect_update_slides(s: &State, u: &FeedUpdate, all_slides: bool, add: &mut impl FnMut(MediaSlide)) {
+fn collect_update_slides(s: &State, u: &FeedUpdate, add: &mut impl FnMut(MediaSlide)) {
     let slides = media_slides(u);
     if slides.is_empty() {
         return;
     }
-    if all_slides {
-        for slide in slides {
-            add(slide);
-        }
-    } else {
-        let idx = s.card_slide_index(u.id, slides.len());
-        add(slides.into_iter().nth(idx).expect("card_slide_index is bounded by slides.len()"));
-    }
+    let idx = s.card_slide_index(u.id, slides.len());
+    add(slides.into_iter().nth(idx).expect("card_slide_index is bounded by slides.len()"));
 }
 
 #[cfg(test)]

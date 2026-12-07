@@ -18,16 +18,15 @@ pub struct SkillPackage {
     pub kind: SkillPackageKind,
 }
 
-const TOOL_FOLDERS: [(&str, &str); 8] = [
-    ("/.gemini/antigravity/", "Antigravity"),
-    ("/.gemini/", "Gemini"),
-    ("-t3/", "T3 Code"),
-    ("/.claude/", "Claude Code"),
-    ("/.codex/", "Codex"),
-    ("/.agents/", "Shared agents"),
-    ("/.config/opencode/", "OpenCode"),
-    ("/.cursor/", "Cursor"),
-];
+const PACKAGE_ORDER: [&str; 8] = ["antigravity", "gemini", "t3-code", "claude-code", "codex", "shared", "opencode", "cursor"];
+
+fn package_home(id: &str) -> Option<(&'static str, String)> {
+    if id == "t3-code" {
+        return Some(("T3 Code", "-t3/".to_string()));
+    }
+    let home = super::homes::find(id)?;
+    Some((home.label, format!("/{}", home.dir)))
+}
 
 pub fn skill_package(skill: &Skill) -> SkillPackage {
     if let Some(repo) = skill.source_repo.as_deref().filter(|repo| !repo.is_empty()) {
@@ -37,8 +36,11 @@ pub fn skill_package(skill: &Skill) -> SkillPackage {
         return SkillPackage { id: "manual".to_string(), label: "Manual".to_string(), kind: SkillPackageKind::Manual };
     };
     let text = path.to_string_lossy();
-    if let Some((_, label)) = TOOL_FOLDERS.iter().find(|(fragment, _)| text.contains(fragment)) {
-        return SkillPackage { id: format!("tool:{label}"), label: (*label).to_string(), kind: SkillPackageKind::Tool };
+    if let Some(label) = PACKAGE_ORDER.iter().find_map(|id| {
+        let (label, fragment) = package_home(id)?;
+        text.contains(&fragment).then_some(label)
+    }) {
+        return SkillPackage { id: format!("tool:{label}"), label: label.to_string(), kind: SkillPackageKind::Tool };
     }
     let folder = path
         .parent()
@@ -65,23 +67,7 @@ pub struct NativeSkills {
 }
 
 pub fn native_skill_dirs(client: &str, home: &Path, claude_config_dir: Option<&Path>) -> Option<NativeSkills> {
-    let client = client.to_ascii_lowercase();
-    let claude = claude_config_dir.map_or_else(|| home.join(".claude"), Path::to_path_buf).join("skills");
-    let (tool, dirs) = if client.contains("claude") {
-        ("Claude Code", vec![claude])
-    } else if client.contains("codex") {
-        ("Codex", vec![home.join(".codex/skills"), home.join(".agents/skills")])
-    } else if client.contains("antigravity") {
-        ("Antigravity", vec![home.join(".gemini/antigravity/skills")])
-    } else if client.contains("gemini") {
-        ("Gemini", vec![home.join(".gemini/skills")])
-    } else if client.contains("opencode") {
-        ("OpenCode", vec![home.join(".config/opencode/skills"), home.join(".claude/skills"), home.join(".agents/skills")])
-    } else if client.contains("cursor") {
-        ("Cursor", vec![home.join(".cursor/skills")])
-    } else {
-        return None;
-    };
+    let (tool, dirs) = super::homes::native_dirs(home, claude_config_dir, client)?;
     Some(NativeSkills { tool, dirs })
 }
 

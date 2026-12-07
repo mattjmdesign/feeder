@@ -1,4 +1,4 @@
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -102,22 +102,10 @@ fn codex_login(mut cmd: Command, cancel: &AtomicBool, deadline: Instant, open: i
     let mut input = child.child.stdin.take().ok_or_else(|| io::Error::other("Missing Codex input"))?;
     let output = child.child.stdout.take().ok_or_else(|| io::Error::other("Missing Codex output"))?;
     let (tx, rx) = mpsc::sync_channel(16);
-    std::thread::Builder::new().name("feeder-codex-login".into()).spawn(move || {
-        let mut reader = BufReader::new(output);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            const MAX_LINE: u64 = 256 * 1024;
-            let Ok(bytes) = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) else { break };
-            if bytes == 0 || (!line.ends_with(b"\n") && bytes as u64 == MAX_LINE) {
-                break;
-            }
-            if let Ok(message) = serde_json::from_slice::<Value>(&line)
-                && tx.send(message).is_err()
-            {
-                break;
-            }
-        }
+    const MAX_LINE: u64 = 256 * 1024;
+    feeder_core::process::forward_lines(output, MAX_LINE, "feeder-codex-login", move |line| match serde_json::from_slice::<Value>(line) {
+        Ok(message) => tx.send(message).is_ok(),
+        Err(_) => true,
     })?;
 
     let send = |input: &mut std::process::ChildStdin, request: Value| writeln!(input, "{request}");
@@ -176,22 +164,10 @@ fn antigravity_login(mut cmd: Command, cancel: &AtomicBool, deadline: Instant) -
     let mut input = child.child.stdin.take().ok_or_else(|| io::Error::other("Missing Antigravity input"))?;
     let output = child.child.stdout.take().ok_or_else(|| io::Error::other("Missing Antigravity output"))?;
     let (tx, rx) = mpsc::sync_channel(16);
-    std::thread::Builder::new().name("feeder-agy-login".into()).spawn(move || {
-        let mut reader = BufReader::new(output);
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            const MAX_LINE: u64 = 256 * 1024;
-            let Ok(bytes) = (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) else { break };
-            if bytes == 0 || (!line.ends_with(b"\n") && bytes as u64 == MAX_LINE) {
-                break;
-            }
-            if let Ok(message) = serde_json::from_slice::<Value>(&line)
-                && tx.send(message).is_err()
-            {
-                break;
-            }
-        }
+    const MAX_LINE: u64 = 256 * 1024;
+    feeder_core::process::forward_lines(output, MAX_LINE, "feeder-agy-login", move |line| match serde_json::from_slice::<Value>(line) {
+        Ok(message) => tx.send(message).is_ok(),
+        Err(_) => true,
     })?;
 
     let send = |input: &mut std::process::ChildStdin, request: Value| writeln!(input, "{request}");

@@ -1399,6 +1399,25 @@ pub(crate) fn fts_query(query: &str) -> Option<String> {
     (!terms.is_empty()).then(|| terms.join(" "))
 }
 
+pub fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> rusqlite::Result<bool> {
+    check_identifier(table)?;
+    check_identifier(column)?;
+    let exists: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |row| row.get(0))?;
+    if exists {
+        return Ok(false);
+    }
+    conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
+    Ok(true)
+}
+
+fn check_identifier(name: &str) -> rusqlite::Result<()> {
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return Err(rusqlite::Error::InvalidParameterName(format!("not a SQL identifier: {name}")));
+    }
+    Ok(())
+}
+
 fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -1481,13 +1500,8 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
 }
 
 fn migrate_projects(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(projects)")?;
-    let cols: Vec<String> = stmt.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
-    if !cols.iter().any(|c| c == "archived") {
-        conn.execute("ALTER TABLE projects ADD COLUMN archived INTEGER NOT NULL DEFAULT 0", [])?;
-    }
-    if !cols.iter().any(|c| c == "seen_at") {
-        conn.execute("ALTER TABLE projects ADD COLUMN seen_at INTEGER", [])?;
+    ensure_column(conn, "projects", "archived", "INTEGER NOT NULL DEFAULT 0")?;
+    if ensure_column(conn, "projects", "seen_at", "INTEGER")? {
         conn.execute(
             "UPDATE projects
              SET seen_at = COALESCE((SELECT MAX(created_at) FROM updates WHERE project_id = projects.id), created_at)
@@ -1495,35 +1509,18 @@ fn migrate_projects(conn: &Connection) -> Result<()> {
             [],
         )?;
     }
-    if !cols.iter().any(|c| c == "pinned") {
-        conn.execute("ALTER TABLE projects ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0", [])?;
-    }
-    if !cols.iter().any(|c| c == "brief") {
-        conn.execute("ALTER TABLE projects ADD COLUMN brief TEXT", [])?;
-    }
+    ensure_column(conn, "projects", "pinned", "INTEGER NOT NULL DEFAULT 0")?;
+    ensure_column(conn, "projects", "brief", "TEXT")?;
     Ok(())
 }
 
 fn migrate_updates(conn: &Connection, dir: &Path) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(updates)")?;
-    let cols: Vec<String> = stmt.query_map([], |r| r.get(1))?.collect::<rusqlite::Result<_>>()?;
-    if !cols.iter().any(|c| c == "via") {
-        conn.execute("ALTER TABLE updates ADD COLUMN via TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "branch") {
-        conn.execute("ALTER TABLE updates ADD COLUMN branch TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "diff_stat") {
-        conn.execute("ALTER TABLE updates ADD COLUMN diff_stat TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "commit_sha") {
-        conn.execute("ALTER TABLE updates ADD COLUMN commit_sha TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "attention_dismissed_at") {
-        conn.execute("ALTER TABLE updates ADD COLUMN attention_dismissed_at INTEGER", [])?;
-    }
-    if !cols.iter().any(|c| c == "attention") {
-        conn.execute("ALTER TABLE updates ADD COLUMN attention INTEGER NOT NULL DEFAULT 0", [])?;
+    ensure_column(conn, "updates", "via", "TEXT")?;
+    ensure_column(conn, "updates", "branch", "TEXT")?;
+    ensure_column(conn, "updates", "diff_stat", "TEXT")?;
+    ensure_column(conn, "updates", "commit_sha", "TEXT")?;
+    ensure_column(conn, "updates", "attention_dismissed_at", "INTEGER")?;
+    if ensure_column(conn, "updates", "attention", "INTEGER NOT NULL DEFAULT 0")? {
         let mut stmt = conn.prepare("SELECT id, body FROM updates")?;
         let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
         for (id, body) in rows {
@@ -1538,13 +1535,8 @@ fn migrate_updates(conn: &Connection, dir: &Path) -> Result<()> {
          WHERE attention = 1 AND attention_dismissed_at IS NULL",
         [],
     )?;
-    let added_media_dims = !cols.iter().any(|c| c == "media_w");
-    if added_media_dims {
-        conn.execute("ALTER TABLE updates ADD COLUMN media_w INTEGER", [])?;
-    }
-    if !cols.iter().any(|c| c == "media_h") {
-        conn.execute("ALTER TABLE updates ADD COLUMN media_h INTEGER", [])?;
-    }
+    let added_media_dims = ensure_column(conn, "updates", "media_w", "INTEGER")?;
+    ensure_column(conn, "updates", "media_h", "INTEGER")?;
     if added_media_dims {
         let mut q = conn.prepare("SELECT id, screenshot FROM updates WHERE screenshot IS NOT NULL AND media_w IS NULL")?;
         let existing: Vec<(i64, String)> = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
@@ -1980,6 +1972,20 @@ mod tests {
         assert!(s.unread_human_replies(Some(p.id)).unwrap().is_empty());
         assert_eq!(s.replies_for_updates(&[u.id]).unwrap().len(), 1);
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn ensure_column_adds_once_and_leaves_existing_data() {
+        let (s, dir) = temp_store("ensure-column");
+        let conn = s.connection();
+        conn.execute_batch("CREATE TABLE probe (id INTEGER PRIMARY KEY, kept TEXT); INSERT INTO probe (kept) VALUES ('x');").unwrap();
+        assert!(ensure_column(conn, "probe", "added", "TEXT").unwrap());
+        assert!(!ensure_column(conn, "probe", "added", "TEXT").unwrap());
+        conn.execute("UPDATE probe SET added = 'y'", []).unwrap();
+        assert!(!ensure_column(conn, "probe", "added", "TEXT").unwrap());
+        let joined: String = conn.query_row("SELECT kept || added FROM probe", [], |r| r.get(0)).unwrap();
+        assert_eq!(joined, "xy");
         std::fs::remove_dir_all(dir).ok();
     }
 

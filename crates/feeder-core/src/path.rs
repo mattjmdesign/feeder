@@ -1,18 +1,21 @@
 use std::ffi::OsString;
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub(crate) fn home() -> PathBuf {
     dirs::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 pub(crate) fn t3_config_dirs() -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(home()) else { return vec![] };
+    t3_config_dirs_under(&home())
+}
+
+pub(crate) fn t3_config_dirs_under(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home) else { return vec![] };
     let mut dirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
@@ -76,61 +79,13 @@ fn probe_login_shell_path() -> Vec<PathBuf> {
 
 fn run_path_probe(shell: &Path, args: &[&str], timeout: Duration) -> Option<Vec<PathBuf>> {
     let mut cmd = Command::new(shell);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .env("TERM", "dumb")
-        .env("NO_COLOR", "1")
-        .env("ZSH_TMUX_AUTOSTART", "false");
+    cmd.args(args).env("TERM", "dumb").env("NO_COLOR", "1").env("ZSH_TMUX_AUTOSTART", "false");
     crate::process::start_in_new_session(&mut cmd);
-    let mut child = cmd.spawn().ok()?;
-    let stdout = child.stdout.take()?;
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    if std::thread::Builder::new()
-        .name("feeder-path-probe".into())
-        .spawn(move || {
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            let mut reader = stdout;
-            while buf.len() < PATH_PROBE_BYTES {
-                let limit = (PATH_PROBE_BYTES - buf.len()).min(chunk.len());
-                let Ok(n) = reader.read(&mut chunk[..limit]) else {
-                    break;
-                };
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if String::from_utf8_lossy(&buf).contains(PATH_PROBE_END) {
-                    break;
-                }
-            }
-            let _ = tx.send(buf);
-        })
-        .is_err()
-    {
-        let _ = crate::process::terminate_group(&mut child);
+    let captured = crate::process::capture_with_limit(&mut cmd, timeout, PATH_PROBE_BYTES).ok()?;
+    if !captured.status.success() {
         return None;
     }
-
-    let start = Instant::now();
-    loop {
-        match crate::process::has_exited(child.id()) {
-            Ok(true) => break,
-            Ok(false) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
-            Ok(false) | Err(_) => {
-                let _ = crate::process::terminate_group(&mut child);
-                return None;
-            }
-        }
-    }
-    let output = rx.recv_timeout(Duration::from_millis(100));
-    let status = crate::process::terminate_group(&mut child).ok()?;
-    if !status.success() {
-        return None;
-    }
-    parse_path_probe(&String::from_utf8_lossy(&output.ok()?))
+    parse_path_probe(&String::from_utf8_lossy(&captured.stdout))
 }
 
 fn parse_path_probe(output: &str) -> Option<Vec<PathBuf>> {
@@ -404,6 +359,8 @@ pub(crate) fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::test_support::SetupScratch;
+    use std::process::Stdio;
+    use std::time::Instant;
 
     #[test]
     fn cli_link_preserves_existing_commands_and_removes_only_managed_links() {

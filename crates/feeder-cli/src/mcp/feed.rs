@@ -15,6 +15,7 @@ use super::protocol::{
     ann_destructive, ann_local_idempotent, ann_local_write, ann_read_only, decode_args, non_empty, project_path_schema, project_schema,
 };
 use super::{ImageBlock, Server, ToolOutput};
+use crate::render::{ReplyShape, media_lines, pending_decision_line, reply_json, unread_reply_line};
 use crate::{project_json, todo_json, update_json};
 use std::fmt::Write as _;
 
@@ -374,7 +375,7 @@ impl Server {
                 let _ = write!(text, "\n\nUnread human replies ({}):", unread.len());
                 for r in &unread {
                     let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
-                    let _ = write!(text, "\n- reply #{} ({pname}, update #{}, {}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
+                    let _ = write!(text, "\n{}", unread_reply_line(pname, r, now));
                 }
             }
             let flagged: Vec<_> = projects.iter().filter(|p| p.needs_you).collect();
@@ -382,14 +383,13 @@ impl Server {
                 let _ = write!(text, "\n\nOpen Decision/Blocked cards ({}):", flagged.len());
                 for s in &flagged {
                     let Some(pending) = s.pending.as_ref() else { continue };
-                    let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
-                    let _ = write!(text, "\n- {} #{} ({when}): {}", s.project.name, pending.update_id, pending.body);
+                    let _ = write!(text, "\n{}", pending_decision_line(&s.project.name, pending, s.last_at, now));
                 }
             }
             let unread_json: Vec<_> = unread
                 .iter()
                 .map(|r| {
-                    let mut v = reply_json(r);
+                    let mut v = reply_json(r, ReplyShape::Record);
                     v["project"] = json!(names.get(&r.project_id).cloned().unwrap_or_default());
                     v
                 })
@@ -504,12 +504,13 @@ impl Server {
             .iter()
             .map(|u| {
                 let mut v = update_json(u);
-                v["replies"] = json!(replies.iter().filter(|r| r.update_id == u.id).map(reply_json).collect::<Vec<_>>());
+                v["replies"] =
+                    json!(replies.iter().filter(|r| r.update_id == u.id).map(|r| reply_json(r, ReplyShape::Record)).collect::<Vec<_>>());
                 v
             })
             .collect();
         let todos_json: Vec<_> = todos.iter().map(todo_json).collect();
-        let unread_json: Vec<_> = unread.iter().map(reply_json).collect();
+        let unread_json: Vec<_> = unread.iter().map(|r| reply_json(r, ReplyShape::Record)).collect();
         let mut data = json!({
             "project": project_json(&project),
             "needs_you": needs_you,
@@ -576,7 +577,8 @@ impl Server {
             let _ = write!(text, "\n\n{}", format_update_line(Some(pname), u, &replies, now));
             let mut v = update_json(u);
             v["project"] = json!(pname);
-            v["replies"] = json!(replies.iter().filter(|r| r.update_id == u.id).map(reply_json).collect::<Vec<_>>());
+            v["replies"] =
+                json!(replies.iter().filter(|r| r.update_id == u.id).map(|r| reply_json(r, ReplyShape::Record)).collect::<Vec<_>>());
             list.push(v);
         }
         let images = if include_shots { collect_screenshots(store.dir(), &hits) } else { Vec::new() };
@@ -730,7 +732,7 @@ impl Server {
                 let _ = write!(text, "\n- reply #{} on update #{} ({}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
             }
         }
-        let unread_json: Vec<_> = unread.iter().map(reply_json).collect();
+        let unread_json: Vec<_> = unread.iter().map(|r| reply_json(r, ReplyShape::Record)).collect();
         let added_json: Vec<_> = added_todos.iter().map(todo_json).collect();
         Ok(ToolOutput::text(
             text,
@@ -774,7 +776,7 @@ impl Server {
         } else {
             format!("Replied (#{}) to update #{} as {}.", reply.id, parsed.id, reply.author)
         };
-        Ok(ToolOutput::text(text, json!({ "reply": reply_json(&reply), "marked_replies_read": marked_read })))
+        Ok(ToolOutput::text(text, json!({ "reply": reply_json(&reply, ReplyShape::Record), "marked_replies_read": marked_read })))
     }
 
     fn update_project(&self, args: &Value) -> Result<ToolOutput, String> {
@@ -1068,7 +1070,7 @@ impl Server {
         let unread_json: Vec<_> = unread
             .iter()
             .map(|r| {
-                let mut v = reply_json(r);
+                let mut v = reply_json(r, ReplyShape::Record);
                 v["project"] = json!(names.get(&r.project_id).cloned().unwrap_or_default());
                 v
             })
@@ -1263,19 +1265,6 @@ impl Server {
     }
 }
 
-fn reply_json(r: &Reply) -> Value {
-    json!({
-        "id": r.id,
-        "update_id": r.update_id,
-        "project_id": r.project_id,
-        "author": r.author,
-        "from_human": r.from_human,
-        "body": r.body,
-        "created_at": r.created_at,
-        "read_at": r.read_at,
-    })
-}
-
 fn format_update_line(project: Option<&str>, u: &FeedUpdate, replies: &[Reply], now: i64) -> String {
     let branch = u.branch.as_deref().map_or_default(|b| format!(" · {b}"));
     let diff = u.diff_stat.as_deref().map_or_default(|d| format!(" · {d}"));
@@ -1284,12 +1273,8 @@ fn format_update_line(project: Option<&str>, u: &FeedUpdate, replies: &[Reply], 
         None => format!("── {} · {}{branch}{diff} (#{})", u.agent, ago(u.created_at, now), u.id),
     };
     let mut out = format!("{header}\n{}", u.body);
-    if !u.media.is_empty() {
-        for m in &u.media {
-            let _ = write!(out, "\n[media: {}]", m.path.display());
-        }
-    } else if let Some(shot) = &u.screenshot {
-        let _ = write!(out, "\n[media: {}]", shot.display());
+    for line in media_lines(u) {
+        let _ = write!(out, "\n{line}");
     }
     for r in replies.iter().filter(|r| r.update_id == u.id) {
         let badge = if r.from_human && r.read_at.is_none() { " [unread]" } else { "" };
@@ -1620,4 +1605,289 @@ pub(super) fn tools() -> Vec<Value> {
 
 pub(super) fn has_tool(name: &str) -> bool {
     FEED_TOOLS.iter().any(|tool| tool.name == name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use feeder_core::{MAX_TODO_CHARS, MediaAttachment};
+
+    fn feed_update(id: i64) -> FeedUpdate {
+        FeedUpdate {
+            id,
+            project_id: 1,
+            agent: "Codex".into(),
+            body: "Done: shipped".into(),
+            screenshot: None,
+            media_w: None,
+            media_h: None,
+            media: Vec::new(),
+            branch: None,
+            created_at: 0,
+            diff_stat: None,
+            commit_sha: None,
+            attention_dismissed_at: None,
+            via: None,
+        }
+    }
+
+    fn server_with_store(dir: &TempDir) -> Server {
+        let store = dir.path().join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        Server::new(None, dir.path().to_path_buf(), Some(store))
+    }
+
+    fn error(server: &Server, name: &str, args: &Value) -> String {
+        server.feed_call(name, args).err().unwrap_or_else(|| panic!("{name} unexpectedly accepted {args}"))
+    }
+
+    fn attachment(id: i64, position: usize, path: PathBuf) -> MediaAttachment {
+        MediaAttachment { id, update_id: 1, position, path, width: None, height: None, caption: None }
+    }
+
+    #[test]
+    fn todo_titles_are_normalised_batched_and_length_checked() {
+        let titles = vec!["  Fix   the   build ".to_string(), "Ship it".to_string()];
+        assert_eq!(validate_todo_titles(titles).unwrap(), vec!["Fix the build", "Ship it"]);
+
+        assert_eq!(validate_todo_titles(vec!["   ".into()]).unwrap_err(), "to-do cannot be empty");
+
+        let overlong = "x".repeat(MAX_TODO_CHARS + 1);
+        let err = validate_todo_titles(vec![overlong]).unwrap_err();
+        assert!(err.contains(&format!("{} characters", MAX_TODO_CHARS + 1)), "{err}");
+
+        let err = validate_todo_titles(vec![String::new(); MAX_BATCH_ITEMS + 1]).unwrap_err();
+        assert!(err.contains(&format!("at most {MAX_BATCH_ITEMS} to-dos")), "{err}");
+    }
+
+    #[test]
+    fn pulse_status_defaults_trims_and_rejects_secrets_and_length() {
+        assert_eq!(validate_pulse_status(None).unwrap(), "Working");
+        assert_eq!(validate_pulse_status(Some("   ".into())).unwrap(), "Working");
+        assert_eq!(validate_pulse_status(Some("  Running tests  ".into())).unwrap(), "Running tests");
+
+        let err = validate_pulse_status(Some("x".repeat(MAX_PULSE_CHARS + 1))).unwrap_err();
+        assert!(err.contains(&format!("{} characters", MAX_PULSE_CHARS + 1)), "{err}");
+
+        let err = validate_pulse_status(Some("push with ghp_abcdefghijklmnop".into())).unwrap_err();
+        assert!(err.contains("remove the secret"), "{err}");
+    }
+
+    #[test]
+    fn base64_encoder_matches_reference_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn update_line_shows_project_branch_diff_media_and_reply_state() {
+        let mut update = feed_update(42);
+        update.branch = Some("main".into());
+        update.diff_stat = Some("+2 -1".into());
+        update.screenshot = Some(PathBuf::from("/tmp/shot.png"));
+        let replies = vec![
+            Reply {
+                id: 1,
+                update_id: 42,
+                project_id: 1,
+                author: "You".into(),
+                from_human: true,
+                body: "Ship it".into(),
+                created_at: 60_000,
+                read_at: None,
+            },
+            Reply {
+                id: 2,
+                update_id: 42,
+                project_id: 1,
+                author: "Sam".into(),
+                from_human: true,
+                body: "Looks good".into(),
+                created_at: 60_000,
+                read_at: Some(90_000),
+            },
+            Reply {
+                id: 3,
+                update_id: 7,
+                project_id: 1,
+                author: "Other".into(),
+                from_human: true,
+                body: "Wrong update".into(),
+                created_at: 60_000,
+                read_at: None,
+            },
+        ];
+
+        assert_eq!(
+            format_update_line(None, &update, &replies, 120_000),
+            "── Codex · 2m ago · main · +2 -1 (#42)\nDone: shipped\n[media: /tmp/shot.png]\n  ↳ You (1m ago) [unread]: Ship it\n  ↳ Sam (1m ago): Looks good"
+        );
+        assert_eq!(format_update_line(Some("Feeder"), &feed_update(9), &[], 120_000), "── Feeder · Codex · 2m ago (#9)\nDone: shipped");
+    }
+
+    #[test]
+    fn inline_images_must_live_in_the_media_folder_and_fit_the_cap() {
+        let dir = TempDir::new("mcp-feed-media");
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(media.join("nested")).unwrap();
+        let inside = media.join("nested").join("shot.png");
+        std::fs::write(&inside, b"abc").unwrap();
+        let outside = dir.path().join("shot.png");
+        std::fs::write(&outside, b"abc").unwrap();
+        let unknown = media.join("notes.txt");
+        std::fs::write(&unknown, b"abc").unwrap();
+        let root = media.canonicalize().unwrap();
+
+        let (block, size) = read_image_block(&root, &inside, 100).unwrap();
+        assert_eq!(block.mime_type, "image/png");
+        assert_eq!(block.data_base64, "YWJj");
+        assert_eq!(size, 3);
+
+        assert!(read_image_block(&root, &inside, 2).is_none());
+        assert!(read_image_block(&root, &outside, 100).is_none());
+        assert!(read_image_block(&root, &unknown, 100).is_none());
+        assert!(read_image_block(&root, &media.join("missing.png"), 100).is_none());
+    }
+
+    #[test]
+    fn screenshot_collection_uses_media_or_legacy_shot_and_stops_at_six() {
+        let dir = TempDir::new("mcp-feed-collect");
+        let media = dir.path().join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let outside = dir.path().join("outside.png");
+        std::fs::write(&outside, b"nope").unwrap();
+
+        let mut update = feed_update(1);
+        update.media.push(attachment(1, 0, outside));
+        for n in 0..7 {
+            let path = media.join(format!("shot-{n}.png"));
+            std::fs::write(&path, b"img").unwrap();
+            update.media.push(attachment(n + 2, n as usize + 1, path));
+        }
+        let blocks = collect_screenshots(dir.path(), &[update]);
+        assert_eq!(blocks.len(), MAX_INLINE_SCREENSHOTS);
+        assert!(blocks.iter().all(|block| block.mime_type == "image/png"));
+        assert_eq!(blocks[0].data_base64, "aW1n");
+
+        let mut legacy = feed_update(2);
+        legacy.screenshot = Some(media.join("shot-0.png"));
+        assert_eq!(collect_screenshots(dir.path(), &[legacy]).len(), 1);
+        assert!(collect_screenshots(&dir.path().join("missing"), &[feed_update(3)]).is_empty());
+    }
+
+    #[test]
+    fn advertised_feed_tools_have_schemas_while_legacy_aliases_stay_hidden() {
+        let advertised = tools();
+        let names: Vec<&str> = advertised.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for tool in &advertised {
+            let name = tool["name"].as_str().unwrap();
+            assert!(tool["inputSchema"].is_object(), "{name} has no input schema");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], json!(false), "{name} accepts unknown fields");
+            assert!(tool["annotations"].is_object(), "{name} has no annotations");
+            assert!(has_tool(name), "{name} is advertised but not dispatched");
+        }
+        assert!(names.contains(&"post_update"));
+        assert!(names.contains(&"delete_item"));
+        assert!(!names.contains(&"pulse"));
+        assert!(!names.contains(&"list_todos"));
+        assert!(has_tool("pulse"));
+        assert!(!has_tool("no_such_tool"));
+
+        let post = advertised.iter().find(|tool| tool["name"].as_str() == Some("post_update")).unwrap();
+        assert_eq!(post["inputSchema"]["required"], json!(["summary"]));
+        let delete = advertised.iter().find(|tool| tool["name"].as_str() == Some("delete_item")).unwrap();
+        assert_eq!(delete["inputSchema"]["required"], json!(["kind", "id"]));
+        assert_eq!(delete["inputSchema"]["properties"]["kind"]["enum"], json!(["update", "todo"]));
+    }
+
+    #[test]
+    fn update_project_rejects_conflicting_fields_before_writing() {
+        let dir = TempDir::new("mcp-feed-update-project");
+        let server = server_with_store(&dir);
+        let cases = [
+            (json!({ "complete_todos": [4], "reopen_todos": [4] }), "same to-do ID"),
+            (json!({ "brief": "Focus.", "clear_brief": true }), "either `brief` or `clear_brief"),
+            (json!({ "brief": "   " }), "non-empty `brief`"),
+            (json!({ "pulse": { "status": "x".repeat(MAX_PULSE_CHARS + 1) } }), "pulse status is 121 characters"),
+            (json!({ "dismiss_attention": true, "dismiss_update_id": 7 }), "either `dismiss_attention: true` or `dismiss_update_id`"),
+        ];
+        for (args, expected) in cases {
+            let err = error(&server, "update_project", &args);
+            assert!(err.contains(expected), "{args}: {err}");
+        }
+        let err = error(&server, "update_project", &json!({}));
+        assert!(err.contains("pass at least one update field"), "{err}");
+    }
+
+    #[test]
+    fn post_update_validates_summary_media_count_and_flag_scope_before_writing() {
+        let dir = TempDir::new("mcp-feed-post");
+        let server = server_with_store(&dir);
+
+        let err = error(&server, "post_update", &json!({ "summary": "" }));
+        assert!(err.contains("update is empty"), "{err}");
+
+        let err = error(&server, "post_update", &json!({ "summary": "Done: key ghp_abcdefghijklmnop" }));
+        assert!(err.contains("remove the secret"), "{err}");
+
+        let media: Vec<String> = (0..=MAX_MEDIA_PER_UPDATE).map(|n| format!("shot-{n}.png")).collect();
+        let err = error(&server, "post_update", &json!({ "summary": "Done: x", "media": media }));
+        assert!(err.contains(&format!("at most {MAX_MEDIA_PER_UPDATE} media files")), "{err}");
+
+        let err = error(
+            &server,
+            "post_update",
+            &json!({ "summary": "Done: x", "project": "Feeder", "flag_lesson": { "note": "Use temp dirs.", "shared": true } }),
+        );
+        assert!(err.contains("not both"), "{err}");
+    }
+
+    #[test]
+    fn get_feed_and_dispatch_reject_bad_arguments() {
+        let dir = TempDir::new("mcp-feed-dispatch");
+        let server = server_with_store(&dir);
+
+        let err = error(&server, "get_feed", &json!({ "mark_replies_read": true }));
+        assert!(err.contains("strictly read-only"), "{err}");
+
+        let err = error(&server, "not_a_tool", &json!({}));
+        assert!(err.contains("unknown tool: not_a_tool"), "{err}");
+
+        let err = error(&server, "delete_item", &json!({ "kind": "project", "id": 1 }));
+        assert!(err.contains("invalid arguments for `delete_item`"), "{err}");
+
+        let err = error(&server, "delete_todo", &json!({ "id": "seven" }));
+        assert!(err.contains("invalid arguments for `delete_todo`"), "{err}");
+    }
+
+    #[test]
+    fn changed_ids_must_share_one_project_scope() {
+        let dir = TempDir::new("mcp-feed-scope");
+        let store = Store::open(dir.path()).unwrap();
+        let alpha = store.project_named("Alpha", None).unwrap();
+        let beta = store.project_named("Beta", None).unwrap();
+        let alpha_todo = store.add_todo(alpha.id, "Alpha task").unwrap();
+        let beta_todo = store.add_todo(beta.id, "Beta task").unwrap();
+        let update = store.post(alpha.id, NewUpdate { agent: "Codex".into(), body: "Done: work".into(), ..NewUpdate::default() }).unwrap();
+        let reply = store.add_reply(update.id, "You", true, "Nice").unwrap();
+
+        assert_eq!(resolve_changed_ids_scope(&store, None, None, &[], &[], &[]).unwrap(), None);
+        assert_eq!(resolve_changed_ids_scope(&store, Some(beta.id), None, &[], &[], &[]).unwrap(), Some(beta.id));
+        assert_eq!(resolve_changed_ids_scope(&store, None, None, &[alpha_todo.id], &[], &[]).unwrap(), Some(alpha.id));
+        assert_eq!(resolve_changed_ids_scope(&store, None, None, &[], &[beta_todo.id], &[]).unwrap(), Some(beta.id));
+        assert_eq!(resolve_changed_ids_scope(&store, None, None, &[], &[], &[reply.id]).unwrap(), Some(alpha.id));
+        assert_eq!(resolve_changed_ids_scope(&store, None, Some(&update), &[], &[], &[]).unwrap(), Some(alpha.id));
+
+        let err = resolve_changed_ids_scope(&store, Some(beta.id), None, &[alpha_todo.id], &[], &[]).unwrap_err();
+        assert!(err.contains("to-do") && err.contains("another project"), "{err}");
+        let err = resolve_changed_ids_scope(&store, Some(beta.id), Some(&update), &[], &[], &[]).unwrap_err();
+        assert!(err.contains("update") && err.contains("another project"), "{err}");
+        let err = resolve_changed_ids_scope(&store, Some(beta.id), None, &[], &[], &[reply.id]).unwrap_err();
+        assert!(err.contains("reply") && err.contains("another project"), "{err}");
+        assert_eq!(resolve_changed_ids_scope(&store, None, None, &[9999], &[], &[]).unwrap_err(), "no to-do 9999");
+    }
 }

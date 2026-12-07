@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use feeder_core::{FeedUpdate, Project, ProjectSummary, Reply, Store, ago, data_dir, now_ms, parse_attention};
+use feeder_core::{FeedUpdate, Project, ProjectSummary, Store, ago, data_dir, now_ms, parse_attention};
 use serde_json::{Value, json};
 
 use crate::todo_json;
@@ -193,7 +193,11 @@ fn handle_connection(mut stream: TcpStream, token: Option<&str>, loopback: bool)
             let body = v.get("body").and_then(Value::as_str).unwrap_or("");
             let author = v.get("author").and_then(Value::as_str).unwrap_or("You");
             match store.add_reply(update_id, author, true, body) {
-                Ok(reply) => write_json(&mut stream, "200 OK", &json!({ "reply": reply_json(&reply, now_ms()) })),
+                Ok(reply) => write_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "reply": crate::render::reply_json(&reply, crate::render::ReplyShape::Web { now: now_ms() }) }),
+                ),
                 Err(e) => write_json(&mut stream, "400 Bad Request", &json!({ "error": e.to_string() })),
             }
         }
@@ -413,7 +417,7 @@ fn build_state_json(store: &Store, project_slug: Option<&str>) -> Result<Value, 
     let mut reply_map: HashMap<i64, Vec<Value>> = HashMap::new();
     let mut human_replied: HashMap<i64, bool> = HashMap::new();
     for r in &replies {
-        reply_map.entry(r.update_id).or_default().push(reply_json(r, now));
+        reply_map.entry(r.update_id).or_default().push(crate::render::reply_json(r, crate::render::ReplyShape::Web { now }));
         if r.from_human {
             human_replied.insert(r.update_id, true);
         }
@@ -505,18 +509,6 @@ fn build_state_json(store: &Store, project_slug: Option<&str>) -> Result<Value, 
         "updates": updates_json,
         "selected": selected.map(|s| s.project.slug.as_str()),
     }))
-}
-
-fn reply_json(r: &Reply, now: i64) -> Value {
-    json!({
-        "id": r.id,
-        "update_id": r.update_id,
-        "author": r.author,
-        "from_human": r.from_human,
-        "body": r.body,
-        "ago": ago(r.created_at, now),
-        "read": r.read_at.is_some(),
-    })
 }
 
 fn serve_media(stream: &mut TcpStream, data_dir: &Path, range: Option<&str>, raw_name: &str) -> std::io::Result<()> {
@@ -687,7 +679,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, ReadError
     let target = parts[1];
     let (path, raw_query) = target.split_once('?').unwrap_or((target, ""));
     let path = path.to_string();
-    let query = parse_query(raw_query);
+    let query = parse_query(raw_query).ok_or_else(|| ReadError::BadRequest("invalid percent escape in the query".into()))?;
 
     let mut headers = HashMap::new();
     loop {
@@ -717,16 +709,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, ReadError
                 .or_insert_with(|| val.to_string());
         }
     }
-    let len = match headers.get("content-length") {
-        None => 0usize,
-        Some(raw_len) => {
-            let parsed = raw_len.parse::<usize>().map_err(|_| ReadError::BadRequest("invalid Content-Length".into()))?;
-            if parsed > MAX_BODY_BYTES {
-                return Err(ReadError::PayloadTooLarge);
-            }
-            parsed
-        }
-    };
+    let len = request_length(&headers)?;
     let mut body = vec![0u8; len];
     if len > 0 {
         reader.read_exact(&mut body).map_err(|e| ReadError::BadRequest(e.to_string()))?;
@@ -734,20 +717,32 @@ fn read_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, ReadError
     Ok(Some(HttpRequest { method, path, query, headers, body }))
 }
 
-fn parse_query(raw: &str) -> HashMap<String, String> {
+fn request_length(headers: &HashMap<String, String>) -> Result<usize, ReadError> {
+    if headers.contains_key("transfer-encoding") {
+        return Err(ReadError::BadRequest("Transfer-Encoding is not supported".into()));
+    }
+    let Some(raw_len) = headers.get("content-length") else { return Ok(0) };
+    let parsed = raw_len.parse::<usize>().map_err(|_| ReadError::BadRequest("invalid Content-Length".into()))?;
+    if parsed > MAX_BODY_BYTES {
+        return Err(ReadError::PayloadTooLarge);
+    }
+    Ok(parsed)
+}
+
+fn parse_query(raw: &str) -> Option<HashMap<String, String>> {
     let mut out = HashMap::new();
     for pair in raw.split('&') {
         if pair.is_empty() {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(percent_decode(k), percent_decode(v));
+        out.insert(percent_decode(k)?, percent_decode(v)?);
     }
-    out
+    Some(out)
 }
 
-fn percent_decode(s: &str) -> String {
-    percent_decode_bytes(s, true).unwrap_or_else(|| s.to_string())
+fn percent_decode(s: &str) -> Option<String> {
+    percent_decode_bytes(s, true)
 }
 
 fn percent_decode_path(s: &str) -> Option<String> {
@@ -759,10 +754,10 @@ fn percent_decode_bytes(s: &str, plus_as_space: bool) -> Option<String> {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2]))
-        {
+        if bytes[i] == b'%' {
+            let h = bytes.get(i + 1).copied().and_then(hex);
+            let l = bytes.get(i + 2).copied().and_then(hex);
+            let (Some(h), Some(l)) = (h, l) else { return None };
             out.push((h << 4) | l);
             i += 3;
             continue;
@@ -1159,6 +1154,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn invalid_percent_escapes_are_rejected_not_passed_through() {
+        assert_eq!(parse_query("a=1&b=two").unwrap()["b"], "two");
+        assert_eq!(parse_query("q=a+b%20c").unwrap()["q"], "a b c");
+        assert!(parse_query("q=%zz").is_none());
+        assert!(parse_query("q=%2").is_none());
+        assert!(parse_query("q=ok&bad=%").is_none());
+    }
+
+    #[test]
+    fn transfer_encoded_bodies_are_refused() {
+        let mut headers = HashMap::new();
+        headers.insert("content-length".to_string(), "4".to_string());
+        assert_eq!(request_length(&headers).unwrap(), 4);
+        headers.insert("transfer-encoding".to_string(), "chunked".to_string());
+        assert!(matches!(request_length(&headers), Err(ReadError::BadRequest(_))));
+        let mut huge = HashMap::new();
+        huge.insert("content-length".to_string(), (MAX_BODY_BYTES + 1).to_string());
+        assert!(matches!(request_length(&huge), Err(ReadError::PayloadTooLarge)));
+        let mut bad = HashMap::new();
+        bad.insert("content-length".to_string(), "4x".to_string());
+        assert!(matches!(request_length(&bad), Err(ReadError::BadRequest(_))));
+    }
+
+    #[test]
     fn companion_requires_auth_when_listening_beyond_loopback() {
         for ip in ["127.0.0.1", "::1"] {
             assert!(require_remote_auth(ip.parse().unwrap(), None).is_ok());
@@ -1178,7 +1197,7 @@ mod tests {
 
     #[test]
     fn percent_decoding_and_auth_check_work() {
-        let q = parse_query("project=my+app&token=sec%20123");
+        let q = parse_query("project=my+app&token=sec%20123").unwrap();
         assert_eq!(q.get("project").map(String::as_str), Some("my app"));
         assert_eq!(q.get("token").map(String::as_str), Some("sec 123"));
 

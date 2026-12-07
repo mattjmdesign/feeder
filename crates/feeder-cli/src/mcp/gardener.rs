@@ -505,3 +505,187 @@ pub(super) fn tools(mode: SessionMode, is_chat: bool) -> Vec<Value> {
     tools.retain(|tool| tool["name"].as_str().is_some_and(|name| tool_names(mode).contains(&name)));
     tools
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use feeder_core::gardener::{Backend, SessionMode};
+    use feeder_core::{HUMAN_AUTHOR, NewUpdate, OnSimilar, PageDraft, Project};
+    use feeder_gardener::GardenerStoreExt;
+
+    fn test_server(tag: &str, home: &TempDir) -> (TempDir, Server) {
+        let work = TempDir::new(&format!("{tag}-work"));
+        let server = Server::new(None, work.path().to_path_buf(), Some(home.path().to_path_buf()));
+        (work, server)
+    }
+
+    fn note(store: &Store, project: Option<&Project>, title: &str, body: &str) -> i64 {
+        store.create_page(PageDraft::new(title, body), HUMAN_AUTHOR, project.map(|p| p.id), OnSimilar::Allow).unwrap().id
+    }
+
+    fn post(store: &Store, project: &Project, body: &str) -> i64 {
+        store.post(project.id, NewUpdate { agent: "Codex".into(), body: body.into(), ..NewUpdate::default() }).unwrap().id
+    }
+
+    fn expect_err(result: Result<ToolOutput, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected the call to be refused"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn every_mode_advertises_only_its_allowed_tools() {
+        for mode in [SessionMode::Ask, SessionMode::Review] {
+            for chat in [false, true] {
+                let tools = tools(mode, chat);
+                let advertised: Vec<&str> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+                assert_eq!(advertised, tool_names(mode), "{mode:?} chat={chat}");
+                for tool in &tools {
+                    assert!(tool["inputSchema"].is_object(), "{} has no input schema", tool["name"]);
+                    assert!(tool["annotations"].is_object(), "{} has no annotations", tool["name"]);
+                }
+            }
+        }
+        let ask_tools = tools(SessionMode::Ask, false);
+        let ask: Vec<&str> = ask_tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for editing in ["write_page", "archive_page", "dismiss_flag"] {
+            assert!(!ask.contains(&editing), "Ask sessions must not advertise {editing}");
+        }
+    }
+
+    #[test]
+    fn chat_sessions_describe_edits_as_proposals() {
+        let description = |list: &[Value], name: &str| -> String {
+            list.iter().find(|tool| tool["name"] == name).and_then(|tool| tool["description"].as_str()).unwrap_or_default().to_string()
+        };
+        let review = tools(SessionMode::Review, false);
+        let chat = tools(SessionMode::Review, true);
+        assert!(!description(&review, "write_page").contains("proposal card"));
+        assert!(description(&chat, "write_page").contains("proposal card"));
+        assert!(!description(&review, "archive_page").contains("proposal card"));
+        assert!(description(&chat, "archive_page").contains("proposal card"));
+    }
+
+    #[test]
+    fn clip_cuts_on_character_boundaries_and_marks_the_cut() {
+        assert_eq!(clip("short", 5), "short");
+        assert_eq!(clip("", 3), "");
+        assert_eq!(clip("shorter", 5), "short…");
+        assert_eq!(clip("🙂🙂🙂🙂", 3), "🙂🙂🙂…");
+    }
+
+    #[test]
+    fn curator_mode_reports_the_mode_and_drops_ended_sessions() {
+        let home = TempDir::new("mcp-gardener-mode");
+        let (_work, server) = test_server("mcp-gardener-mode", &home);
+        let store = Store::open(home.path()).unwrap();
+        let run = store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Ask).unwrap();
+        assert_eq!(server.curator_mode(run).unwrap(), (SessionMode::Ask, false));
+        store.finish_gardener_run(run, None, None).unwrap();
+        assert!(server.curator_mode(run).is_err(), "an ended session has no mode");
+    }
+
+    #[test]
+    fn an_ask_session_refuses_edit_tools_even_when_called_directly() {
+        let home = TempDir::new("mcp-gardener-ask");
+        let (_work, server) = test_server("mcp-gardener-ask", &home);
+        let run = {
+            let store = Store::open(home.path()).unwrap();
+            store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Ask).unwrap()
+        };
+        for name in ["write_page", "archive_page", "dismiss_flag", "post_update"] {
+            let args = json!({ "id": 1, "title": "T", "body": "B", "reason": "R" });
+            let err = expect_err(server.gardener_call(run, name, &args));
+            assert_eq!(err, format!("tool unavailable in this Curator session: {name}"));
+        }
+    }
+
+    #[test]
+    fn gardener_arguments_reject_unknown_fields_and_missing_ids() {
+        let home = TempDir::new("mcp-gardener-args");
+        let (_work, server) = test_server("mcp-gardener-args", &home);
+        let run = {
+            let store = Store::open(home.path()).unwrap();
+            store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Review).unwrap()
+        };
+        let err = expect_err(server.gardener_call(run, "read_page", &json!({})));
+        assert!(err.contains("missing field `id`"), "{err}");
+        let err = expect_err(server.gardener_call(run, "read_page", &json!({ "id": 1, "extra": true })));
+        assert!(err.contains("unknown field"), "{err}");
+        let err = expect_err(server.gardener_call(run, "list_flags", &json!({ "status": "open" })));
+        assert!(err.contains("unknown field"), "{err}");
+        let err = expect_err(server.gardener_call(run, "read_traces", &json!({ "updateid": 1 })));
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn writes_refuse_a_shared_revision_and_dismissals_need_a_reason() {
+        let home = TempDir::new("mcp-gardener-write");
+        let (_work, server) = test_server("mcp-gardener-write", &home);
+        let (page_id, run) = {
+            let store = Store::open(home.path()).unwrap();
+            let page_id = note(&store, None, "Release order", "Run scripts/changelog.sh --check.");
+            let run = store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Review).unwrap();
+            (page_id, run)
+        };
+        let err = expect_err(server.gardener_call(run, "write_page", &json!({ "id": page_id, "title": "T", "body": "B", "shared": true })));
+        assert!(err.contains("`shared` only applies when creating a new note without `id`"), "{err}");
+        let err = expect_err(server.gardener_call(run, "dismiss_flag", &json!({ "id": 3, "reason": "   " })));
+        assert!(err.contains("`reason` is required"), "{err}");
+    }
+
+    #[test]
+    fn reading_a_note_from_another_project_is_refused() {
+        let home = TempDir::new("mcp-gardener-read-scope");
+        let (_work, server) = test_server("mcp-gardener-read-scope", &home);
+        let (own, other, shared, run) = {
+            let store = Store::open(home.path()).unwrap();
+            let alpha = store.project_named("Alpha", None).unwrap();
+            let beta = store.project_named("Beta", None).unwrap();
+            let own = note(&store, Some(&alpha), "Alpha deploy", "Use the deployment checklist.");
+            let other = note(&store, Some(&beta), "Beta deploy", "Use the other checklist.");
+            let shared = note(&store, None, "Shared deploy", "Prefer a short smoke test.");
+            let run = store.start_curator_run(Backend::Codex, Scope::Project(alpha.id), SessionMode::Review).unwrap();
+            (own, other, shared, run)
+        };
+        let own_read = server.gardener_call(run, "read_page", &json!({ "id": own })).unwrap();
+        assert_eq!(own_read.data["body"], json!("Use the deployment checklist."));
+        let shared_read = server.gardener_call(run, "read_page", &json!({ "id": shared })).unwrap();
+        assert_eq!(shared_read.data["body"], json!("Prefer a short smoke test."));
+        assert!(shared_read.text.contains("cannot edit it"), "{}", shared_read.text);
+        let err = expect_err(server.gardener_call(run, "read_page", &json!({ "id": other })));
+        assert!(err.contains("in this session"), "{err}");
+    }
+
+    #[test]
+    fn traces_stay_inside_a_project_scoped_session_and_clamp_the_limit() {
+        let home = TempDir::new("mcp-gardener-traces");
+        let (_work, server) = test_server("mcp-gardener-traces", &home);
+        let (beta_update, run) = {
+            let store = Store::open(home.path()).unwrap();
+            let alpha = store.project_named("Alpha", None).unwrap();
+            let beta = store.project_named("Beta", None).unwrap();
+            post(&store, &alpha, "Done: first alpha update.");
+            post(&store, &alpha, "Done: second alpha update.");
+            let beta_update = post(&store, &beta, "Done: beta update.");
+            let run = store.start_curator_run(Backend::Codex, Scope::Project(alpha.id), SessionMode::Review).unwrap();
+            (beta_update, run)
+        };
+
+        let all = server.gardener_call(run, "read_traces", &json!({})).unwrap();
+        let traces = all.data["traces"].as_array().unwrap();
+        assert_eq!(traces.len(), 2);
+        assert!(traces.iter().all(|trace| trace["project"] == json!("Alpha")));
+        assert!(all.text.contains("second alpha update"));
+
+        let one = server.gardener_call(run, "read_traces", &json!({ "limit": 0 })).unwrap();
+        assert_eq!(one.data["traces"].as_array().map(Vec::len), Some(1), "limit 0 clamps to one");
+
+        let err = expect_err(server.gardener_call(run, "read_traces", &json!({ "project": "Beta" })));
+        assert!(err.contains("outside this Curator session scope"), "{err}");
+        let err = expect_err(server.gardener_call(run, "read_traces", &json!({ "update_id": beta_update })));
+        assert!(err.contains("no Feed update"), "{err}");
+    }
+}

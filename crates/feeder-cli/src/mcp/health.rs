@@ -174,6 +174,19 @@ mod tests {
     use crate::test_support::TempDir;
 
     #[test]
+    fn every_callable_health_tool_is_advertised_and_dispatched() {
+        let list = tools();
+        let advertised: Vec<&str> = list.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for name in HEALTH_TOOLS {
+            assert!(advertised.contains(&name), "{name} is callable but never advertised");
+            assert!(has_tool(name));
+        }
+        for name in &advertised {
+            assert!(HEALTH_TOOLS.contains(name), "{name} is advertised but not dispatched");
+        }
+    }
+
+    #[test]
     fn connection_health_reports_server_cli_tools_and_skills() {
         let store_dir = TempDir::new("mcp-health-store");
         let work_dir = TempDir::new("mcp-health-work");
@@ -193,7 +206,8 @@ mod tests {
         assert_eq!(data["cli"]["binary"], setup::feeder_binary().display().to_string());
         let connections = data["connections"].as_array().unwrap();
         let ids: Vec<&str> = connections.iter().filter_map(|c| c["id"].as_str()).collect();
-        assert_eq!(ids, ["claude-code", "claude-desktop", "codex", "cursor", "antigravity", "t3-code", "opencode"]);
+        let expected: Vec<&str> = Tool::ALL.iter().map(|tool| tool.id()).collect();
+        assert_eq!(ids, expected);
         assert!(connections.iter().all(|c| c["status"].is_string() && c["installed"].is_boolean()));
         assert_eq!(data["skills"]["total"], 0);
         assert_eq!(data["skills"]["updates"]["available"], 0);

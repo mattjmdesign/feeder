@@ -1509,10 +1509,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
 fn setup(s: &mut State, wake: Waker) {
     #[cfg(feeder_sparkle)]
     updater::bind(wake.clone());
-    if rune::tooling::headless_run().is_none() {
-        let _ = std::thread::Builder::new().name("feeder-skills-sync".into()).spawn(|| {
+    if rune::tooling::headless_run().is_none()
+        && let Err(error) = std::thread::Builder::new().name("feeder-skills-sync".into()).spawn(|| {
             feeder_core::setup::sync_installed_skills();
-        });
+        })
+    {
+        s.error = Some(format!("Couldn't start the skills sync: {error}"));
     }
     s.wake = Some(wake.clone());
     s.images = Some(ImageCache::new(wake.clone()));

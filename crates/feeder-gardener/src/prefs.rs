@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,7 +18,7 @@ const MAX_MODEL_CHARS: usize = 128;
 const MAX_EFFORT_CHARS: usize = 32;
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(10);
-const LIST_OUTPUT_BYTES: u64 = 1 << 20;
+const LIST_OUTPUT_BYTES: usize = 1 << 20;
 const OPENCODE_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024;
 
 const OPENCODE_EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
@@ -200,31 +200,9 @@ fn list(backend: Backend, data: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn read_command_stdout(cmd: &mut Command, timeout: Duration) -> io::Result<(std::process::ExitStatus, String)> {
-    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
-    let stdout = child.stdout.take();
-    std::thread::scope(|scope| {
-        let reader = scope.spawn(move || {
-            let mut text = String::new();
-            if let Some(mut pipe) = stdout {
-                let _ = pipe.by_ref().take(LIST_OUTPUT_BYTES).read_to_string(&mut text);
-                let _ = io::copy(&mut pipe, &mut io::sink());
-            }
-            text
-        });
-        let start = Instant::now();
-        let exited = loop {
-            match feeder_core::process::has_exited(child.id()) {
-                Ok(true) => break Ok(()),
-                Ok(false) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
-                Ok(false) => break Err(io::Error::new(io::ErrorKind::TimedOut, "model list timed out")),
-                Err(error) => break Err(error),
-            }
-        };
-        let status = feeder_core::process::terminate_group(&mut child);
-        let text = reader.join().unwrap_or_default();
-        exited?;
-        Ok((status?, text))
-    })
+    cmd.process_group(0);
+    let captured = feeder_core::process::capture_with_limit(cmd, timeout, LIST_OUTPUT_BYTES)?;
+    Ok((captured.status, String::from_utf8_lossy(&captured.stdout).into_owned()))
 }
 
 fn codex_models(data: &Path) -> Result<Vec<ModelInfo>> {
@@ -391,6 +369,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn nothing_is_on_until_turned_on_and_default_follows() {

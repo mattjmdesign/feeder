@@ -301,3 +301,193 @@ pub(super) fn tools() -> Vec<Value> {
         }),
     ]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALIASES: [(&str, &str); 2] = [("search_notebook", "search_library"), ("read_page", "read_library")];
+    const HIDDEN: [&str; 3] = ["search_notebook", "read_page", "mark_page_helped"];
+
+    #[test]
+    fn every_callable_library_tool_is_advertised_or_a_named_alias() {
+        let list = tools();
+        let advertised: Vec<&str> = list.iter().filter_map(|tool| tool["name"].as_str()).collect();
+        for name in TOOLS {
+            assert!(advertised.contains(&name) || HIDDEN.contains(&name), "{name} is callable but neither advertised nor declared hidden");
+            assert!(!(advertised.contains(&name) && HIDDEN.contains(&name)), "{name} is both advertised and hidden");
+        }
+        for (alias, target) in ALIASES {
+            assert!(HIDDEN.contains(&alias), "alias {alias} must be hidden");
+            assert!(advertised.contains(&target), "alias {alias} points at unadvertised {target}");
+        }
+        for name in &advertised {
+            assert!(TOOLS.contains(name), "{name} is advertised but not dispatched");
+        }
+        for tool in &list {
+            assert!(tool["inputSchema"].is_object(), "{} has no input schema", tool["name"]);
+            assert!(tool["annotations"].is_object(), "{} has no annotations", tool["name"]);
+        }
+    }
+
+    use crate::test_support::TempDir;
+    use feeder_core::{HUMAN_AUTHOR, OnSimilar, PageDraft};
+
+    fn test_server(tag: &str) -> (TempDir, TempDir, Server) {
+        let home = TempDir::new(tag);
+        let work = TempDir::new(&format!("{tag}-work"));
+        let server = Server::new(Some("codex".into()), work.path().to_path_buf(), Some(home.path().to_path_buf()));
+        (home, work, server)
+    }
+
+    fn note(store: &Store, title: &str, body: &str) -> feeder_core::Page {
+        store.create_page(PageDraft::new(title, body), HUMAN_AUTHOR, None, OnSimilar::Allow).unwrap()
+    }
+
+    fn expect_err(result: Result<ToolOutput, String>) -> String {
+        match result {
+            Ok(_) => panic!("expected the call to be refused"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn dedup_ids_keeps_first_seen_order_and_caps_unique_ids() {
+        assert_eq!(dedup_ids([3, 1, 3, 2, 1], 10, "ids").unwrap(), [3, 1, 2]);
+        assert_eq!(dedup_ids([7, 7], 1, "ids").unwrap(), [7], "repeats do not count against the cap");
+        assert!(dedup_ids(std::iter::empty(), 3, "ids").unwrap().is_empty());
+        let err = dedup_ids([1, 2], 1, "Library note IDs").unwrap_err();
+        assert_eq!(err, "pass at most 1 Library note IDs per call");
+    }
+
+    #[test]
+    fn read_library_requires_an_id_and_rejects_unknown_or_mistyped_arguments() {
+        let (_home, _work, server) = test_server("mcp-read-library-args");
+        for args in [json!({}), json!({ "ids": [] })] {
+            let err = expect_err(server.library_call("read_library", &args));
+            assert!(err.contains("pass `id` or non-empty `ids`"), "{err}");
+        }
+        let err = expect_err(server.library_call("read_library", &json!({ "id": "42" })));
+        assert!(err.contains("invalid arguments for `read_library`"), "{err}");
+        let err = expect_err(server.library_call("read_library", &json!({ "id": 1, "idz": 2 })));
+        assert!(err.contains("unknown field"), "{err}");
+        let err = expect_err(server.library_call("read_library", &json!(42)));
+        assert!(err.contains("expected a JSON object"), "{err}");
+    }
+
+    #[test]
+    fn reading_one_id_returns_the_page_while_ids_returns_a_pages_envelope() {
+        let (home, _work, server) = test_server("mcp-read-library-shape");
+        let page = {
+            let store = Store::open(home.path()).unwrap();
+            note(&store, "Busy timeout", "Set PRAGMA busy_timeout = 5000.")
+        };
+
+        let single = server.library_call("read_library", &json!({ "id": page.id })).unwrap();
+        assert_eq!(single.data["title"], json!("Busy timeout"));
+        assert_eq!(single.data["body"], json!("Set PRAGMA busy_timeout = 5000."));
+        assert!(single.data.get("pages").is_none(), "a single id returns the page itself");
+        assert!(single.text.contains("PRAGMA busy_timeout"));
+
+        let batch = server.library_call("read_library", &json!({ "ids": [page.id, page.id] })).unwrap();
+        assert_eq!(batch.data["pages"].as_array().map(Vec::len), Some(1), "repeated ids read once");
+        assert_eq!(batch.data["pages"][0]["id"], json!(page.id));
+        assert!(batch.text.contains("PRAGMA busy_timeout"));
+
+        let combined = server.library_call("read_library", &json!({ "id": page.id, "ids": [page.id] })).unwrap();
+        assert_eq!(combined.data["pages"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn read_library_refuses_more_than_five_unique_ids() {
+        let (_home, _work, server) = test_server("mcp-read-library-cap");
+        let err = expect_err(server.library_call("read_library", &json!({ "ids": [1, 2, 3, 4, 5, 6] })));
+        assert_eq!(err, "pass at most 5 Library note IDs per call");
+        let err = expect_err(server.library_call("read_library", &json!({ "ids": [9, 9, 9, 9, 9, 9] })));
+        assert_eq!(err, "no Library note 9", "repeats dedup before the cap is checked");
+    }
+
+    #[test]
+    fn search_library_clamps_the_limit_and_rejects_unknown_filters() {
+        let (home, _work, server) = test_server("mcp-search-library-args");
+        {
+            let store = Store::open(home.path()).unwrap();
+            for title in ["One", "Two", "Three"] {
+                note(&store, title, "Body.");
+            }
+        }
+        let floor = server.library_call("search_library", &json!({ "limit": 0 })).unwrap();
+        assert_eq!(floor.data["pages"].as_array().map(Vec::len), Some(1), "limit 0 clamps to one");
+        let ceiling = server.library_call("search_library", &json!({ "limit": 100 })).unwrap();
+        assert_eq!(ceiling.data["pages"].as_array().map(Vec::len), Some(3));
+        assert_eq!(ceiling.data["query"], json!(""));
+
+        let err = expect_err(server.library_call("search_library", &json!({ "kind": "tutorial" })));
+        assert!(err.contains("unknown kind"), "{err}");
+        let err = expect_err(server.library_call("search_library", &json!({ "querry": "x" })));
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn flag_knowledge_validates_kind_note_page_and_shared_scope() {
+        let (home, _work, server) = test_server("mcp-flag-args");
+        let page = {
+            let store = Store::open(home.path()).unwrap();
+            note(&store, "Release order", "Run scripts/changelog.sh --check.")
+        };
+
+        let err =
+            expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "shared": true, "project": "Alpha" })));
+        assert!(err.contains("not both"), "{err}");
+
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "kind": "guess" })));
+        assert!(err.contains("unknown flag kind"), "{err}");
+
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "no" })));
+        assert!(err.contains("say what's missing or wrong"), "{err}");
+
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "page_id": 999 })));
+        assert_eq!(err, "no Library note 999");
+
+        let accepted = server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "page_id": page.id })).unwrap();
+        assert_eq!(accepted.data["page_id"], json!(page.id));
+    }
+
+    #[test]
+    fn flag_knowledge_dedups_helped_notes_and_marks_each_once() {
+        let (home, _work, server) = test_server("mcp-flag-helped");
+        let page = {
+            let store = Store::open(home.path()).unwrap();
+            note(&store, "Busy timeout", "Set PRAGMA busy_timeout = 5000.")
+        };
+
+        let out = server
+            .library_call(
+                "flag_knowledge",
+                &json!({
+                    "note": "Capture the busy timeout rule",
+                    "suggestion": "## Timeout\n\nSet PRAGMA busy_timeout.",
+                    "helped_notes": [page.id, page.id]
+                }),
+            )
+            .unwrap();
+        assert_eq!(out.data["kind"], json!("missing"), "kind defaults to missing");
+        assert_eq!(out.data["helped_notes"], json!([page.id]));
+        assert_eq!(out.data["status"], json!("open"));
+        assert!(out.text.contains("Marked 1 note(s) helpful"), "{}", out.text);
+
+        let store = Store::open(home.path()).unwrap();
+        assert_eq!(store.page(page.id).unwrap().unwrap().helped, 1, "a repeated id is marked once");
+        assert_eq!(store.flags(Some(feeder_core::FlagStatus::Open), 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn flag_knowledge_caps_helped_notes_and_rejects_missing_ones() {
+        let (_home, _work, server) = test_server("mcp-flag-helped-cap");
+        let many: Vec<i64> = (1..=21).collect();
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "helped_notes": many })));
+        assert_eq!(err, "pass at most 20 helped_notes per call");
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "helped_notes": [999] })));
+        assert_eq!(err, "no Library note 999");
+    }
+}

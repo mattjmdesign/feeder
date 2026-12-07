@@ -12,7 +12,7 @@ use crate::path::{home, read_regular_file, same_file, search_path_env, t3_config
 
 pub use crate::jsonc::strip_jsonc_comments;
 pub use crate::path::{cli_on_path, feeder_binary, install_cli_link, refresh_search_paths, remove_cli_links, which};
-pub use prefs::{TOOL_NICKNAME_CHARS, ToolPrefs};
+pub use prefs::{TOOL_NICKNAME_CHARS, ToolPrefs, cap_nickname};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tool {
@@ -141,7 +141,19 @@ fn entry(bin: &Path, opencode: bool) -> Value {
 }
 
 fn codex_block(bin: &Path) -> String {
-    format!("[mcp_servers.feeder]\ncommand = {:?}\nargs = [\"mcp\"]\n", bin.display().to_string())
+    format!("[mcp_servers.feeder]\ncommand = {}\nargs = [\"mcp\"]\n", toml_string(&bin.display().to_string()))
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn toml_string(value: &str) -> String {
+    if value.contains('\'') || value.chars().any(char::is_control) {
+        serde_json::to_string(value).unwrap_or_default()
+    } else {
+        format!("'{value}'")
+    }
 }
 
 pub fn mcp_json(bin: &Path) -> String {
@@ -153,8 +165,8 @@ pub fn snippet(tool: Tool, bin: &Path) -> String {
     for c in configs(tool) {
         match c {
             Config::ClaudeCli { config_dir } => {
-                let prefix = config_dir.map_or_default(|d| format!("CLAUDE_CONFIG_DIR={:?} ", d.display().to_string()));
-                let _ = writeln!(out, "{prefix}claude mcp add --scope user feeder -- {:?} mcp", bin.display().to_string());
+                let prefix = config_dir.map_or_default(|d| format!("CLAUDE_CONFIG_DIR={} ", shell_quote(&d.display().to_string())));
+                let _ = writeln!(out, "{prefix}claude mcp add --scope user feeder -- {} mcp", shell_quote(&bin.display().to_string()));
             }
             Config::Json { path, key, opencode } => {
                 let block = json!({ key: { "feeder": entry(bin, opencode) } });
@@ -634,21 +646,8 @@ fn unapply(config: Config) -> (String, Outcome) {
 }
 
 fn skill_roots() -> Vec<PathBuf> {
-    let h = home();
-    let mut roots = vec![
-        h.join(".claude/skills"),
-        h.join(".codex/skills"),
-        h.join(".agents/skills"),
-        h.join(".config/opencode/skills"),
-        h.join(".gemini/antigravity/skills"),
-    ];
-    roots.extend(t3_config_dirs().into_iter().map(|d| d.join("skills")));
-    if let Some(d) = std::env::var_os("CLAUDE_CONFIG_DIR") {
-        roots.push(PathBuf::from(d).join("skills"));
-    }
-    roots.sort();
-    roots.dedup();
-    roots
+    let claude_config = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from);
+    crate::skills::homes::managed_dirs(&home(), claude_config.as_deref())
 }
 
 #[cfg(test)]
@@ -800,6 +799,18 @@ mod tests {
         assert_eq!(status_of(vec![config.clone()], Path::new("/new/feeder")), Status::Manual);
         assert!(matches!(apply(config, Path::new("/new/feeder")).1, Outcome::Skipped(_)));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn snippets_quote_paths_for_shell_and_toml() {
+        assert_eq!(shell_quote("/plain/bin"), "'/plain/bin'");
+        assert_eq!(shell_quote("it's $(rm -rf)"), "'it'\\''s $(rm -rf)'");
+        assert_eq!(toml_string("/plain/bin"), "'/plain/bin'");
+        assert_eq!(toml_string("a'b"), "\"a'b\"");
+        let snippet = snippet(Tool::ClaudeCode, Path::new("/tmp/my feeder/feeder"));
+        assert!(snippet.contains("-- '/tmp/my feeder/feeder' mcp"), "{snippet}");
+        let codex = codex_block(Path::new("/tmp/it's/feeder"));
+        assert!(codex.contains("command = \"/tmp/it's/feeder\""), "{codex}");
     }
 
     #[test]

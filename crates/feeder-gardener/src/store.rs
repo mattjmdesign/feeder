@@ -135,11 +135,7 @@ const COLUMN_UPGRADES: &[(&str, &str, &str)] = &[
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
     for (table, column, definition) in COLUMN_UPGRADES {
-        let has_column: bool =
-            conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)", params![table, column], |r| r.get(0))?;
-        if !has_column {
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"), [])?;
-        }
+        feeder_core::ensure_column(conn, table, column, definition)?;
     }
     Ok(())
 }

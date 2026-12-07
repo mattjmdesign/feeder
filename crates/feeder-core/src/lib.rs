@@ -42,8 +42,8 @@ pub use skills::{
 };
 pub use store::{
     FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, MAX_TODO_CHARS, MediaAttachment, MediaKind, NewUpdate, NotebookStamp,
-    PendingAttention, Project, ProjectSummary, Pulse, Reply, Store, TodoItem, data_dir, image_dimensions, media_kind_for_path,
-    normalize_todo_title,
+    PendingAttention, Project, ProjectSummary, Pulse, Reply, Store, TodoItem, data_dir, ensure_column, image_dimensions,
+    media_kind_for_path, normalize_todo_title,
 };
 pub use time::{ago, day_key, day_label, now_ms, relative_time};
 pub use update::{

@@ -9,6 +9,10 @@ use super::Tool;
 const FILE: &str = "tools.json";
 pub const TOOL_NICKNAME_CHARS: usize = 48;
 
+pub fn cap_nickname(raw: &str) -> String {
+    raw.chars().filter(|c| !c.is_control()).take(TOOL_NICKNAME_CHARS).collect()
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct ToolPrefs {
@@ -47,8 +51,7 @@ impl ToolPrefs {
     }
 
     pub fn set_nickname(&mut self, tool: Tool, nickname: &str) {
-        let stripped: String = nickname.chars().filter(|c| !c.is_control()).collect();
-        let capped: String = stripped.trim().chars().take(TOOL_NICKNAME_CHARS).collect();
+        let capped = cap_nickname(nickname.trim());
         let trimmed = capped.trim();
         if trimmed.is_empty() {
             self.nicknames.remove(tool.id());

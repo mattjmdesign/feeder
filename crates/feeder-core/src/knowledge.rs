@@ -1155,13 +1155,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS curator_proposals_by_run ON curator_proposals(run_id, id DESC);",
     )?;
-    let has_baseline: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('curator_proposals') WHERE name = 'before_state')", [], |r| {
-            r.get(0)
-        })?;
-    if !has_baseline {
-        conn.execute("ALTER TABLE curator_proposals ADD COLUMN before_state TEXT", [])?;
-    }
+    crate::ensure_column(conn, "curator_proposals", "before_state", "TEXT")?;
     Ok(())
 }
 

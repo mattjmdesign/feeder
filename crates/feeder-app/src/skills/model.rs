@@ -456,7 +456,7 @@ impl Skills {
         let root = self.skill_root();
         let slot = self.pending_load.clone();
         let wake = wake.cloned();
-        let _ = std::thread::Builder::new().name("feeder-skill-read".into()).spawn(move || {
+        let spawned = std::thread::Builder::new().name("feeder-skill-read".into()).spawn(move || {
             let detail = read_skill_detail(&root, &name, &file, &hash);
             if let Ok(mut pending) = slot.lock() {
                 *pending = Some(SkillLoadDone { generation: gen_id, skill_name: name, active_file: file, result: Ok(detail) });
@@ -465,6 +465,9 @@ impl Skills {
                 w();
             }
         });
+        if spawned.is_err() {
+            self.load_detail_sync();
+        }
     }
 
     pub fn poll(&mut self) -> bool {
@@ -1074,7 +1077,55 @@ pub fn is_safe_external_url(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use feeder_core::skills::SkillEventKind;
+
     use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!("feeder-skills-{label}-{}-{id}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn collection(id: &str, label: &str, members: &[&str]) -> SkillCollection {
+        SkillCollection {
+            id: id.to_string(),
+            label: label.to_string(),
+            kind: CollectionKind::Suite,
+            members: members.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    fn source(id: &str, label: &str, members: &[&str]) -> SkillSource {
+        SkillSource {
+            id: id.to_string(),
+            label: label.to_string(),
+            kind: SkillSourceKind::Tool,
+            members: members.iter().map(|name| (*name).to_string()).collect(),
+        }
+    }
+
+    fn names<'a>(skills: &[&'a Skill]) -> Vec<&'a str> {
+        skills.iter().map(|skill| skill.name.as_str()).collect()
+    }
 
     fn sample_skill(name: &str, desc: &str, source: Option<&str>, repo: Option<&str>) -> Skill {
         Skill {
@@ -1210,5 +1261,309 @@ mod tests {
         assert_eq!(s.shelf, SkillShelf::All);
 
         assert!(!s.escape(None));
+    }
+
+    #[test]
+    fn unsafe_names_are_rejected_before_touching_the_filesystem() {
+        for name in ["", ".", "..", "../etc", "a/b", "a\\b", "a\0b"] {
+            assert!(!is_safe_skill_name(name), "{name:?} should be unsafe");
+        }
+        for name in ["emil-design-eng", "v1.2", ".hidden", "skill with spaces"] {
+            assert!(is_safe_skill_name(name), "{name:?} should be safe");
+        }
+    }
+
+    #[test]
+    fn search_ranks_name_then_source_and_collection_then_description() {
+        let mut skills = Skills {
+            list: vec![
+                sample_skill("better-ui", "Surface polish and motion.", None, None),
+                sample_skill("motion-craft", "Spring animations.", None, None),
+                sample_skill("screen-reader", "Accessibility checks.", None, None),
+                sample_skill("spring-physics", "Damping.", None, None),
+                sample_skill("damping", "Motion details.", None, None),
+            ],
+            query: TextEdit::new("motion"),
+            ..Default::default()
+        };
+        skills.collections = vec![collection("suite:motion", "Motion & Interaction", &["screen-reader"])];
+        skills.skill_collection.insert("screen-reader".to_string(), 0);
+        skills.sources = vec![source("tool:motion", "Motion Tools", &["spring-physics"])];
+        skills.skill_source.insert("spring-physics".to_string(), "tool:motion".to_string());
+
+        assert_eq!(names(&skills.filtered_skills()), vec!["motion-craft", "screen-reader", "spring-physics", "better-ui", "damping"]);
+    }
+
+    #[test]
+    fn search_requires_every_word_and_ignores_case() {
+        let mut skills = Skills {
+            list: vec![
+                sample_skill("motion-craft", "Uses springs.", None, None),
+                sample_skill("motion-blur", "Visual smear.", None, None),
+                sample_skill("colour", "Motion and wobble.", None, None),
+            ],
+            query: TextEdit::new("SPRING motion"),
+            ..Default::default()
+        };
+
+        assert_eq!(names(&skills.filtered_skills()), vec!["motion-craft"]);
+
+        skills.query = TextEdit::new("MOTION");
+        assert_eq!(names(&skills.filtered_skills()), vec!["motion-blur", "motion-craft", "colour"]);
+    }
+
+    #[test]
+    fn status_and_shelf_filters_narrow_the_same_list() {
+        let mut edited = sample_skill("edited", "Edited skill.", Some("/Users/x/.claude/skills/edited"), None);
+        edited.source_hash = Some("older".to_string());
+        let mut skills = Skills {
+            list: vec![
+                sample_skill("synced", "Synced skill.", Some("/Users/x/.claude/skills/synced"), None),
+                edited,
+                sample_skill("manual", "Manual skill.", None, None),
+                sample_skill("other", "Other skill.", None, None),
+            ],
+            ..Default::default()
+        };
+        skills.collections = vec![collection("suite:one", "One", &["synced", "edited", "manual"])];
+        for name in ["synced", "edited", "manual"] {
+            skills.skill_collection.insert(name.to_string(), 0);
+        }
+        skills.sources = vec![source("tool:two", "Two", &["other"])];
+        skills.skill_source.insert("other".to_string(), "tool:two".to_string());
+
+        assert_eq!(skills.available_statuses(), vec![StatusFilter::All, StatusFilter::Synced, StatusFilter::Edited, StatusFilter::Manual]);
+
+        skills.status_filter = StatusFilter::Synced;
+        assert_eq!(names(&skills.filtered_skills()), vec!["synced"]);
+
+        skills.status_filter = StatusFilter::Edited;
+        assert_eq!(names(&skills.filtered_skills()), vec!["edited"]);
+
+        skills.status_filter = StatusFilter::Manual;
+        assert_eq!(names(&skills.filtered_skills()), vec!["manual", "other"]);
+
+        skills.status_filter = StatusFilter::All;
+        skills.shelf = SkillShelf::Collection("suite:one".to_string());
+        assert_eq!(names(&skills.filtered_skills()), vec!["synced", "edited", "manual"]);
+
+        skills.shelf = SkillShelf::Source("tool:two".to_string());
+        assert_eq!(names(&skills.filtered_skills()), vec!["other"]);
+
+        skills.shelf = SkillShelf::Activity;
+        assert!(skills.filtered_skills().is_empty());
+    }
+
+    #[test]
+    fn related_skills_skip_the_open_skill_and_respect_the_limit() {
+        let mut skills = Skills {
+            list: vec![sample_skill("a", "A.", None, None), sample_skill("b", "B.", None, None), sample_skill("c", "C.", None, None)],
+            ..Default::default()
+        };
+        skills.collections = vec![collection("suite:abc", "ABC", &["b", "a", "c"])];
+        for name in ["a", "b", "c"] {
+            skills.skill_collection.insert(name.to_string(), 0);
+        }
+
+        assert_eq!(names(&skills.related_skills("a", 1)), vec!["b"]);
+        assert_eq!(names(&skills.related_skills("a", 5)), vec!["b", "c"]);
+        assert!(skills.related_skills("missing", 5).is_empty());
+    }
+
+    #[test]
+    fn tree_filter_keeps_matching_skills_and_clears_back_to_everything() {
+        let mut skills = Skills::default();
+        skills.set_skills(
+            vec![sample_skill("motion-craft", "Spring animations.", None, None), sample_skill("burnt-toast", "Debugging.", None, None)],
+            None,
+        );
+
+        skills.query = TextEdit::new("motion");
+        skills.apply_tree_filter();
+        assert!(skills.tree.visible_row("skill:motion-craft").is_some());
+        assert!(skills.tree.visible_row("skill:burnt-toast").is_none());
+        assert!(skills.tree.visible_row(&package_node_id("manual")).is_some());
+        assert!(!skills.tree.is_match(&package_node_id("manual")));
+
+        skills.query = TextEdit::new("");
+        skills.apply_tree_filter();
+        assert!(skills.tree.visible_row("skill:motion-craft").is_some());
+        assert!(skills.tree.visible_row("skill:burnt-toast").is_some());
+        assert!(skills.tree.visible_row(&package_node_id("manual")).is_some());
+    }
+
+    #[test]
+    fn opening_a_skill_selects_its_tree_row_and_shelves_select_packages() {
+        let root = TempDir::new("selection");
+        let mut skills = Skills {
+            list: vec![sample_skill("motion-craft", "Spring animations.", None, None)],
+            root_override: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        skills.set_skills(skills.list.clone(), None);
+
+        skills.open_skill("motion-craft", None);
+        assert!(skills.tree.is_selected("skill:motion-craft"));
+        assert_eq!(skills.open.as_deref(), Some("motion-craft"));
+
+        skills.set_shelf(SkillShelf::Source("manual".to_string()));
+        assert!(skills.open.is_none());
+        assert_eq!(skills.active_file, SKILL_FILE);
+        assert!(skills.tree.is_selected("pkg:manual"));
+    }
+
+    #[test]
+    fn opening_files_moves_the_preview_and_escape_returns_to_the_main_file() {
+        let root = TempDir::new("preview");
+        let dir = root.path().join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SKILL_FILE), "---\nname: demo\ndescription: Demo skill.\n---\n\n# Demo\n").unwrap();
+        std::fs::write(dir.join("run.sh"), "echo hi\n").unwrap();
+
+        let mut skills = Skills {
+            list: vec![sample_skill("demo", "Demo skill.", None, None)],
+            root_override: Some(root.path().to_path_buf()),
+            ..Default::default()
+        };
+        let idle_seq = skills.copy_seq;
+        skills.open_file("run.sh", None);
+        assert!(skills.open.is_none());
+        assert_eq!(skills.active_file, SKILL_FILE);
+        assert_eq!(skills.copy_seq, idle_seq);
+
+        skills.open_skill("demo", None);
+        assert_eq!(skills.copy_seq, idle_seq + 1);
+        assert!(skills.loading_file.is_none());
+        let detail = skills.detail.as_ref().expect("detail loads synchronously");
+        assert_eq!(detail.files.len(), 2);
+        assert_eq!(detail.copy_source.as_deref(), Some("---\nname: demo\ndescription: Demo skill.\n---\n\n# Demo\n"));
+        assert!(matches!(&detail.body, Some(FileBody::Markdown(body)) if body.contains("# Demo")));
+
+        skills.open_skill("demo", None);
+        assert_eq!(skills.copy_seq, idle_seq + 1);
+
+        skills.open_file("run.sh", None);
+        assert_eq!(skills.active_file, "run.sh");
+        assert_eq!(skills.copy_seq, idle_seq + 2);
+        let detail = skills.detail.as_ref().expect("file preview loads synchronously");
+        assert_eq!(detail.active_file, "run.sh");
+        assert_eq!(detail.copy_source.as_deref(), Some("echo hi\n"));
+        assert!(matches!(&detail.body, Some(FileBody::Text { text, lang }) if text == "echo hi\n" && *lang == "sh"));
+
+        skills.open_file("run.sh", None);
+        assert_eq!(skills.copy_seq, idle_seq + 2);
+
+        assert!(skills.escape(None));
+        assert_eq!(skills.active_file, SKILL_FILE);
+        assert_eq!(skills.copy_seq, idle_seq + 3);
+        assert!(matches!(
+            skills.detail.as_ref().and_then(|detail| detail.body.as_ref()),
+            Some(FileBody::Markdown(body)) if body.contains("# Demo")
+        ));
+
+        skills.close();
+        assert!(skills.open.is_none());
+        assert_eq!(skills.active_file, SKILL_FILE);
+        assert!(skills.loading_file.is_none());
+    }
+
+    #[test]
+    fn set_shelf_and_reset_to_all_clear_selection_state() {
+        let mut skills = Skills {
+            shelf: SkillShelf::Source("tool:codex".to_string()),
+            status_filter: StatusFilter::Edited,
+            open: Some("demo".to_string()),
+            active_file: "notes.md".to_string(),
+            ..Default::default()
+        };
+
+        skills.set_shelf(SkillShelf::Collection("suite:one".to_string()));
+        assert_eq!(skills.shelf, SkillShelf::Collection("suite:one".to_string()));
+        assert!(skills.open.is_none());
+        assert_eq!(skills.active_file, SKILL_FILE);
+
+        skills.open = Some("demo".to_string());
+        skills.active_file = "notes.md".to_string();
+        skills.status_filter = StatusFilter::Edited;
+        skills.reset_to_all();
+        assert_eq!(skills.shelf, SkillShelf::All);
+        assert_eq!(skills.status_filter, StatusFilter::All);
+        assert!(skills.open.is_none());
+        assert_eq!(skills.active_file, SKILL_FILE);
+    }
+
+    #[test]
+    fn activity_summary_follows_a_search_that_leads_to_a_read() {
+        let mut skills = Skills::default();
+        skills.set_activity(vec![
+            SkillEvent {
+                id: 1,
+                at: 1_000,
+                client: Some("codex".to_string()),
+                kind: SkillEventKind::Search,
+                query: Some("motion".to_string()),
+                skill: None,
+                detail: None,
+                results: vec!["motion-craft".to_string()],
+                left_out: 0,
+                micros: 750,
+            },
+            SkillEvent {
+                id: 2,
+                at: 2_000,
+                client: Some("codex".to_string()),
+                kind: SkillEventKind::Read,
+                query: None,
+                skill: Some("motion-craft".to_string()),
+                detail: None,
+                results: Vec::new(),
+                left_out: 0,
+                micros: 0,
+            },
+        ]);
+
+        assert_eq!(skills.activity.len(), 2);
+        let summary = &skills.activity_summary;
+        assert_eq!(summary.searches, 1);
+        assert_eq!(summary.found, 1);
+        assert_eq!(summary.led_to_read, 1);
+        assert_eq!(summary.reads, 1);
+        assert_eq!(summary.median_micros, Some(750));
+        assert_eq!(summary.read_after.get(&1).map(Vec::as_slice), Some(["motion-craft".to_string()].as_slice()));
+    }
+
+    #[test]
+    fn display_parsers_map_code_languages_and_relative_links() {
+        assert_eq!(code_fence_lang("src/main.rs"), "rust");
+        assert_eq!(code_fence_lang("scripts/run.ZSH"), "sh");
+        assert_eq!(code_fence_lang("data/table.yaml"), "yaml");
+        assert_eq!(code_fence_lang("Makefile"), "text");
+        assert_eq!(code_fence_lang("notes.txt"), "text");
+
+        let files = vec![
+            SkillFile { path: "references/motion.md".to_string(), digest: "a".to_string(), size: 10 },
+            SkillFile { path: "assets/diagram.png".to_string(), digest: "b".to_string(), size: 20 },
+        ];
+        assert_eq!(relative_skill_target("./references/motion.md#springs", &files).as_deref(), Some("references/motion.md"));
+        assert_eq!(relative_skill_target("references/motion.md", &files).as_deref(), Some("references/motion.md"));
+        assert!(relative_skill_target("#springs", &files).is_none());
+        assert!(relative_skill_target("https://example.com/motion.md", &files).is_none());
+        assert!(relative_skill_target("feeder://skills/motion", &files).is_none());
+        assert!(relative_skill_target("references/missing.md", &files).is_none());
+    }
+
+    #[test]
+    fn frontmatter_pairs_drop_identity_keys_and_flatten_values() {
+        let frontmatter = parse_frontmatter(
+            "---\nname: demo\ndescription: Demo skill.\nversion: 2\ndraft: true\ntags:\n  - motion\n  - tactile\nblank:\n---\n\nBody\n",
+        )
+        .unwrap();
+        let pairs = extract_extra_frontmatter(&frontmatter);
+
+        assert_eq!(pairs.len(), 3);
+        assert!(pairs.iter().any(|pair| pair.key == "version" && pair.value == "2"));
+        assert!(pairs.iter().any(|pair| pair.key == "draft" && pair.value == "true"));
+        assert!(pairs.iter().any(|pair| pair.key == "tags" && pair.value == "motion, tactile"));
+        assert!(!pairs.iter().any(|pair| pair.key == "name" || pair.key == "description" || pair.key == "blank"));
     }
 }

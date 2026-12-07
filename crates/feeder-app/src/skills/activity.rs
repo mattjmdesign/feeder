@@ -232,10 +232,29 @@ mod tests {
     }
 
     #[test]
+    fn duration_units_change_at_their_boundaries() {
+        assert_eq!(format_duration(0), "0 µs");
+        assert_eq!(format_duration(999), "999 µs");
+        assert_eq!(format_duration(1_000), "1.0 ms");
+        assert_eq!(format_duration(1_000_000), "1.0 s");
+        assert_eq!(format_duration(12_345), "12.3 ms");
+        assert_eq!(format_duration(1_500_000), "1.5 s");
+    }
+
+    #[test]
     fn host_lines_say_whether_the_tool_was_recognised() {
         let known = SkillHost { client: "codex".into(), loads_own: Some("Codex".into()), left_out: 3, connections: 2, last_seen: 0 };
         assert_eq!(host_line(&known), "Recognised as Codex. Leaves out 3 skills it already loads · 2 connections");
         let unknown = SkillHost { client: "x".into(), connections: 1, ..SkillHost::default() };
         assert_eq!(host_line(&unknown), "Not recognised, so it sees every skill · 1 connection");
+    }
+
+    #[test]
+    fn host_lines_use_singular_skill_and_plural_connection_counts() {
+        let one = SkillHost { client: "codex".into(), loads_own: Some("Codex".into()), left_out: 1, connections: 4, last_seen: 0 };
+        assert_eq!(host_line(&one), "Recognised as Codex. Leaves out 1 skill it already loads · 4 connections");
+
+        let none_seen = SkillHost { client: "cursor".into(), connections: 0, ..SkillHost::default() };
+        assert_eq!(host_line(&none_seen), "Not recognised, so it sees every skill · 0 connections");
     }
 }

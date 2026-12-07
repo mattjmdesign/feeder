@@ -2,7 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-python3 - "$@" <<'PY'
+SELF_TEST_ROOT=""
+for arg in "$@"; do
+  if [ "$arg" = "--self-test" ]; then
+    SELF_TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/feeder-no-comments.XXXXXX")"
+    trap 'rm -rf "$SELF_TEST_ROOT"' EXIT
+    break
+  fi
+done
+
+python3 - "$SELF_TEST_ROOT" "$@" <<'PY'
 import io
 import pathlib
 import re
@@ -10,7 +19,23 @@ import subprocess
 import sys
 import tokenize
 
-MODE_STRIP = "--strip" in sys.argv[1:]
+SCANNED_SUFFIXES = {
+    ".rs",
+    ".m",
+    ".ts",
+    ".tsx",
+    ".mjs",
+    ".js",
+    ".jsx",
+    ".css",
+    ".astro",
+    ".html",
+    ".sh",
+    ".py",
+    ".toml",
+    ".yml",
+    ".yaml",
+}
 
 EXCLUDED_FILES = {
     "assets/ThirdPartyLicenses.html",
@@ -19,7 +44,23 @@ EXCLUDED_FILES = {
 }
 
 
-def tracked_files() -> list[pathlib.Path]:
+class UnreadableSource(Exception):
+    pass
+
+
+def read_source(path: pathlib.Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        raise UnreadableSource(
+            f"{path.as_posix()}: not valid UTF-8 ({exc.reason} at byte {exc.start}); "
+            "the no-comments check can only read text files"
+        ) from exc
+    except OSError as exc:
+        raise UnreadableSource(f"{path.as_posix()}: cannot be read ({exc.strerror})") from exc
+
+
+def tracked_code_files() -> list[pathlib.Path]:
     out = subprocess.check_output(["git", "ls-files", "--cached", "--others", "--exclude-standard"], text=True)
     files = []
     for rel in out.splitlines():
@@ -30,7 +71,7 @@ def tracked_files() -> list[pathlib.Path]:
             continue
         if "stageshow" in p.parts:
             continue
-        if p.suffix in {".rs", ".m", ".ts", ".tsx", ".mjs", ".js", ".jsx", ".css", ".astro", ".html", ".sh", ".py", ".toml", ".yml"}:
+        if p.suffix in SCANNED_SUFFIXES:
             files.append(p)
     return files
 
@@ -545,7 +586,7 @@ def scan_file(path: pathlib.Path, text: str) -> list[tuple[int, int]]:
         return scan_shell(text)
     if ext == ".toml":
         return scan_toml(text)
-    if ext == ".yml":
+    if ext in {".yml", ".yaml"}:
         return scan_yaml(text)
     return []
 
@@ -586,33 +627,162 @@ def line_number(text: str, pos: int) -> int:
     return text.count("\n", 0, pos) + 1
 
 
-hits = []
-stripped_files = 0
-stripped_comments = 0
+def scan_path(path: pathlib.Path) -> tuple[str, list[tuple[int, int]]]:
+    text = read_source(path)
+    return text, scan_file(path, text)
 
-for path in tracked_files():
-    text = path.read_text()
-    spans = scan_file(path, text)
-    if not spans:
-        continue
-    if MODE_STRIP:
-        new_text = strip_spans(text, spans)
-        if new_text != text:
-            path.write_text(new_text)
-            stripped_files += 1
-            stripped_comments += len(spans)
-    else:
-        for start, end in spans:
-            ln = line_number(text, start)
-            preview = text[start:end].splitlines()[0][:80]
-            hits.append(f"{path.as_posix()}:{ln}: {preview}")
 
-if MODE_STRIP:
-    print(f"Stripped {stripped_comments} comments across {stripped_files} files.")
-else:
+def hit_message(path: pathlib.Path, text: str, start: int, end: int) -> str:
+    ln = line_number(text, start)
+    preview = text[start:end].splitlines()[0][:80]
+    return f"{path.as_posix()}:{ln}: {preview}"
+
+
+def check_repository(strip: bool) -> int:
+    hits = []
+    stripped_files = 0
+    stripped_comments = 0
+    for path in tracked_code_files():
+        try:
+            text, spans = scan_path(path)
+        except UnreadableSource as exc:
+            print(str(exc), file=sys.stderr)
+            print("Cannot check for code comments in every tracked file.", file=sys.stderr)
+            return 1
+        if not spans:
+            continue
+        if strip:
+            new_text = strip_spans(text, spans)
+            if new_text != text:
+                path.write_text(new_text)
+                stripped_files += 1
+                stripped_comments += len(spans)
+        else:
+            hits.extend(hit_message(path, text, start, end) for start, end in spans)
+
+    if strip:
+        print(f"Stripped {stripped_comments} comments across {stripped_files} files.")
+        return 0
     if hits:
         for h in hits:
             print(h, file=sys.stderr)
         print(f"Found {len(hits)} code comment(s). Code must not contain comments.", file=sys.stderr)
-        sys.exit(1)
+        return 1
+    return 0
+
+
+SELF_TEST_FIXTURES = [
+    (
+        "clean.rs",
+        "fn main() {\n    let greeting = \"hello\";\n}\n",
+        "pass",
+    ),
+    (
+        "quotes.ts",
+        "const url = \"https://example.com/a//b\";\n"
+        "const hash = \"#42 and // are text here\";\n"
+        "const pattern = /a\\/\\/b/g;\n",
+        "pass",
+    ),
+    (
+        "hash.py",
+        "issue = \"see #42 for details\"\nurl = \"https://example.com/a#b\"\n",
+        "pass",
+    ),
+    (
+        "clean.sh",
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        "url=\"https://example.com/a//b\"\n"
+        "printf '%s\\n' \"# not a comment\"\n"
+        "cat <<'EOF'\n"
+        "# inside a heredoc body\n"
+        "curl https://example.com\n"
+        "EOF\n",
+        "pass",
+    ),
+    (
+        "clean.yml",
+        "name: build\ncommand: \"echo # not a comment\"\nurl: https://example.com/a#b\n",
+        "pass",
+    ),
+    (
+        "clean.yaml",
+        "quoted: \"value # not a comment\"\nsingle: 'also # not a comment'\n",
+        "pass",
+    ),
+    (
+        "attributes.rs",
+        "#![deny(missing_docs)]\n\nfn main() {\n    let raw = r#\"contains // and #\"#;\n}\n",
+        "pass",
+    ),
+    ("comment.rs", "// explain\nfn main() {}\n", "fail"),
+    ("doc_comment.rs", "/// Documents the thing.\npub fn thing() {}\n", "fail"),
+    ("block_comment.rs", "/* explain */\nfn main() {}\n", "fail"),
+    ("comment.sh", "#!/usr/bin/env bash\nset -e\n# explain\necho hi\n", "fail"),
+    ("comment.py", "value = 1\n# explain\n", "fail"),
+    ("comment.yml", "name: build\n# explain\n", "fail"),
+    ("comment.yaml", "name: build\n# explain\n", "fail"),
+    ("comment.toml", "[package]\n# explain\nname = \"demo\"\n", "fail"),
+    ("comment.html", "<!doctype html>\n<p>Hello</p>\n<!-- explain -->\n", "fail"),
+    ("comment.css", "body { color: red; }\n/* explain */\n", "fail"),
+    ("comment.ts", "// explain\nexport const value = 1;\n", "fail"),
+    ("binary.rs", b"fn main() {}\n\xff\n", "error"),
+]
+
+
+def write_fixture(root: pathlib.Path, name: str, content) -> pathlib.Path:
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def run_self_test(root: pathlib.Path) -> int:
+    for name, content, _ in SELF_TEST_FIXTURES:
+        write_fixture(root, name, content)
+
+    failures = []
+    unchecked = sorted({pathlib.Path(name).suffix for name, _, _ in SELF_TEST_FIXTURES} - SCANNED_SUFFIXES)
+    for suffix in unchecked:
+        failures.append(f"fixture suffix {suffix} is missing from SCANNED_SUFFIXES, so the real check skips it")
+
+    for name, _, expected in SELF_TEST_FIXTURES:
+        path = root / name
+        try:
+            _, spans = scan_path(path)
+        except UnreadableSource:
+            actual = "error"
+            spans = []
+        else:
+            actual = "fail" if spans else "pass"
+        if actual != expected:
+            detail = f" ({len(spans)} span(s) found)" if spans else ""
+            failures.append(f"{name}: expected {expected}, got {actual}{detail}")
+
+    if failures:
+        for failure in failures:
+            print(failure, file=sys.stderr)
+        print(f"Self-test failed: {len(failures)} of {len(SELF_TEST_FIXTURES)} fixtures.", file=sys.stderr)
+        return 1
+
+    print(f"Self-test passed: {len(SELF_TEST_FIXTURES)} fixtures.")
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    self_test_root = argv[0]
+    args = argv[1:]
+    if "--self-test" in args:
+        if not self_test_root:
+            print("--self-test needs a scratch directory supplied by the shell launcher.", file=sys.stderr)
+            return 2
+        return run_self_test(pathlib.Path(self_test_root))
+    return check_repository(strip="--strip" in args)
+
+
+sys.exit(main(sys.argv[1:]))
 PY

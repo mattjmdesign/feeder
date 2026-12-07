@@ -84,13 +84,7 @@ pub fn migrate(conn: &Connection) -> Result<()> {
             PRIMARY KEY (run_id, position)
         ) WITHOUT ROWID;",
     )?;
-    let has_archive_column: bool =
-        conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('curator_chats') WHERE name = 'archived_under')", [], |row| {
-            row.get(0)
-        })?;
-    if !has_archive_column {
-        conn.execute("ALTER TABLE curator_chats ADD COLUMN archived_under INTEGER REFERENCES curator_chats(run_id) ON DELETE CASCADE", [])?;
-    }
+    feeder_core::ensure_column(conn, "curator_chats", "archived_under", "INTEGER REFERENCES curator_chats(run_id) ON DELETE CASCADE")?;
     conn.execute(
         "CREATE INDEX IF NOT EXISTS curator_chats_archives ON curator_chats(archived_under) WHERE archived_under IS NOT NULL",
         [],
@@ -320,4 +314,159 @@ pub(crate) fn sanitized_event(event: StoredEvent) -> StoredEvent {
         },
     };
     StoredEvent::Event(event)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use feeder_core::gardener::{Backend, Scope, SessionMode};
+    use serde_json::json;
+
+    use super::*;
+    use crate::{ChatOpening, GardenerStoreExt};
+
+    struct TempStore {
+        store: Store,
+        dir: PathBuf,
+    }
+
+    impl Drop for TempStore {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn temp_store(tag: &str) -> TempStore {
+        let dir = std::env::temp_dir().join(format!("feeder-gardener-chat-{tag}-{}-{}", std::process::id(), fastrand::u32(..)));
+        let store = Store::open(&dir).expect("store opens");
+        crate::migrate(&store).expect("Curator tables");
+        TempStore { store, dir }
+    }
+
+    fn writer_store(dir: &Path) -> Store {
+        let store = Store::open(dir).expect("writer connection");
+        crate::migrate(&store).expect("Curator tables");
+        store
+    }
+
+    fn chat(store: &Store, dir: &Path, opening: &str) -> (i64, Recorder) {
+        let run_id = store
+            .claim_curator_run(Backend::ClaudeCode, Scope::Notebook, SessionMode::Ask, Some(ChatOpening::Message(opening)))
+            .expect("start chat");
+        let recorder = Recorder::new(writer_store(dir), run_id).expect("recorder");
+        (run_id, recorder)
+    }
+
+    #[test]
+    fn streamed_deltas_coalesce_until_another_event_flushes_them() {
+        let t = temp_store("coalesce");
+        let (run_id, mut recorder) = chat(&t.store, &t.dir, "Explain");
+        recorder.record(StoredEvent::Event(Event::Text("Run the ".into()))).expect("first delta");
+        recorder.record(StoredEvent::Event(Event::Text("release.".into()))).expect("second delta");
+        recorder.record(StoredEvent::Event(Event::Thinking("Check first.".into()))).expect("thinking flushes the reply");
+        recorder.record(StoredEvent::Event(Event::Text(" Done.".into()))).expect("delta before the turn ends");
+        recorder.record(StoredEvent::Event(Event::TurnFinished)).expect("turn ends");
+        recorder.finish(None, None).expect("finish chat");
+        assert_eq!(
+            t.store.curator_chat_events(run_id).expect("replay"),
+            [
+                StoredEvent::You("Explain".into()),
+                StoredEvent::Event(Event::Text("Run the release.".into())),
+                StoredEvent::Event(Event::Thinking("Check first.".into())),
+                StoredEvent::Event(Event::Text(" Done.".into())),
+                StoredEvent::Event(Event::TurnFinished),
+                StoredEvent::Event(Event::Ended),
+            ]
+        );
+    }
+
+    #[test]
+    fn replies_over_the_stream_limit_become_one_omitted_event_and_drop_the_rest() {
+        let t = temp_store("omit");
+        let (run_id, mut recorder) = chat(&t.store, &t.dir, "Explain");
+        let chunk = "a".repeat(20 * 1024);
+        for event in [Event::Text(chunk.clone()), Event::Text(chunk.clone()), Event::Text("tail".into())] {
+            recorder.record(StoredEvent::Event(event)).expect("streamed reply");
+        }
+        recorder.record(StoredEvent::Event(Event::TurnFinished)).expect("turn ends");
+        for event in [Event::Thinking(chunk.clone()), Event::Thinking(chunk)] {
+            recorder.record(StoredEvent::Event(event)).expect("streamed thinking");
+        }
+        recorder.record(StoredEvent::Event(Event::TurnFinished)).expect("turn ends");
+        recorder.finish(None, None).expect("finish chat");
+        assert_eq!(
+            t.store.curator_chat_events(run_id).expect("replay"),
+            [
+                StoredEvent::You("Explain".into()),
+                StoredEvent::Event(Event::Text("[message exceeds saved history limit]".into())),
+                StoredEvent::Event(Event::TurnFinished),
+                StoredEvent::Event(Event::Thinking("[message exceeds saved history limit]".into())),
+                StoredEvent::Event(Event::TurnFinished),
+                StoredEvent::Event(Event::Ended),
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_events_redact_secrets_in_text_notices_calls_and_outputs() {
+        let token = "ghp_0123456789abcdef0123";
+        let events = [
+            StoredEvent::You(format!("token {token}")),
+            StoredEvent::Event(Event::Text(format!("seen {token}"))),
+            StoredEvent::Event(Event::Notice(format!("never share {token}"))),
+            StoredEvent::Event(Event::Failed(format!("couldn't use {token}"))),
+            StoredEvent::Event(Event::ToolStarted(ToolCall {
+                id: token.into(),
+                name: "read_page".into(),
+                input: json!({ "pages": [format!("body with {token}")] }),
+            })),
+            StoredEvent::Event(Event::ToolFinished { id: "call-1".into(), output: format!("result {token}"), failed: true }),
+        ]
+        .map(sanitized_event);
+        assert_eq!(
+            events,
+            [
+                StoredEvent::You("[redacted]".into()),
+                StoredEvent::Event(Event::Text("[redacted]".into())),
+                StoredEvent::Event(Event::Notice("[redacted]".into())),
+                StoredEvent::Event(Event::Failed("[redacted]".into())),
+                StoredEvent::Event(Event::ToolStarted(ToolCall {
+                    id: "[redacted]".into(),
+                    name: "read_page".into(),
+                    input: json!("[redacted]")
+                })),
+                StoredEvent::Event(Event::ToolFinished { id: "call-1".into(), output: "[redacted]".into(), failed: true }),
+            ]
+        );
+    }
+
+    #[test]
+    fn saved_text_keeps_exactly_the_size_limit_and_replaces_larger_payloads() {
+        let limit = 32 * 1024;
+        let kept = "a".repeat(limit);
+        assert_eq!(bounded_private_text(kept.clone()), kept);
+        assert_eq!(bounded_private_text(format!("{kept}a")), "[message exceeds saved history limit]");
+        let oversized_input = json!({ "body": "a".repeat(limit + 1) });
+        assert_eq!(
+            sanitized_event(StoredEvent::Event(Event::ToolStarted(ToolCall {
+                id: "call".into(),
+                name: "read_page".into(),
+                input: oversized_input
+            }))),
+            StoredEvent::Event(Event::ToolStarted(ToolCall {
+                id: "call".into(),
+                name: "read_page".into(),
+                input: json!("[message exceeds saved history limit]"),
+            }))
+        );
+        assert_eq!(
+            sanitized_event(StoredEvent::Event(Event::ToolFinished { id: "call".into(), output: "b".repeat(limit + 1), failed: false })),
+            StoredEvent::Event(Event::ToolFinished {
+                id: "call".into(),
+                output: "[message exceeds saved history limit]".into(),
+                failed: false,
+            })
+        );
+    }
 }

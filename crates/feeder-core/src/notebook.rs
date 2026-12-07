@@ -1159,19 +1159,9 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS notebook_by_updated ON notebook_pages(updated_at DESC, id DESC);",
     )?;
 
-    let cols: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(notebook_pages)")?;
-        let rows = stmt.query_map([], |r| r.get(1))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    if !cols.iter().any(|c| c == "topic") {
-        conn.execute("ALTER TABLE notebook_pages ADD COLUMN topic TEXT NOT NULL DEFAULT ''", [])?;
-    }
-    if !cols.iter().any(|c| c == "body") {
-        conn.execute("ALTER TABLE notebook_pages ADD COLUMN body TEXT NOT NULL DEFAULT ''", [])?;
-    }
-    if !cols.iter().any(|c| c == "human_edited") {
-        conn.execute("ALTER TABLE notebook_pages ADD COLUMN human_edited INTEGER NOT NULL DEFAULT 0", [])?;
+    crate::ensure_column(conn, "notebook_pages", "topic", "TEXT NOT NULL DEFAULT ''")?;
+    crate::ensure_column(conn, "notebook_pages", "body", "TEXT NOT NULL DEFAULT ''")?;
+    if crate::ensure_column(conn, "notebook_pages", "human_edited", "INTEGER NOT NULL DEFAULT 0")? {
         conn.execute("UPDATE notebook_pages SET human_edited = 1 WHERE agent = ?1", params![HUMAN_AUTHOR])?;
     }
     conn.execute("CREATE INDEX IF NOT EXISTS notebook_by_standing_topic ON notebook_pages(standing, topic, updated_at DESC, id DESC)", [])?;

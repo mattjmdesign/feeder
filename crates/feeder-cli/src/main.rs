@@ -3,6 +3,7 @@ mod error;
 mod gardener;
 mod mcp;
 mod notebook;
+mod render;
 mod skills;
 #[cfg(test)]
 mod test_support;

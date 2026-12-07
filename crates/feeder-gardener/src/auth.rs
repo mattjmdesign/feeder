@@ -1,8 +1,8 @@
-use std::io::{self, Read};
+use std::io;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-use std::process::{Command, ExitStatus, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, ExitStatus};
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -166,42 +166,19 @@ fn classify(backend: Backend, code: Option<i32>, stdout: &[u8], stderr: &[u8]) -
 }
 
 fn read_output(cmd: &mut Command, timeout: Duration) -> io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
-    let mut child = cmd.process_group(0).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    std::thread::scope(|scope| {
-        let stdout = scope.spawn(move || read_bounded(stdout));
-        let stderr = scope.spawn(move || read_bounded(stderr));
-        let start = Instant::now();
-        let exited = loop {
-            match feeder_core::process::has_exited(child.id()) {
-                Ok(true) => break Ok(()),
-                Ok(false) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
-                Ok(false) => break Err(io::Error::new(io::ErrorKind::TimedOut, "provider status check timed out")),
-                Err(error) => break Err(error),
-            }
-        };
-        let status = feeder_core::process::terminate_group(&mut child);
-        exited?;
-        let stdout = stdout.join().map_err(|_| io::Error::other("couldn't read provider status"))??;
-        let stderr = stderr.join().map_err(|_| io::Error::other("couldn't read provider status"))??;
-        Ok((status?, stdout, stderr))
-    })
-}
-
-fn read_bounded(pipe: Option<impl Read>) -> io::Result<Vec<u8>> {
     const OUTPUT_LIMIT: usize = 64 * 1024;
-    let mut output = Vec::new();
-    pipe.ok_or_else(|| io::Error::other("missing provider status output"))?.take((OUTPUT_LIMIT + 1) as u64).read_to_end(&mut output)?;
-    if output.len() > OUTPUT_LIMIT {
+    cmd.process_group(0);
+    let captured = feeder_core::process::capture_with_limit(cmd, timeout, OUTPUT_LIMIT)?;
+    if captured.stdout_truncated || captured.stderr_truncated {
         return Err(io::Error::other("provider status output exceeded its limit"));
     }
-    Ok(output)
+    Ok((captured.status, captured.stdout, captured.stderr))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn login_status_does_not_turn_errors_into_sign_outs() {
