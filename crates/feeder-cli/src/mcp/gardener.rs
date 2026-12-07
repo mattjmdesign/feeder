@@ -100,6 +100,8 @@ impl Server {
             "write_page" => Self::gardener_write(&store, run_id, args),
             "archive_page" => Self::gardener_archive(&store, run_id, args),
             "dismiss_flag" => Self::dismiss_flag(&store, run_id, args),
+            "list_skill_inventory" => super::curator_skills::inventory(&store, args),
+            "suggest_skill_cleanup" => super::curator_skills::suggest(&store, run_id, args),
             _ => Err(format!("unknown tool: {name}")),
         }
     }
@@ -502,6 +504,7 @@ pub(super) fn tools(mode: SessionMode, is_chat: bool) -> Vec<Value> {
             "annotations": ann_local_write()
         }),
     ];
+    tools.extend(super::curator_skills::tool_definitions());
     tools.retain(|tool| tool["name"].as_str().is_some_and(|name| tool_names(mode).contains(&name)));
     tools
 }
@@ -600,6 +603,32 @@ mod tests {
             let err = expect_err(server.gardener_call(run, name, &args));
             assert_eq!(err, format!("tool unavailable in this Curator session: {name}"));
         }
+    }
+
+    #[test]
+    fn an_ask_session_can_list_skills_and_suggest_a_cleanup_without_changing_anything() {
+        let home = TempDir::new("mcp-gardener-skills");
+        let (_work, server) = test_server("mcp-gardener-skills", &home);
+        let run = {
+            let store = Store::open(home.path()).unwrap();
+            for name in ["coss-forms", "impeccable"] {
+                store.create_skill(&feeder_core::SkillDraft::new(name, format!("Does {name}."), "Body.")).unwrap();
+            }
+            store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Ask).unwrap()
+        };
+        let listed = server.gardener_call(run, "list_skill_inventory", &json!({ "query": "coss" })).unwrap();
+        assert_eq!(listed.data["skills"].as_array().unwrap().len(), 1);
+        assert!(listed.text.contains("coss-forms"));
+        let args = json!({ "summary": "Drop coss", "skills": [{ "name": "coss-forms", "reason": "No longer used" }] });
+        let suggested = server.gardener_call(run, "suggest_skill_cleanup", &args).unwrap();
+        assert!(suggested.text.contains("Nothing has changed yet"));
+        let store = Store::open(home.path()).unwrap();
+        let pending = store.pending_skill_suggestion().unwrap().unwrap();
+        assert_eq!(pending.run_id, Some(run));
+        assert_eq!(pending.skills[0].name, "coss-forms");
+        assert!(store.skill("coss-forms").unwrap().is_some());
+        let unknown = json!({ "skills": [{ "name": "nope", "reason": "x" }] });
+        assert!(expect_err(server.gardener_call(run, "suggest_skill_cleanup", &unknown)).contains("`nope`"));
     }
 
     #[test]

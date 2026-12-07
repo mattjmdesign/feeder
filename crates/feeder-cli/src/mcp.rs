@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use self::protocol::{PROTOCOL_VERSIONS, rpc_error, supports_batching};
 
+mod curator_skills;
 mod feed;
 mod gardener;
 mod health;
@@ -1241,7 +1242,7 @@ mod tests {
         let listed = request(&mut server, "tools/list", json!({}));
         let names: Vec<&str> =
             listed.pointer("/result/tools").and_then(Value::as_array).unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();
-        assert_eq!(names, ["search_notebook", "read_page", "list_flags", "read_traces"]);
+        assert_eq!(names, ["search_notebook", "read_page", "list_flags", "read_traces", "list_skill_inventory", "suggest_skill_cleanup"]);
         let call = |name: &str, arguments: Value| server.call(&json!({ "name": name, "arguments": arguments }));
         for query in [json!("deployment"), Value::Null] {
             let result = call("search_notebook", json!({ "query": query }));

@@ -300,7 +300,7 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 impl Store {
     pub fn open_default() -> Result<Store> {

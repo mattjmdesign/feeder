@@ -5,6 +5,7 @@ mod frontmatter;
 pub(crate) mod homes;
 mod package;
 mod search;
+mod suggest;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub use files::{
 pub use frontmatter::{Frontmatter, parse as parse_frontmatter};
 pub use package::{NativeSkills, SkillPackage, SkillPackageKind, native_skill_dirs, package_rank, skill_names_in, skill_package};
 pub use search::{query_words, rank_skills, summary};
+pub use suggest::{MAX_SUGGESTED_SKILLS, SkillSuggestion, SuggestedSkill};
 
 const MANAGED_MARKER: &str = ".feeder-installed";
 
@@ -211,7 +213,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
     )?;
     crate::ensure_column(conn, "skills", "source_repo", "TEXT")?;
     activity::migrate(conn)?;
-    disable::migrate(conn)
+    disable::migrate(conn)?;
+    suggest::migrate(conn)
 }
 
 fn skill_row(row: &Row<'_>) -> rusqlite::Result<Skill> {

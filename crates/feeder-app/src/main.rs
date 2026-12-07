@@ -1339,6 +1339,9 @@ impl State {
         if let Some(disabled) = snap.disabled_skills {
             self.skills.disabled = disabled;
         }
+        if let Some(suggestion) = snap.skill_suggestion {
+            self.skills.set_suggestion(suggestion);
+        }
         if let Some(pages) = snap.pages {
             self.notebook.set_pages(pages);
             if self.notebook.open.is_some_and(|id| self.notebook.page(id).is_none()) {

@@ -140,6 +140,28 @@ support it.
 Skills → Activity in the app shows how agents use the hub: which tools connected, what they
 searched for, what came back, and which skills they loaded. The log stays on this Mac.
 
+#### Pruning skills
+
+A skill's page lists every place it's installed: Feeder, plus each agent folder that has a copy or
+a link, and which other tools read that folder. Disable turns a skill off everywhere after a review
+that says exactly what changes. Copies move to Feeder's saved copies, links are removed, and later
+imports skip it, so reinstalling with another tool doesn't bring it back. Disable Package does the
+same for a whole package. Skills → Disabled lists them with Restore, which puts everything back
+where it was, and Delete, which removes the saved files for good.
+
+```sh
+feeder skills where vercel-deploy
+feeder skills disable vercel-deploy            # shows what would change
+feeder skills disable vercel-deploy --yes
+feeder skills disabled
+feeder skills restore vercel-deploy
+```
+
+Review with Curator on the Skills tab asks Curator to look over your skills. It can list them with
+where they're installed and how often agents load them, then suggest which to disable with a
+reason for each. The suggestion waits on the Skills tab: untick any you want to keep, then disable
+the rest or dismiss it. Curator never disables anything itself.
+
 ## Privacy
 
 Your projects, updates and screenshots are saved in `~/Library/Application Support/feeder` on your

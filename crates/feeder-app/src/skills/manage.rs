@@ -1,7 +1,7 @@
 use feeder_core::ago;
 use feeder_core::skills::{DisabledSkill, InstallKind, Moved, SkillInstall, agents_reached, and_list};
 use rune::{El, Icon, col, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Kit};
 
 use super::{INDEX_MAX_W, SkillReview, SkillShelf};
 use crate::State;
@@ -15,6 +15,7 @@ pub(super) static DISABLED_ICON: Icon = Icon {
 };
 
 const TOOL_COLUMN_W: f32 = 132.0;
+const CURATOR_PROMPT: &str = "Look over my skills and suggest which ones to disable: duplicates, old or scattered copies, and skills my agents never load. Ask me if you're unsure about a package.";
 const FEEDER_REACH: &str = "Served to every agent connected to Feeder";
 
 impl State {
@@ -36,6 +37,26 @@ impl State {
         let leaving_package = review.package.is_some() && matches!(self.skills.shelf, SkillShelf::Source(_));
         let next = if leaving_package { SkillShelf::All } else { self.skills.shelf.clone() };
         self.skills.set_shelf(next);
+    }
+
+    pub fn skills_ask_curator(&mut self) {
+        self.ask_curator(CURATOR_PROMPT.to_string());
+    }
+
+    pub fn skills_apply_suggestion(&mut self) {
+        let Some(id) = self.skills.suggestion.as_ref().map(|suggestion| suggestion.id) else { return };
+        let names = self.skills.suggested_names();
+        self.skills.suggestion = None;
+        if let Some(watcher) = &self.watcher {
+            watcher.skills(SkillOp::ApplySuggestion { id, names });
+        }
+    }
+
+    pub fn skills_dismiss_suggestion(&mut self) {
+        let Some(id) = self.skills.suggestion.take().map(|suggestion| suggestion.id) else { return };
+        if let Some(watcher) = &self.watcher {
+            watcher.skills(SkillOp::DismissSuggestion(id));
+        }
     }
 
     pub fn skills_restore(&mut self, name: &str) {
@@ -74,6 +95,101 @@ pub(super) fn disable_package_button(source_id: &str, k: &Kit) -> El {
         .on_press(move |s: &mut State| s.skills_review_package(&id))
         .build(k)
         .key("skills-disable-package")
+}
+
+pub(super) fn curator_button(k: &Kit) -> El {
+    Button::new("Review with Curator")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(|s: &mut State| s.skills_ask_curator())
+        .build(k)
+        .key("skills-ask-curator")
+}
+
+pub(super) fn suggestion_card(s: &State, p: &Palette, k: &Kit) -> Option<El> {
+    let sk = &s.skills;
+    let suggestion = sk.suggestion.as_ref()?;
+    let present: Vec<_> = suggestion.skills.iter().filter(|skill| sk.skill(&skill.name).is_some()).collect();
+    if present.is_empty() {
+        return None;
+    }
+    let mut list = card(p, true);
+    for (index, skill) in present.iter().enumerate() {
+        if index > 0 {
+            list = list.child(divider(p));
+        }
+        let checked = !sk.suggestion_skipped.contains(&skill.name);
+        let name = skill.name.clone();
+        let installs = sk.installs_for(&skill.name);
+        let mut places = vec!["Feeder"];
+        places.extend(installs.iter().map(|install| install.tool));
+        places.dedup();
+        let body = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(2.0)
+            .child(text(skill.name.clone()).font(style::NAME).color(p.text).truncate())
+            .child(text(skill.reason.clone()).font(style::META).color(p.text_2).wrap())
+            .child(text(format!("In {}", and_list(&places))).font(style::META).color(p.text_3).wrap());
+        list = list.child(
+            row()
+                .key(format!("skills-suggested-{}", skill.name))
+                .w_full()
+                .px(14.0)
+                .py(10.0)
+                .gap(12.0)
+                .child(
+                    Checkbox::new(checked)
+                        .label(format!("Disable {}", skill.name))
+                        .hide_label()
+                        .on_toggle(move |s: &mut State| s.skills.toggle_suggested(&name))
+                        .build(k),
+                )
+                .child(body),
+        );
+    }
+    let selected = sk.suggested_names().len();
+    let label = format!("Disable {selected} {}", plural(selected, "Skill", "Skills"));
+    let mut section = col().key("skills-suggestion").w_full().gap(12.0).child(
+        text(format!("Curator suggests disabling {} {}", present.len(), plural(present.len(), "skill", "skills")))
+            .font(style::SECTION_TITLE)
+            .color(p.text),
+    );
+    if !suggestion.summary.is_empty() {
+        section = section.child(text(suggestion.summary.clone()).font(style::BODY).color(p.text_2).wrap());
+    }
+    Some(
+        section
+            .child(list)
+            .child(
+                text("Untick any you want to keep. Feeder saves the files, so you can restore them from Disabled.")
+                    .font(style::META)
+                    .color(p.text_3)
+                    .wrap(),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new(label)
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .disabled(selected == 0)
+                            .on_press(|s: &mut State| s.skills_apply_suggestion())
+                            .build(k)
+                            .key("skills-suggestion-apply"),
+                    )
+                    .child(
+                        Button::new("Dismiss")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(|s: &mut State| s.skills_dismiss_suggestion())
+                            .build(k)
+                            .key("skills-suggestion-dismiss"),
+                    ),
+            ),
+    )
 }
 
 pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> El {

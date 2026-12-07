@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use feeder_core::skills::{
-    DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillInstall, SkillState, package_rank,
+    DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion, package_rank,
     parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
@@ -191,6 +191,8 @@ pub struct Skills {
     pub disabled: Vec<DisabledSkill>,
     pub review: Option<SkillReview>,
     pub confirm_delete: Option<String>,
+    pub suggestion: Option<SkillSuggestion>,
+    pub suggestion_skipped: HashSet<String>,
     scene_candidates: Vec<String>,
     scene_review: Option<SceneReview>,
     generation: u64,
@@ -225,6 +227,8 @@ impl Default for Skills {
             disabled: Vec::new(),
             review: None,
             confirm_delete: None,
+            suggestion: None,
+            suggestion_skipped: HashSet::new(),
             scene_candidates: Vec::new(),
             scene_review: None,
             generation: 0,
@@ -262,6 +266,30 @@ impl Skills {
 
     pub fn skill_root(&self) -> PathBuf {
         self.root_override.clone().unwrap_or_else(|| feeder_core::data_dir().join("skills"))
+    }
+
+    pub fn set_suggestion(&mut self, suggestion: Option<SkillSuggestion>) {
+        if suggestion.as_ref().map(|s| s.id) != self.suggestion.as_ref().map(|s| s.id) {
+            self.suggestion_skipped.clear();
+        }
+        self.suggestion = suggestion;
+    }
+
+    pub fn toggle_suggested(&mut self, name: &str) {
+        if !self.suggestion_skipped.remove(name) {
+            self.suggestion_skipped.insert(name.to_string());
+        }
+    }
+
+    pub fn suggested_names(&self) -> Vec<String> {
+        self.suggestion.as_ref().map_or_default(|suggestion| {
+            suggestion
+                .skills
+                .iter()
+                .filter(|skill| !self.suggestion_skipped.contains(&skill.name) && self.skill(&skill.name).is_some())
+                .map(|skill| skill.name.clone())
+                .collect()
+        })
     }
 
     pub fn installs_for(&self, name: &str) -> &[SkillInstall] {
@@ -1637,5 +1665,41 @@ mod tests {
         assert!(pairs.iter().any(|pair| pair.key == "draft" && pair.value == "true"));
         assert!(pairs.iter().any(|pair| pair.key == "tags" && pair.value == "motion, tactile"));
         assert!(!pairs.iter().any(|pair| pair.key == "name" || pair.key == "description" || pair.key == "blank"));
+    }
+
+    #[test]
+    fn suggestion_ticks_reset_for_a_new_suggestion_and_skip_skills_that_are_gone() {
+        use feeder_core::skills::SuggestedSkill;
+        let suggestion = |id: i64, names: &[&str]| SkillSuggestion {
+            id,
+            run_id: None,
+            summary: String::new(),
+            skills: names.iter().map(|name| SuggestedSkill { name: (*name).into(), reason: "old".into() }).collect(),
+            created_at: 0,
+        };
+        let mut skills = Skills::default();
+        skills.set_skills(vec![sample_skill("coss", "", None, None), sample_skill("impeccable", "", None, None)], None);
+        skills.set_suggestion(Some(suggestion(1, &["coss", "impeccable", "gone"])));
+        assert_eq!(skills.suggested_names(), ["coss", "impeccable"]);
+        skills.toggle_suggested("coss");
+        assert_eq!(skills.suggested_names(), ["impeccable"]);
+        skills.set_suggestion(Some(suggestion(1, &["coss", "impeccable"])));
+        assert_eq!(skills.suggested_names(), ["impeccable"]);
+        skills.toggle_suggested("coss");
+        skills.toggle_suggested("impeccable");
+        skills.set_suggestion(Some(suggestion(2, &["coss", "impeccable"])));
+        assert_eq!(skills.suggested_names(), ["coss", "impeccable"]);
+    }
+
+    #[test]
+    fn escape_closes_a_review_before_anything_else() {
+        let mut skills = Skills::default();
+        skills.set_skills(vec![sample_skill("coss", "", None, None)], None);
+        skills.open_skill("coss", None);
+        skills.review_skill("coss");
+        assert!(skills.reviewing_skill("coss"));
+        assert!(skills.escape(None));
+        assert!(skills.review.is_none());
+        assert_eq!(skills.open.as_deref(), Some("coss"));
     }
 }

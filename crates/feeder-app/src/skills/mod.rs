@@ -401,8 +401,12 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
         SkillShelf::Source(id) if !query_active && sk.source_by_id(id).is_some() => Some(id.clone()),
         _ => None,
     };
-    if status_strip.is_some() || package_id.is_some() {
+    let on_home = sk.shelf == SkillShelf::All && !query_active && !sk.list.is_empty();
+    if status_strip.is_some() || package_id.is_some() || on_home {
         top = top.child(rune::spacer());
+    }
+    if on_home {
+        top = top.child(manage::curator_button(k));
     }
     if let Some(status_strip) = status_strip {
         top = top.child(status_strip);
@@ -415,6 +419,9 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     page = page.child(top);
     if let Some(review) = sk.review.as_ref().filter(|review| review.package.is_some() && package_id.is_some()) {
         page = page.child(manage::package_review(s, review, p, k));
+    }
+    if on_home && let Some(card) = manage::suggestion_card(s, p, k) {
+        page = page.child(card);
     }
 
     if sk.list.is_empty() {

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
-use feeder_core::skills::{DisabledSkill, SkillEvent, SkillInstall};
+use feeder_core::skills::{DisabledSkill, SkillEvent, SkillInstall, SkillSuggestion};
 use feeder_core::{
     Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter, ProjectSummary,
     Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
@@ -50,6 +50,8 @@ pub enum SkillOp {
     Disable(Vec<String>),
     Restore(String),
     Delete(String),
+    ApplySuggestion { id: i64, names: Vec<String> },
+    DismissSuggestion(i64),
 }
 
 pub type SkillInstalls = BTreeMap<String, Vec<SkillInstall>>;
@@ -157,6 +159,7 @@ struct Loaded {
     skills: Vec<Skill>,
     skill_activity: Vec<SkillEvent>,
     disabled_skills: Vec<DisabledSkill>,
+    skill_suggestion: Option<SkillSuggestion>,
     gardener: GardenerView,
 }
 
@@ -176,6 +179,7 @@ pub struct Snapshot {
     pub skill_activity: Option<Vec<SkillEvent>>,
     pub skill_installs: Option<SkillInstalls>,
     pub disabled_skills: Option<Vec<DisabledSkill>>,
+    pub skill_suggestion: Option<Option<SkillSuggestion>>,
     pub skills_notice: Option<SkillNotice>,
     pub gardener: Option<GardenerView>,
     pub agent_apps: Vec<(String, PathBuf)>,
@@ -416,6 +420,7 @@ impl Watcher {
                     let skills = s.skills()?;
                     let skill_activity = s.skill_events(SKILL_ACTIVITY_SHOWN)?;
                     let disabled_skills = s.disabled_skills()?;
+                    let skill_suggestion = s.pending_skill_suggestion()?;
                     Ok(Loaded {
                         projects,
                         feed,
@@ -427,6 +432,7 @@ impl Watcher {
                         skills,
                         skill_activity,
                         disabled_skills,
+                        skill_suggestion,
                         gardener,
                     })
                 });
@@ -472,6 +478,7 @@ impl Watcher {
                             skill_activity: Some(loaded.skill_activity),
                             skill_installs,
                             disabled_skills: Some(loaded.disabled_skills),
+                            skill_suggestion: Some(loaded.skill_suggestion),
                             skills_notice,
                             gardener: Some(loaded.gardener),
                             agent_apps,
@@ -614,6 +621,9 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             if snapshot.disabled_skills.is_none() {
                 snapshot.disabled_skills = prev.disabled_skills;
             }
+            if snapshot.skill_suggestion.is_none() {
+                snapshot.skill_suggestion = prev.skill_suggestion;
+            }
             if snapshot.skills_notice.is_none() {
                 snapshot.skills_notice = prev.skills_notice;
             }
@@ -646,6 +656,21 @@ fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
                 many => format!("Disabled {} skills", many.len()),
             };
             Ok(SkillNotice { title, description: "New agent sessions won't get it. Restore it from Disabled.".into() })
+        }
+        SkillOp::ApplySuggestion { id, names } => {
+            let disabled =
+                if names.is_empty() { Vec::new() } else { s.disable_skills(names).map_err(|e| format!("Couldn't disable: {e}"))? };
+            s.resolve_skill_suggestion(*id, true).map_err(|e| e.to_string())?;
+            let title = match disabled.as_slice() {
+                [] => "Suggestion closed".to_string(),
+                [one] => format!("Disabled {}", one.name),
+                many => format!("Disabled {} skills", many.len()),
+            };
+            Ok(SkillNotice { title, description: "Restore any of them from Disabled.".into() })
+        }
+        SkillOp::DismissSuggestion(id) => {
+            s.resolve_skill_suggestion(*id, false).map_err(|e| e.to_string())?;
+            Ok(SkillNotice { title: "Suggestion dismissed".into(), description: "Nothing changed.".into() })
         }
         SkillOp::Restore(name) => {
             s.restore_skill(name).map_err(|e| format!("Couldn't restore: {e}"))?;
