@@ -15,20 +15,24 @@ pick up within an hour.
 These are the parts worth checking when you review it:
 
 - **Data.** Everything lives in `~/Library/Application Support/feeder` (`0700` permissions): a
-  SQLite database, copied media (symlinks are refused and image/video headers are validated), and
-  `settings.json`. Updates, replies, project briefs, and library pages reject common API keys and
-  tokens before saving.
+  SQLite database, copied media (symlinks are refused and image/video headers are validated),
+  gathered skill files under `skills/`, and `settings.json`. Updates, replies, project briefs,
+  to-dos, flags and library pages reject common API keys and tokens before saving. Free text
+  also rejects terminal control characters, and the CLI strips them from stored text before
+  printing it.
 - **Curator.** When you start a session, the selected CLI sends your messages and the sources
   it reads to the model provider it uses. Ask sessions can
-  read only Library pages in scope. Review sessions can also read flags and Feed threads in
-  scope and propose cited Library edits for you to apply or revert. Each CLI manages its own credentials and reuses your
+  read Library pages, flags and Feed threads in scope but cannot edit them. Review sessions can
+  also read flags and Feed threads in scope and propose cited Library edits for you to apply or
+  revert. Each CLI manages its own credentials and reuses your
   existing sign-in; Feeder stores none. Curator uses a subscription only after you turn it on in
   Settings → Curator. Antigravity's Curator settings live in Feeder's data directory
   (`--gemini-dir`), so Feeder never edits `~/.gemini`. Curator strips shell API keys and
   disables personal hooks, built-in tools, and personal MCP servers. Provider-managed policies may
   still apply.
 - **Network.** The app checks `github.com/mattjmdesign/feeder/releases` for updates about once an
-  hour. `feeder mcp` speaks MCP over stdin and stdout and opens no port. `feeder serve` (an
+  hour. `feeder mcp` speaks MCP over stdin and stdout and opens no port. The Skills hub reads local
+  agent skill folders only when you run `feeder skills install`, `check` or `update`. `feeder serve` (an
   optional companion web page, off unless you run it) listens only on the address you give it,
   enforces `Host`/`Origin` checks, caps request header and body sizes, sets a strict CSP, and
   checks the bearer token you set in constant time.

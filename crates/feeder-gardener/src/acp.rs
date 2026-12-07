@@ -5,8 +5,8 @@ use std::process::ExitStatus;
 
 use serde_json::{Value, json};
 
-use super::{Backend, Event, SessionMode, ToolCall};
-use crate::{Error, Result};
+use feeder_core::gardener::{Backend, Event, SessionMode, ToolCall};
+use feeder_core::{Error, Result};
 
 pub(super) fn check_version(backend: Backend, status: Option<ExitStatus>, version: &str) -> Result<()> {
     let minimum = match backend {
@@ -28,9 +28,9 @@ pub(super) fn command(
     cwd: &Path,
     mode: SessionMode,
     server: &Value,
-    run: &super::RunConfig,
+    run: &crate::prefs::RunConfig,
 ) -> Result<Command> {
-    let mut cmd = super::profile::command(backend, binary, data)?;
+    let mut cmd = crate::profile::command(backend, binary, data)?;
     cmd.current_dir(cwd).arg("acp");
     match backend {
         Backend::OpenCode => {
@@ -45,7 +45,7 @@ pub(super) fn command(
         }
         Backend::Antigravity => {
             configure_antigravity(data, mode, server)?;
-            cmd.arg("--gemini-dir").arg(super::profile::gemini_dir(data)?);
+            cmd.arg("--gemini-dir").arg(crate::profile::gemini_dir(data)?);
             cmd.args(["--include-default-customizations=false", "--agent", "feeder-curator", "--sandbox", "--disable-telemetry"]);
         }
         _ => unreachable!("validated ACP backend"),
@@ -128,7 +128,7 @@ fn inherited_opencode_mcp_names() -> Vec<String> {
     let mut names = Vec::new();
     for file in ["opencode.json", "opencode.jsonc"] {
         let Ok(raw) = std::fs::read_to_string(dir.join(file)) else { continue };
-        let cleaned = crate::setup::strip_jsonc_comments(&raw);
+        let cleaned = feeder_core::jsonc::strip_jsonc_comments(&raw);
         let Ok(parsed) = serde_json::from_str::<Value>(&cleaned) else { continue };
         let Some(mcp) = parsed["mcp"].as_object() else { continue };
         for (key, val) in mcp {
@@ -153,7 +153,7 @@ fn policy(action: &str, resource: &str, effect: &str) -> Value {
 }
 
 fn configure_antigravity(data: &Path, mode: SessionMode, server: &Value) -> Result<()> {
-    let home = super::profile::gemini_dir(data)?;
+    let home = crate::profile::gemini_dir(data)?;
     let profile = home.join("antigravity-cli");
     std::fs::create_dir_all(&profile)?;
     let file = profile.join("settings.json");
@@ -221,7 +221,7 @@ impl State {
         request(
             1,
             "initialize",
-            json!({ "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {
+            &json!({ "protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {
             "name": "feeder", "version": env!("CARGO_PKG_VERSION"),
         } }),
         )
@@ -238,7 +238,7 @@ impl State {
         if self.pending.is_some() {
             return Err(Error::Invalid("Curator is still answering".into()));
         }
-        let req = request(id, "session/prompt", json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
+        let req = request(id, "session/prompt", &json!({ "sessionId": session, "prompt": [{ "type": "text", "text": text }] }));
         self.next = id;
         self.pending = Some(id);
         Ok(req)
@@ -262,7 +262,7 @@ impl State {
         Ok(())
     }
 
-    pub(super) fn receive(&mut self, message: Value, mode: SessionMode, cwd: &Path, server: &Value, opening: &str) -> Result<Vec<Action>> {
+    pub(super) fn receive(&mut self, message: &Value, mode: SessionMode, cwd: &Path, server: &Value, opening: &str) -> Result<Vec<Action>> {
         if let Some(method) = message["method"].as_str() {
             if let Some(id) = message.get("id") {
                 return Ok(vec![Action::Send(handle_request(id, method, &message["params"], self.session.as_deref(), mode))]);
@@ -276,13 +276,13 @@ impl State {
         let Some(id) = message["id"].as_u64() else { return Ok(Vec::new()) };
         if self.pending_model == Some(id) {
             self.pending_model = None;
-            let mut actions = check_config_response(&message)?;
+            let mut actions = check_config_response(message, "model")?;
             self.maybe_flush_opening(&mut actions)?;
             return Ok(actions);
         }
         if self.pending_effort == Some(id) {
             self.pending_effort = None;
-            let mut actions = check_config_response(&message)?;
+            let mut actions = check_config_response(message, "thinking level")?;
             self.maybe_flush_opening(&mut actions)?;
             return Ok(actions);
         }
@@ -298,7 +298,7 @@ impl State {
                 if message["result"]["protocolVersion"] != 1 {
                     return Err(Error::Invalid("The provider doesn't support ACP protocol version 1".into()));
                 }
-                Ok(vec![Action::Send(request(2, "session/new", json!({ "cwd": cwd, "mcpServers": server })))])
+                Ok(vec![Action::Send(request(2, "session/new", &json!({ "cwd": cwd, "mcpServers": server })))])
             }
             2 => {
                 let session = message["result"]["sessionId"]
@@ -318,10 +318,10 @@ impl State {
                         actions.push(Action::Send(request(
                             id,
                             "session/set_config_option",
-                            json!({ "sessionId": session, "configId": config_id, "value": model }),
+                            &json!({ "sessionId": session, "configId": config_id, "value": model }),
                         )));
                     } else {
-                        actions.push(Action::Send(request(id, "session/set_model", json!({ "sessionId": session, "modelId": model }))));
+                        actions.push(Action::Send(request(id, "session/set_model", &json!({ "sessionId": session, "modelId": model }))));
                     }
                 }
                 if let Some(effort) = self.effort.take() {
@@ -335,7 +335,7 @@ impl State {
                         actions.push(Action::Send(request(
                             id,
                             "session/set_config_option",
-                            json!({ "sessionId": session, "configId": config_id, "value": effort }),
+                            &json!({ "sessionId": session, "configId": config_id, "value": effort }),
                         )));
                     }
                 }
@@ -414,10 +414,10 @@ impl State {
     }
 }
 
-fn check_config_response(message: &Value) -> Result<Vec<Action>> {
+fn check_config_response(message: &Value, setting: &str) -> Result<Vec<Action>> {
     if let Some(error) = message.get("error") {
         if error["code"].as_i64() == Some(-32601) {
-            return Ok(Vec::new());
+            return Ok(vec![Action::Emit(Event::Notice(format!("This provider doesn't support a custom {setting}; using its default.")))]);
         }
         let detail = error["message"].as_str().unwrap_or("The provider rejected the Curator model or thinking setting");
         return Err(Error::Invalid(detail.to_string()));
@@ -473,7 +473,7 @@ fn config_option_id<'a>(options: Option<&'a Vec<Value>>, category: &str, ids: &[
     })
 }
 
-fn request(id: u64, method: &str, params: Value) -> Value {
+fn request(id: u64, method: &str, params: &Value) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
 }
 
@@ -488,20 +488,20 @@ mod tests {
         let tools = json!([{ "name": "feeder" }]);
         let mode = SessionMode::Ask;
         let open = "Show the runbook";
-        let init = state.receive(json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, open).unwrap();
+        let init = state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, open).unwrap();
         assert!(matches!(init.as_slice(), [Action::Send(m)] if m["params"]["mcpServers"] == tools));
-        let started = state.receive(json!({ "id": 2, "result": { "sessionId": "sample" } }), mode, cwd, &tools, open).unwrap();
+        let started = state.receive(&json!({ "id": 2, "result": { "sessionId": "sample" } }), mode, cwd, &tools, open).unwrap();
         assert!(matches!(started.as_slice(), [Action::Emit(Event::Started), Action::Send(m)] if m["id"] == 3));
         assert!(state.prompt("Too early").is_err());
         let update = json!({ "method": "session/update", "params": { "sessionId": "sample", "update": {
             "sessionUpdate": "tool_call", "name": "feeder_read_page", "toolCallId": "p", "rawInput": { "id": 1 },
             "status": "completed", "content": [{ "type": "content", "content": { "type": "text", "text": "Runbook" } }]
         } } });
-        let actions = state.receive(update, mode, cwd, &tools, open).unwrap();
+        let actions = state.receive(&update, mode, cwd, &tools, open).unwrap();
         assert!(matches!(actions.as_slice(), [
                 Action::Emit(Event::ToolStarted(call)), Action::Emit(Event::ToolFinished { output, failed: false, .. })
             ] if call.name == "read_page" && output == "Runbook"));
-        let done = state.receive(json!({ "id": 3, "result": { "stopReason": "end_turn" } }), mode, cwd, &tools, open).unwrap();
+        let done = state.receive(&json!({ "id": 3, "result": { "stopReason": "end_turn" } }), mode, cwd, &tools, open).unwrap();
         assert!(matches!(done.as_slice(), [Action::Emit(Event::TurnFinished)]));
         assert_eq!(state.prompt("Now what?").unwrap()["id"], 4);
     }
@@ -597,7 +597,7 @@ mod tests {
             &cwd,
             SessionMode::Ask,
             &json!({}),
-            &super::super::RunConfig::default(),
+            &crate::prefs::RunConfig::default(),
         )
         .unwrap();
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -609,17 +609,17 @@ mod tests {
     fn opencode_pending_tool_waits_for_real_input_on_in_progress_update() {
         let mut state = State::default();
         let (mode, cwd, tools) = (SessionMode::Ask, Path::new("/tmp"), json!([]));
-        state.receive(json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
-        state.receive(json!({ "id": 2, "result": { "sessionId": "s" } }), mode, cwd, &tools, "hi").unwrap();
+        state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
+        state.receive(&json!({ "id": 2, "result": { "sessionId": "s" } }), mode, cwd, &tools, "hi").unwrap();
         let pending = json!({ "method": "session/update", "params": { "sessionId": "s", "update": {
             "sessionUpdate": "tool_call", "toolCallId": "c1", "name": "feeder_search_notebook", "status": "pending", "rawInput": {}
         } } });
-        assert!(state.receive(pending, mode, cwd, &tools, "hi").unwrap().is_empty());
+        assert!(state.receive(&pending, mode, cwd, &tools, "hi").unwrap().is_empty());
         let running = json!({ "method": "session/update", "params": { "sessionId": "s", "update": {
             "sessionUpdate": "tool_call_update", "toolCallId": "c1", "title": "feeder_search_notebook", "status": "in_progress",
             "rawInput": { "query": "SQLite" }
         } } });
-        let started = state.receive(running, mode, cwd, &tools, "hi").unwrap();
+        let started = state.receive(&running, mode, cwd, &tools, "hi").unwrap();
         assert!(
             matches!(started.as_slice(), [Action::Emit(Event::ToolStarted(call))] if call.name == "search_notebook" && call.text_arg("query") == Some("SQLite"))
         );
@@ -627,7 +627,7 @@ mod tests {
             "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "completed",
             "content": [{ "type": "content", "content": { "type": "text", "text": "#1 SQLite" } }]
         } } });
-        let done = state.receive(finished, mode, cwd, &tools, "hi").unwrap();
+        let done = state.receive(&finished, mode, cwd, &tools, "hi").unwrap();
         assert!(
             matches!(done.as_slice(), [Action::Emit(Event::ToolFinished { id, output, failed: false })] if id == "c1" && output == "#1 SQLite")
         );
@@ -637,15 +637,15 @@ mod tests {
     fn a_chosen_model_is_set_before_the_first_prompt() {
         let mut state = State { model: Some("gemini-4-neon-high".into()), ..State::default() };
         let (mode, cwd, tools) = (SessionMode::Ask, Path::new("/tmp"), json!([]));
-        state.receive(json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
-        let actions = state.receive(json!({ "id": 2, "result": { "sessionId": "s" } }), mode, cwd, &tools, "hi").unwrap();
+        state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
+        let actions = state.receive(&json!({ "id": 2, "result": { "sessionId": "s" } }), mode, cwd, &tools, "hi").unwrap();
         let sent: Vec<&Value> = actions.iter().filter_map(|a| if let Action::Send(m) = a { Some(m) } else { None }).collect();
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0]["id"], 3);
         assert_eq!(sent[0]["method"], "session/set_model");
         assert_eq!(sent[0]["params"]["modelId"], "gemini-4-neon-high");
         let after =
-            state.receive(json!({ "id": 3, "error": { "code": -32601, "message": "not implemented" } }), mode, cwd, &tools, "hi").unwrap();
+            state.receive(&json!({ "id": 3, "error": { "code": -32601, "message": "not implemented" } }), mode, cwd, &tools, "hi").unwrap();
         let prompt_sent: Vec<&Value> = after.iter().filter_map(|a| if let Action::Send(m) = a { Some(m) } else { None }).collect();
         assert_eq!(prompt_sent.len(), 1);
         assert_eq!(prompt_sent[0]["id"], 4);
@@ -653,13 +653,30 @@ mod tests {
     }
 
     #[test]
+    fn an_unsupported_config_setting_emits_a_notice_and_still_prompts() {
+        let mut state = State { model: Some("gemini-4-neon-high".into()), ..State::default() };
+        let (mode, cwd, tools) = (SessionMode::Ask, Path::new("/tmp"), json!([]));
+        state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
+        state.receive(&json!({ "id": 2, "result": { "sessionId": "s" } }), mode, cwd, &tools, "hi").unwrap();
+        let actions =
+            state.receive(&json!({ "id": 3, "error": { "code": -32601, "message": "not implemented" } }), mode, cwd, &tools, "hi").unwrap();
+        assert!(
+            actions.iter().any(
+                |action| matches!(action, Action::Emit(Event::Notice(text)) if text.contains("custom model") && text.contains("default"))
+            ),
+            "a -32601 config response is reported instead of being dropped"
+        );
+        assert!(actions.iter().any(|action| matches!(action, Action::Send(message) if message["method"] == "session/prompt")));
+    }
+
+    #[test]
     fn acp_config_options_set_model_and_effort_before_prompt() {
         let mut state = State { model: Some("openai/gpt-6-sol".into()), effort: Some("high".into()), ..State::default() };
         let (mode, cwd, tools) = (SessionMode::Ask, Path::new("/tmp"), json!([]));
-        state.receive(json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
+        state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
         let actions = state
             .receive(
-                json!({
+                &json!({
                     "id": 2,
                     "result": {
                         "sessionId": "s",
@@ -683,10 +700,10 @@ mod tests {
         assert_eq!(sent[1]["id"], 4);
         assert_eq!(sent[1]["method"], "session/set_config_option");
         assert_eq!(sent[1]["params"], json!({ "sessionId": "s", "configId": "effort", "value": "high" }));
-        assert!(state.receive(json!({ "id": 3, "result": {} }), mode, cwd, &tools, "hi").unwrap().is_empty());
+        assert!(state.receive(&json!({ "id": 3, "result": {} }), mode, cwd, &tools, "hi").unwrap().is_empty());
         let err = state
             .receive(
-                json!({ "id": 4, "error": { "code": -32602, "message": "Invalid params: effort not found: high" } }),
+                &json!({ "id": 4, "error": { "code": -32602, "message": "Invalid params: effort not found: high" } }),
                 mode,
                 cwd,
                 &tools,

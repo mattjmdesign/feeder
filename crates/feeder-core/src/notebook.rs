@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
-use crate::{Error, Result, Store, ago, now_ms};
+use crate::{Error, Result, Store, ago, now_ms, reject_control_chars};
 
 pub const TITLE_CHARS: std::ops::RangeInclusive<usize> = 2..=120;
 pub const BODY_CHARS: std::ops::RangeInclusive<usize> = 1..=50_000;
@@ -182,7 +182,7 @@ pub fn topic_label(slug: &str) -> String {
         .filter(|w| !w.is_empty())
         .map(|w| {
             let mut chars = w.chars();
-            chars.next().map(|f| f.to_uppercase().chain(chars).collect::<String>()).unwrap_or_default()
+            chars.next().map_or_default(|f| f.to_uppercase().chain(chars).collect::<String>())
         })
         .collect::<Vec<_>>()
         .join(" ")
@@ -339,11 +339,11 @@ impl PageDraft {
         topic: Option<String>,
         title: String,
         tags: Vec<String>,
-        context: String,
-        cause: Option<String>,
-        rule: String,
+        context: &str,
+        cause: Option<&str>,
+        rule: &str,
     ) -> Self {
-        let body = compose_legacy_body(&context, cause.as_deref(), &rule);
+        let body = compose_legacy_body(context, cause, rule);
         Self { kind, topic, title, tags, body }
     }
 
@@ -355,6 +355,8 @@ impl PageDraft {
 
         within("title", &title, TITLE_CHARS, "give the note a clear title")?;
         within("body", &body, BODY_CHARS, "write the note content in Markdown")?;
+        reject_control_chars("note title", &title)?;
+        reject_control_chars("note body", &body)?;
         if !TAG_COUNT.contains(&tags.len()) {
             return Err(Error::Invalid(format!("keep tags to {} or fewer (got {})", TAG_COUNT.end(), tags.len())));
         }
@@ -407,20 +409,29 @@ const PAGE_COLS: &str = "id, kind, topic, title, tags, body, context, cause, rul
 
 impl Store {
     pub fn pages(&self, filter: &PageFilter) -> Result<Vec<Page>> {
+        self.pages_scoped(filter, None, None)
+    }
+
+    fn pages_scoped(&self, filter: &PageFilter, project_scope: Option<i64>, limit: Option<usize>) -> Result<Vec<Page>> {
         let standing = (!filter.include_archived).then_some(Standing::Current.as_str());
         let kind = filter.kind.map(Kind::as_str);
         let topic = filter.topic.as_deref().map(|t| normalize_topic(t).unwrap_or_else(|| t.to_ascii_lowercase()));
+        let tag = filter.tag.as_deref().map(|t| crate::slugify(t.trim().trim_start_matches('#')));
+        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {PAGE_COLS} FROM notebook_pages
              WHERE (?1 IS NULL OR standing = ?1)
                AND (?2 IS NULL OR kind = ?2)
                AND (?3 IS NULL OR topic = ?3)
                AND (?4 IS NULL OR project_id = ?4)
-             ORDER BY updated_at DESC, id DESC"
+               AND (?5 IS NULL OR instr(' ' || lower(tags) || ' ', ' ' || ?5 || ' ') > 0)
+               AND (?6 IS NULL OR project_id IS NULL OR project_id = ?6)
+             ORDER BY updated_at DESC, id DESC
+             LIMIT ?7"
         ))?;
-        let rows = stmt.query_map(params![standing, kind, topic, filter.project_id], page_row)?;
+        let rows = stmt.query_map(params![standing, kind, topic, filter.project_id, tag, project_scope, limit], page_row)?;
         let all: Vec<Page> = rows.collect::<rusqlite::Result<_>>()?;
-        if filter.tag.is_some() { Ok(all.into_iter().filter(|p| passes(p, filter)).collect()) } else { Ok(all) }
+        Ok(all.into_iter().filter(|p| passes(p, filter) && in_project_scope(p, project_scope)).collect())
     }
 
     pub fn page(&self, id: i64) -> Result<Option<Page>> {
@@ -428,34 +439,50 @@ impl Store {
     }
 
     pub fn search_pages(&self, query: &str, filter: &PageFilter, limit: usize) -> Result<Vec<Page>> {
-        self.search_notebook(query, filter, limit, |_| true)
+        self.search_notebook(query, filter, limit, None)
     }
 
     pub fn search_project_notes(&self, project_id: i64, query: &str, filter: &PageFilter, limit: usize) -> Result<Vec<Page>> {
-        self.search_notebook(query, filter, limit, |page| page.project_id.is_none_or(|id| id == project_id))
+        self.search_notebook(query, filter, limit, Some(project_id))
     }
 
-    fn search_notebook(&self, query: &str, filter: &PageFilter, limit: usize, in_scope: impl Fn(&Page) -> bool) -> Result<Vec<Page>> {
+    fn search_notebook(&self, query: &str, filter: &PageFilter, limit: usize, project_scope: Option<i64>) -> Result<Vec<Page>> {
         let limit = limit.max(1);
-        let Some(fts) = fts_terms(query) else {
-            return Ok(self.pages(filter)?.into_iter().filter(in_scope).take(limit).collect());
+        let Some(fts) = crate::store::fts_query(query) else {
+            return self.pages_scoped(filter, project_scope, Some(limit));
         };
+        let standing = (!filter.include_archived).then_some(Standing::Current.as_str());
+        let kind = filter.kind.map(Kind::as_str);
+        let topic = filter.topic.as_deref().map(|t| normalize_topic(t).unwrap_or_else(|| t.to_ascii_lowercase()));
+        let tag = filter.tag.as_deref().map(|t| crate::slugify(t.trim().trim_start_matches('#')));
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {} FROM notebook_pages p
              JOIN notebook_fts ON notebook_fts.rowid = p.id
              WHERE notebook_fts MATCH ?1
-             ORDER BY bm25(notebook_fts, 4.0, 6.0, 4.0, 2.0) - (p.helped * 0.15), p.updated_at DESC",
+               AND (?2 IS NULL OR p.standing = ?2)
+               AND (?3 IS NULL OR p.kind = ?3)
+               AND (?4 IS NULL OR p.topic = ?4)
+               AND (?5 IS NULL OR p.project_id = ?5)
+               AND (?6 IS NULL OR instr(' ' || lower(p.tags) || ' ', ' ' || ?6 || ' ') > 0)
+               AND (?7 IS NULL OR p.project_id IS NULL OR p.project_id = ?7)
+             ORDER BY bm25(notebook_fts, 4.0, 6.0, 4.0, 2.0) - (p.helped * 0.15), p.updated_at DESC
+             LIMIT ?8",
             PAGE_COLS.split(", ").map(|c| format!("p.{c}")).collect::<Vec<_>>().join(", ")
         ))?;
-        let rows = stmt.query_map(params![fts], page_row)?;
-        let mut hits: Vec<Page> =
-            rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().filter(|p| passes(p, filter) && in_scope(p)).collect();
+        let rows = stmt.query_map(
+            params![fts, standing, kind, topic, filter.project_id, tag, project_scope, i64::try_from(limit).unwrap_or(i64::MAX)],
+            page_row,
+        )?;
+        let mut hits: Vec<Page> = rows
+            .collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter()
+            .filter(|p| passes(p, filter) && in_project_scope(p, project_scope))
+            .collect();
         if hits.is_empty() {
             let needle = query.trim().to_lowercase();
             hits = self
-                .pages(filter)?
+                .pages_scoped(filter, project_scope, None)?
                 .into_iter()
-                .filter(in_scope)
                 .filter(|p| {
                     [&p.topic, &p.title, &p.body].iter().any(|t| t.to_lowercase().contains(&needle))
                         || p.topic_label().to_lowercase().contains(&needle)
@@ -575,7 +602,10 @@ impl Store {
     }
 
     pub fn delete_page(&self, id: i64) -> Result<()> {
-        self.conn.execute("DELETE FROM notebook_pages WHERE id = ?1", params![id])?;
+        let changed = self.conn.execute("DELETE FROM notebook_pages WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no Library note {id}")));
+        }
         Ok(())
     }
 
@@ -674,23 +704,40 @@ fn preview_excerpt(md: &str, max_chars: usize) -> String {
         .unwrap_or_else(|| markdown_excerpt(md, max_chars))
 }
 
+#[derive(Default)]
+struct Fences {
+    open: Option<(u8, usize)>,
+}
+
+impl Fences {
+    fn step(&mut self, line: &str) -> bool {
+        let trimmed = line.trim();
+        let mut fence_line = false;
+        if let Some(&marker @ (b'`' | b'~')) = trimmed.as_bytes().first() {
+            let count = trimmed.bytes().take_while(|&byte| byte == marker).count();
+            if count >= 3 {
+                fence_line = true;
+                match self.open {
+                    Some((open, len)) if marker == open && count >= len && trimmed[count..].trim().is_empty() => self.open = None,
+                    None => self.open = Some((marker, count)),
+                    _ => {}
+                }
+            }
+        }
+        fence_line || self.open.is_some()
+    }
+}
+
 fn takeaway_section(md: &str) -> Option<&str> {
     let mut offset = 0;
     let mut takeaway = None;
-    let mut fence = None;
+    let mut fences = Fences::default();
     for raw in md.split_inclusive('\n') {
         let start = offset;
         offset += raw.len();
         let line = raw.trim();
-        if let Some(&marker @ (b'`' | b'~')) = line.as_bytes().first() {
-            let count = line.bytes().take_while(|&byte| byte == marker).count();
-            match fence {
-                Some((open, len)) if marker == open && count >= len && line[count..].trim().is_empty() => fence = None,
-                None if count >= 3 => fence = Some((marker, count)),
-                _ => {}
-            }
-        }
-        if fence.is_some() || !is_atx_heading(line) {
+        let fenced = fences.step(raw);
+        if fenced || !is_atx_heading(line) {
             continue;
         }
         let title = line.trim_start_matches('#');
@@ -710,16 +757,15 @@ pub fn markdown_excerpt(md: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     let mut parts = Vec::new();
     let mut headings = Vec::new();
     for raw in md.lines() {
         let trimmed = raw.trim();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if fences.step(raw) {
             continue;
         }
-        if in_fence || trimmed.is_empty() || trimmed.starts_with("---") || trimmed.starts_with("***") {
+        if trimmed.is_empty() || trimmed.starts_with("---") || trimmed.starts_with("***") {
             continue;
         }
         if trimmed.starts_with('|') && trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t')) {
@@ -841,15 +887,13 @@ fn push_stripped_inline(chars: &[char], out: &mut String) {
 }
 
 pub fn count_markdown_tasks(md: &str) -> usize {
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     let mut count = 0;
     for chunk in md.split_inclusive('\n') {
-        let trimmed = chunk.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if fences.step(chunk) {
             continue;
         }
-        if !in_fence && find_task_box_offset(chunk).is_some() {
+        if find_task_box_offset(chunk).is_some() {
             count += 1;
         }
     }
@@ -857,18 +901,16 @@ pub fn count_markdown_tasks(md: &str) -> usize {
 }
 
 pub fn toggle_markdown_task(md: &str, task_index: usize, checked: bool) -> Option<String> {
-    let mut in_fence = false;
+    let mut fences = Fences::default();
     let mut seen = 0usize;
     let mut out = String::with_capacity(md.len());
     let mut changed = false;
     for chunk in md.split_inclusive('\n') {
-        let trimmed = chunk.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
+        if fences.step(chunk) {
             out.push_str(chunk);
             continue;
         }
-        if !in_fence && let Some(box_offset) = find_task_box_offset(chunk) {
+        if let Some(box_offset) = find_task_box_offset(chunk) {
             if seen == task_index {
                 let mark = if checked { 'x' } else { ' ' };
                 out.push_str(&chunk[..box_offset]);
@@ -924,6 +966,10 @@ fn find_task_box_offset(line: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn in_project_scope(p: &Page, project_scope: Option<i64>) -> bool {
+    project_scope.is_none_or(|id| p.project_id.is_none_or(|pid| pid == id))
 }
 
 fn passes(p: &Page, f: &PageFilter) -> bool {
@@ -985,6 +1031,22 @@ pub fn secret_in(text: &str) -> Option<&'static str> {
     if text.contains("-----BEGIN") && text.contains("PRIVATE KEY") {
         return Some("a private key");
     }
+    let lower = text.to_ascii_lowercase();
+    let aws_context = lower.contains("aws_secret_access_key") || lower.contains("secretaccesskey");
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'));
+        if is_jwt(token) {
+            return Some("a JSON Web Token");
+        }
+    }
+    if aws_context {
+        for token in text.split_whitespace() {
+            let token = token.trim_matches(|c: char| matches!(c, ',' | ';' | '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'));
+            if token.len() == 40 && token.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '=')) {
+                return Some("an AWS secret key");
+            }
+        }
+    }
     for word in text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_') {
         let long_tail = |prefix: &str| word.strip_prefix(prefix).is_some_and(|rest| rest.len() >= 16);
         if [
@@ -992,6 +1054,8 @@ pub fn secret_in(text: &str) -> Option<&'static str> {
             "sk_live_",
             "sk_test_",
             "rk_live_",
+            "rk_test_",
+            "whsec_",
             "ghp_",
             "gho_",
             "ghs_",
@@ -1000,7 +1064,16 @@ pub fn secret_in(text: &str) -> Option<&'static str> {
             "github_pat_",
             "xoxb-",
             "xoxp-",
+            "xapp-",
+            "xoxa-",
+            "xoxr-",
+            "xoxs-",
             "glpat-",
+            "npm_",
+            "pypi-",
+            "hf_",
+            "dckr_pat_",
+            "doo_v1_",
             "AIza",
         ]
         .iter()
@@ -1015,10 +1088,16 @@ pub fn secret_in(text: &str) -> Option<&'static str> {
     None
 }
 
-fn fts_terms(query: &str) -> Option<String> {
-    let terms: Vec<String> =
-        query.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
-    (!terms.is_empty()).then(|| terms.join(" "))
+fn is_jwt(token: &str) -> bool {
+    let mut parts = token.split('.');
+    let (Some(header), Some(payload), Some(signature), None) = (parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    header.starts_with("eyJ")
+        && header.len() >= 10
+        && payload.len() >= 8
+        && signature.len() >= 8
+        && [header, payload, signature].iter().all(|part| part.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=')))
 }
 
 fn page_row(r: &Row<'_>) -> rusqlite::Result<Page> {
@@ -1180,6 +1259,12 @@ mod tests {
         }
     }
 
+    fn sorted_ids(pages: &[Page]) -> Vec<i64> {
+        let mut ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        ids
+    }
+
     #[test]
     fn drafts_are_normalized_and_freeform_without_forced_tags() {
         let d = PageDraft {
@@ -1278,6 +1363,17 @@ mod tests {
     }
 
     #[test]
+    fn four_backtick_fences_hide_inner_triple_backticks() {
+        let md = "````md\n```\n- [ ] not a task\n```\n````\n\n- [ ] real task\n";
+        assert_eq!(count_markdown_tasks(md), 1);
+        assert!(!markdown_excerpt(md, 200).contains("not a task"));
+        assert!(markdown_excerpt(md, 200).contains("real task"));
+        let toggled = toggle_markdown_task(md, 0, true).unwrap();
+        assert!(toggled.contains("- [ ] not a task"));
+        assert!(toggled.contains("- [x] real task"));
+    }
+
+    #[test]
     fn near_duplicates_are_refused_unless_allowed_and_revisions_count_up() {
         let (s, dir) = temp_store("dupes");
         let first = s.create_page(draft("SQLite reads stall during long writes"), "Codex", None, OnSimilar::Refuse).unwrap();
@@ -1360,6 +1456,103 @@ mod tests {
     }
 
     #[test]
+    fn search_limits_and_pushes_tag_kind_and_topic_filters_into_sql() {
+        let (s, dir) = temp_store("scale");
+        let mut created = Vec::new();
+        for n in 0..60 {
+            let kind = if n % 3 == 0 { Kind::Fix } else { Kind::Note };
+            let topic = if n % 2 == 0 { "rust" } else { "sqlite" };
+            let tags = if n < 2 { vec!["rare-tag".to_string()] } else { vec!["bulk".to_string()] };
+            let page = s
+                .create_page(
+                    PageDraft {
+                        kind,
+                        topic: Some(topic.into()),
+                        title: format!("Shared keyword note {n}"),
+                        tags,
+                        body: format!("A shared keyword appears in note {n} so full text search can find it."),
+                    },
+                    "Codex",
+                    None,
+                    OnSimilar::Allow,
+                )
+                .unwrap();
+            created.push(page);
+        }
+
+        assert_eq!(s.search_pages("keyword", &PageFilter::default(), 5).unwrap().len(), 5);
+
+        let rare = s.search_pages("keyword", &PageFilter { tag: Some("#Rare-Tag".into()), ..PageFilter::default() }, 50).unwrap();
+        assert_eq!(rare.len(), 2);
+        assert!(rare.iter().all(|p| created[..2].iter().any(|c| c.id == p.id)));
+
+        let fixes = s.search_pages("keyword", &PageFilter { kind: Some(Kind::Fix), ..PageFilter::default() }, 100).unwrap();
+        assert_eq!(fixes.len(), 20);
+        assert!(fixes.iter().all(|p| p.kind == Kind::Fix));
+
+        let sqlite = s.search_pages("keyword", &PageFilter { topic: Some("SQLite".into()), ..PageFilter::default() }, 100).unwrap();
+        assert_eq!(sqlite.len(), 30);
+        assert!(sqlite.iter().all(|p| p.topic == "data"));
+
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn empty_query_search_is_limited_within_filters() {
+        let (s, dir) = temp_store("empty-limit");
+        for n in 0..52 {
+            s.create_page(
+                PageDraft {
+                    tags: vec!["bulk".into()],
+                    title: format!("Bulk note {n}"),
+                    body: format!("Bulk note {n} has no special tokens."),
+                    ..PageDraft::new("Bulk note", "Bulk body")
+                },
+                "Codex",
+                None,
+                OnSimilar::Allow,
+            )
+            .unwrap();
+        }
+        let limited = s.search_pages("", &PageFilter { tag: Some("bulk".into()), ..PageFilter::default() }, 7).unwrap();
+        assert_eq!(limited.len(), 7);
+        assert!(limited.iter().all(|p| p.tags.iter().any(|t| t == "bulk")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn project_search_includes_shared_notes_and_excludes_foreign_ones() {
+        let (s, dir) = temp_store("project-scope");
+        for (id, slug) in [(70_i64, "own"), (71, "foreign")] {
+            s.conn
+                .execute("INSERT INTO projects (id, slug, name, orb, created_at) VALUES (?1, ?2, ?2, '{}', 0)", params![id, slug])
+                .unwrap();
+        }
+        let make = |title: &str, suffix: &str, project: Option<i64>| {
+            s.create_page(
+                PageDraft::new(title, format!("Deploy notes for {suffix}: keep the release quiet and the rollback ready.")),
+                "Codex",
+                project,
+                OnSimilar::Allow,
+            )
+            .unwrap()
+        };
+        let own = make("Own project deploy runbook", "own", Some(70));
+        let shared = make("Shared deploy runbook", "shared", None);
+        let foreign = make("Foreign project deploy runbook", "foreign", Some(71));
+
+        let scoped = s.search_project_notes(70, "deploy", &PageFilter::default(), 10).unwrap();
+        assert_eq!(sorted_ids(&scoped), sorted_ids(&[own.clone(), shared.clone()]));
+
+        let scoped_empty = s.search_project_notes(70, "", &PageFilter::default(), 10).unwrap();
+        assert_eq!(sorted_ids(&scoped_empty), sorted_ids(&[own.clone(), shared]));
+
+        let everywhere = s.search_pages("deploy", &PageFilter::default(), 10).unwrap();
+        assert!(everywhere.iter().any(|p| p.id == foreign.id));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn kinds_and_markdown_export_work_cleanly() {
         assert_eq!("Bug".parse::<Kind>().unwrap(), Kind::Fix);
         assert_eq!("gotcha".parse::<Kind>().unwrap(), Kind::Pitfall);
@@ -1404,5 +1597,30 @@ mod tests {
         assert!(secret_in("ghu_0123456789abcdef0123").is_some());
         assert!(secret_in("ghr_0123456789abcdef0123").is_some());
         assert_eq!(count_markdown_tasks("~~~\n- [ ] fenced\n~~~\n1. [ ] ordered\n> - [x] quoted\n"), 2);
+    }
+
+    #[test]
+    fn page_text_rejects_terminal_control_characters() {
+        let dir = std::env::temp_dir().join(format!("feeder-page-control-{}-{}", std::process::id(), fastrand::u32(..)));
+        let s = Store::open(&dir).unwrap();
+        let escape = "\u{1b}[31mred";
+        assert!(s.create_page(PageDraft::new("Title", format!("body {escape}")), "Codex", None, OnSimilar::Allow).is_err());
+        s.create_page(PageDraft::new("Title", "Clean body."), "Codex", None, OnSimilar::Allow).unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn secret_in_catches_jwt_slack_stripe_and_package_tokens() {
+        assert!(secret_in("Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456").is_some());
+        assert!(secret_in("xapp-0123456789abcdef0123").is_some());
+        assert!(secret_in("xoxs-0123456789abcdef0123").is_some());
+        assert!(secret_in("whsec_0123456789abcdef0123").is_some());
+        assert!(secret_in("npm_0123456789abcdef0123").is_some());
+        assert!(secret_in("pypi-0123456789abcdef0123").is_some());
+        assert!(secret_in("hf_0123456789abcdef0123").is_some());
+        assert!(secret_in("aws_secret_access_key = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA").is_some());
+        assert!(secret_in("123e4567-e89b-12d3-a456-426614174000").is_none());
+        assert!(secret_in("0123456789abcdef0123456789abcdef01234567").is_none());
+        assert!(secret_in("A normal note about using tokens in a request.").is_none());
     }
 }

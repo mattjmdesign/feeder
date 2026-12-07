@@ -81,6 +81,17 @@ pub fn validate_body(raw: &str) -> Result<String, UpdateError> {
     Ok(body)
 }
 
+pub fn reject_control_chars(part: &str, text: &str) -> crate::Result<()> {
+    if text.chars().any(|ch| ch.is_control() && ch != '\n' && ch != '\t') {
+        return Err(crate::Error::Invalid(format!("{part} contains control characters")));
+    }
+    Ok(())
+}
+
+pub fn terminal_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t').collect()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttentionKind {
     DecisionNeeded,
@@ -158,5 +169,13 @@ mod tests {
         assert_eq!(parse_attention(blocked), Some(AttentionKind::Blocked));
         assert_eq!(parse_attention("Done: all green.\n\nNext: deploy."), None);
         assert_eq!(parse_attention("Done: shipped.\n\nDecision: went with SQLite for local storage."), None);
+    }
+
+    #[test]
+    fn terminal_text_keeps_only_printable_text_and_layout_characters() {
+        assert_eq!(terminal_text("hello\nworld\tok\u{1b}[31mred\u{7}\u{9b}2J"), "hello\nworld\tok[31mred2J");
+        assert!(reject_control_chars("body", "hello\nworld\tok").is_ok());
+        assert!(reject_control_chars("body", "hello\u{1b}[31mred").is_err());
+        assert!(reject_control_chars("body", "bell\u{7}").is_err());
     }
 }

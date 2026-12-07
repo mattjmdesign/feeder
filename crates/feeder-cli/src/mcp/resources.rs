@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use super::Server;
 use super::protocol::rpc_error;
 use crate::project_json;
+use std::fmt::Write as _;
 
 impl Server {
     pub(super) fn resources_list(&self) -> Result<Value, String> {
@@ -26,6 +27,18 @@ impl Server {
                 "uri": "feeder://library",
                 "name": "Library",
                 "description": "Shared index of current Feeder Library lessons across all projects (Markdown).",
+                "mimeType": "text/markdown"
+            }),
+            json!({
+                "uri": "feeder://skills",
+                "name": "Skills",
+                "description": "Shared skills served to every connected agent, with descriptions (Markdown).",
+                "mimeType": "text/markdown"
+            }),
+            json!({
+                "uri": "feeder://health",
+                "name": "Health",
+                "description": "MCP server version, CLI link, and which local agent tools are connected (Markdown).",
                 "mimeType": "text/markdown"
             }),
         ];
@@ -66,7 +79,18 @@ impl Server {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or((-32602, "`uri` is required".to_string()))?;
+        if uri.starts_with("skill://") {
+            return self.skills_resource_read(uri);
+        }
         let store = self.open_store().map_err(|e| (-32603, e))?;
+        if uri == "feeder://skills" {
+            let text = self.skills_index_markdown().map_err(|e| (-32603, e))?;
+            return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }));
+        }
+        if uri == "feeder://health" {
+            let (text, _) = self.health_report(false).map_err(|e| (-32603, e))?;
+            return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }] }));
+        }
         if uri == "feeder://projects" {
             let now = now_ms();
             let list: Vec<Value> = store
@@ -85,8 +109,7 @@ impl Server {
                     v["active_pulse"] = p
                         .active_pulse
                         .as_ref()
-                        .map(|pulse| json!({ "agent": pulse.agent, "branch": pulse.branch, "status": pulse.status }))
-                        .unwrap_or(Value::Null);
+                        .map_or(Value::Null, |pulse| json!({ "agent": pulse.agent, "branch": pulse.branch, "status": pulse.status }));
                     v
                 })
                 .collect();
@@ -104,25 +127,19 @@ impl Server {
                 md.push_str("\nNo pending decisions or unread human replies.\n");
             } else {
                 if !unread.is_empty() {
-                    md.push_str(&format!("\n## Unread human replies ({})\n", unread.len()));
+                    let _ = write!(md, "\n## Unread human replies ({})\n", unread.len());
                     for r in &unread {
-                        let pname = names.get(&r.project_id).map(String::as_str).unwrap_or("Unknown");
-                        md.push_str(&format!(
-                            "\n- reply #{} ({pname}, update #{}, {}): {}\n",
-                            r.id,
-                            r.update_id,
-                            ago(r.created_at, now),
-                            r.body
-                        ));
+                        let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
+                        let _ =
+                            write!(md, "\n- reply #{} ({pname}, update #{}, {}): {}\n", r.id, r.update_id, ago(r.created_at, now), r.body);
                     }
                 }
                 if !needs_you.is_empty() {
-                    md.push_str(&format!("\n## Open Decision / Blocked cards ({})\n", needs_you.len()));
+                    let _ = write!(md, "\n## Open Decision / Blocked cards ({})\n", needs_you.len());
                     for s in &needs_you {
-                        let uid = s.last_update_id.unwrap_or(0);
-                        let when = s.last_at.map(|t| ago(t, now)).unwrap_or_else(|| "recently".into());
-                        let body = s.last_body.as_deref().unwrap_or("");
-                        md.push_str(&format!("\n- {} #{uid} ({when}): {body}\n", s.project.name));
+                        let Some(pending) = s.pending.as_ref() else { continue };
+                        let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
+                        let _ = write!(md, "\n- {} #{} ({when}): {}\n", s.project.name, pending.update_id, pending.body);
                     }
                 }
             }
@@ -135,7 +152,7 @@ impl Server {
                 md.push_str("\nNo Library notes yet.\n");
             } else {
                 for p in &pages {
-                    md.push_str(&format!("\n- {}\n", p.summary_line()));
+                    let _ = write!(md, "\n- {}\n", p.summary_line());
                 }
             }
             return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": md }] }));
@@ -159,31 +176,31 @@ impl Server {
             let now = now_ms();
             let mut md = format!("# {}\n", project.name);
             if let Some(brief) = &project.brief {
-                md.push_str(&format!("\n> **Brief:** {}\n", brief.replace('\n', "\n> ")));
+                let _ = write!(md, "\n> **Brief:** {}\n", brief.replace('\n', "\n> "));
             }
             if !todos.is_empty() {
                 md.push_str("\n## To-dos\n\n");
                 for t in &todos {
                     let mark = if t.done { "x" } else { " " };
-                    md.push_str(&format!("- [{mark}] {} (#{})\n", t.title, t.id));
+                    let _ = writeln!(md, "- [{mark}] {} (#{})", t.title, t.id);
                 }
             }
             if feed.is_empty() {
                 md.push_str("\nNo updates yet.\n");
             } else {
                 for u in feed {
-                    let branch = u.branch.as_deref().map(|b| format!(" · `{b}`")).unwrap_or_default();
-                    let diff = u.diff_stat.as_deref().map(|d| format!(" · `{d}`")).unwrap_or_default();
-                    md.push_str(&format!("\n## {} · {}{branch}{diff} (#{})\n\n{}\n", u.agent, ago(u.created_at, now), u.id, u.body));
+                    let branch = u.branch.as_deref().map_or_default(|b| format!(" · `{b}`"));
+                    let diff = u.diff_stat.as_deref().map_or_default(|d| format!(" · `{d}`"));
+                    let _ = write!(md, "\n## {} · {}{branch}{diff} (#{})\n\n{}\n", u.agent, ago(u.created_at, now), u.id, u.body);
                     if !u.media.is_empty() {
                         for m in &u.media {
-                            md.push_str(&format!("\n[media: {}]\n", m.path.display()));
+                            let _ = write!(md, "\n[media: {}]\n", m.path.display());
                         }
                     } else if let Some(shot) = &u.screenshot {
-                        md.push_str(&format!("\n[media: {}]\n", shot.display()));
+                        let _ = write!(md, "\n[media: {}]\n", shot.display());
                     }
                     for r in replies.iter().filter(|r| r.update_id == u.id) {
-                        md.push_str(&format!("\n- **{}** ({}): {}\n", r.author, ago(r.created_at, now), r.body));
+                        let _ = write!(md, "\n- **{}** ({}): {}\n", r.author, ago(r.created_at, now), r.body);
                     }
                 }
             }
@@ -206,7 +223,7 @@ impl Server {
         })
     }
 
-    pub(super) fn prompts_get(&self, id: Value, params: &Value) -> Value {
+    pub(super) fn prompts_get(&self, id: &Value, params: &Value) -> Value {
         let name = params.get("name").and_then(Value::as_str);
         match name {
             Some("update") => json!({

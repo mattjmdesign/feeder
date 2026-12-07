@@ -76,8 +76,7 @@ fn pick_hue(existing: &[Orb], rng: &mut fastrand::Rng) -> f32 {
             (h, score)
         })
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(h, _)| h)
-        .unwrap_or(0.0)
+        .map_or(0.0, |(h, _)| h)
 }
 
 fn pick_pattern(existing: &[Orb], rng: &mut fastrand::Rng) -> Pattern {

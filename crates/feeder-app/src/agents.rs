@@ -43,7 +43,7 @@ pub fn app_candidates(agent: &str) -> Vec<PathBuf> {
         Some(tool) if !tool.app_names().is_empty() => tool.app_names().to_vec(),
         _ => vec![generic.as_str()],
     };
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let home = std::env::var_os("HOME").map_or_default(PathBuf::from);
     names.iter().flat_map(|n| [PathBuf::from("/Applications").join(n), home.join("Applications").join(n)]).collect()
 }
 
@@ -116,7 +116,7 @@ pub fn mark(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
 }
 
 fn monogram(name: &str, p: &Palette, size: f32) -> El {
-    let initial = name.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_uppercase().to_string()).unwrap_or_else(|| "?".into());
+    let initial = name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().to_string());
     el().size(size, size)
         .radius(size / 2.0)
         .border(1.0, p.text_3)

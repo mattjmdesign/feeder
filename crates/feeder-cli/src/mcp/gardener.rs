@@ -1,11 +1,13 @@
 use feeder_core::gardener::{Scope, SessionMode};
 use feeder_core::{Curation, FlagStatus, Kind, PageDraft, PageFilter, Provenance, Store, ago, now_ms};
+use feeder_gardener::GardenerStoreExt;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::protocol::{ann_local_write, ann_read_only, decode_args, non_empty};
 use super::{Server, ToolOutput};
 use crate::notebook::{page_json_with, page_summary_json_with, project_name};
+use std::fmt::Write as _;
 
 pub(super) fn tool_names(mode: SessionMode) -> &'static [&'static str] {
     mode.mcp_tools()
@@ -164,9 +166,9 @@ impl Server {
             flags
                 .iter()
                 .map(|f| {
-                    let page = f.page_id.map(|id| format!(" (page #{id})")).unwrap_or_default();
-                    let suggestion = f.suggestion.as_deref().map(|s| format!("\n  suggestion: {s}")).unwrap_or_default();
-                    let update = f.source_update_id.map(|id| format!(" (Feed update #{id})")).unwrap_or_default();
+                    let page = f.page_id.map_or_default(|id| format!(" (page #{id})"));
+                    let suggestion = f.suggestion.as_deref().map_or_default(|s| format!("\n  suggestion: {s}"));
+                    let update = f.source_update_id.map_or_default(|id| format!(" (Feed update #{id})"));
                     format!("- flag #{} {}{page}{update}: {} — {}, {}{suggestion}", f.id, f.kind, f.note, f.agent, ago(f.created_at, now))
                 })
                 .collect::<Vec<_>>()
@@ -229,19 +231,20 @@ impl Server {
             let project = project_sum.map_or_else(String::new, |p| p.project.name.clone());
             let brief = project_sum.and_then(|p| p.project.brief.as_deref()).map(str::trim).filter(|b| !b.is_empty());
             let rs: Vec<_> = replies.iter().filter(|r| r.update_id == u.id).collect();
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n## update #{} · {project} · {} · {}\n{}\n",
                 u.id,
                 u.agent,
                 ago(u.created_at, now),
                 clip(&u.body, TRACE_CHARS)
-            ));
+            );
             if let Some(brief) = brief {
-                text.push_str(&format!("_Project brief: {}_\n", clip(brief, 400)));
+                let _ = writeln!(text, "_Project brief: {}_", clip(brief, 400));
             }
             for r in &rs {
                 let who = if r.from_human { "the person" } else { r.author.as_str() };
-                text.push_str(&format!("> reply from {who}: {}\n", clip(&r.body, TRACE_CHARS)));
+                let _ = writeln!(text, "> reply from {who}: {}", clip(&r.body, TRACE_CHARS));
             }
             let rs_json: Vec<Value> =
                 rs.iter().map(|r| json!({ "from_person": r.from_human, "author": r.author, "body": clip(&r.body, TRACE_CHARS) })).collect();
@@ -297,8 +300,9 @@ impl Server {
     }
 
     fn curate(store: &Store, run_id: i64, curation: Curation, provenance: &Provenance) -> Result<ToolOutput, String> {
+        let runs = feeder_gardener::GardenerStore::new(store).map_err(|e| e.to_string())?;
         if store.is_curator_chat_run(run_id).map_err(|e| e.to_string())? {
-            let proposal = store.propose_gardener_run(run_id, curation, provenance).map_err(|e| e.to_string())?;
+            let proposal = store.propose_gardener_run(&runs, run_id, curation, provenance).map_err(|e| e.to_string())?;
             let action_phrase = match proposal.action {
                 feeder_core::ChangeAction::Created => "creating",
                 feeder_core::ChangeAction::Revised => "revising",
@@ -322,7 +326,7 @@ impl Server {
                 }),
             ));
         }
-        let done = store.curate_gardener_run(run_id, curation, provenance).map_err(|e| e.to_string())?;
+        let done = store.curate_gardener_run(&runs, run_id, curation, provenance).map_err(|e| e.to_string())?;
         let text = format!(
             "{} page #{}: {}. Change #{} can be reverted by the person.",
             done.change.action.label(),
@@ -349,7 +353,7 @@ impl Server {
         if reason.is_empty() {
             return Err("`reason` is required: say why it isn't a real gap".into());
         }
-        let flag = store.dismiss_gardener_flag(run_id, parsed.id, reason).map_err(|e| e.to_string())?;
+        let flag = store.dismiss_gardener_flag(run_id, parsed.id, &reason).map_err(|e| e.to_string())?;
         Ok(ToolOutput::text(format!("Dismissed flag #{}.", flag.id), json!({ "id": flag.id, "status": flag.status.as_str() })))
     }
 }

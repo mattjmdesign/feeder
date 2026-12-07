@@ -5,7 +5,6 @@ use std::path::PathBuf;
 use feeder_core::{FeedUpdate, MediaKind, media_kind_for_path};
 use rune::{Image, ImageCache, Player};
 
-use crate::files::ProjectView;
 use crate::{State, Tab, feed};
 
 const IMAGE_SIZE_PT: f32 = 960.0;
@@ -52,7 +51,7 @@ pub fn sync(s: &mut State) {
         live.insert(slide.id);
         match slide.kind() {
             Some(MediaKind::Video) => {
-                s.videos.entry(slide.id).or_insert_with(|| {
+                s.lightbox.videos.entry(slide.id).or_insert_with(|| {
                     let player = Player::file(&slide.path);
                     player.set_looping(true);
                     player.preload();
@@ -63,20 +62,20 @@ pub fn sync(s: &mut State) {
                 });
             }
             Some(MediaKind::Image) | None => {
-                s.shots.entry(slide.id).or_insert_with(|| decode_image(cache, &slide.path));
+                s.lightbox.shots.entry(slide.id).or_insert_with(|| decode_image(cache, &slide.path));
             }
         }
     }
     if !(slides.is_empty() && on_other_view(s)) {
-        s.shots.retain(|id, _| live.contains(id));
+        s.lightbox.shots.retain(|id, _| live.contains(id));
     }
-    s.videos.retain(|id, _| live.contains(id));
+    s.lightbox.videos.retain(|id, _| live.contains(id));
 }
 
 fn on_other_view(s: &State) -> bool {
-    let project_updates = s.open.is_some() && s.files.view == ProjectView::Updates;
-    let feed = s.open.is_none() && s.tab == Tab::Feed;
-    !project_updates && !feed && s.lightbox.is_none()
+    let project_updates = s.nav.open.is_some();
+    let feed = s.nav.open.is_none() && s.nav.tab == Tab::Feed;
+    !project_updates && !feed && s.lightbox.open.is_none()
 }
 
 fn decode_image(cache: &ImageCache, path: &std::path::Path) -> Image {
@@ -107,15 +106,15 @@ fn desired_slides(s: &State) -> Vec<MediaSlide> {
         needed.entry(slide.id).or_insert(slide);
     };
 
-    if let Some(open) = s.open {
-        if s.files.view == ProjectView::Updates && s.feed_for == Some(open) {
+    if let Some(open) = s.nav.open {
+        if s.nav.feed_for == Some(open) {
             let visible = feed::visible_feed(s);
             let range = row_window(s.project_visible_rows.as_ref(), visible.len());
             for u in &visible[range] {
                 collect_update_slides(s, u, false, &mut add);
             }
         }
-    } else if s.tab == Tab::Feed {
+    } else if s.nav.tab == Tab::Feed {
         let visible = s.filtered_timeline();
         let range = row_window(s.feed_visible_rows.as_ref(), visible.len());
         for (u, _) in &visible[range] {
@@ -123,14 +122,14 @@ fn desired_slides(s: &State) -> Vec<MediaSlide> {
         }
     }
 
-    if let Some(id) = s.lightbox
+    if let Some(id) = s.lightbox.open
         && let Some((_, _, slides)) = s.find_media(id)
     {
         for slide in slides {
             add(slide);
         }
     }
-    if let Some(compare_id) = s.lightbox_compare
+    if let Some(compare_id) = s.lightbox.compare
         && let Some((_, idx, slides)) = s.find_media(compare_id)
         && let Some(compare) = slides.get(idx)
     {
@@ -181,6 +180,7 @@ mod tests {
             last_agent: Some("Claude Code".into()),
             last_via: None,
             last_body: Some("Done".into()),
+            pending: None,
             needs_you: false,
             unread_replies: 0,
             active_pulse: None,
@@ -229,14 +229,14 @@ mod tests {
     #[test]
     fn screenshots_are_kept_only_off_the_media_views() {
         let mut s = State::new();
-        s.tab = Tab::Home;
+        s.nav.tab = Tab::Notebook;
         assert!(on_other_view(&s));
-        s.tab = Tab::Notebook;
+        s.nav.tab = Tab::Skills;
         assert!(on_other_view(&s));
-        s.tab = Tab::Feed;
+        s.nav.tab = Tab::Feed;
         assert!(!on_other_view(&s));
-        s.tab = Tab::Home;
-        s.lightbox = Some(1);
+        s.nav.tab = Tab::Notebook;
+        s.lightbox.open = Some(1);
         assert!(!on_other_view(&s));
     }
 
@@ -248,12 +248,12 @@ mod tests {
             s.timeline.push(sample_carousel_update(id, 1));
         }
 
-        s.tab = Tab::Home;
+        s.nav.tab = Tab::Skills;
         assert!(desired_slides(&s).is_empty());
-        s.tab = Tab::Notebook;
+        s.nav.tab = Tab::Notebook;
         assert!(desired_slides(&s).is_empty());
 
-        s.tab = Tab::Feed;
+        s.nav.tab = Tab::Feed;
         s.feed_visible_rows = Some(0..2);
         let mut ids: Vec<i64> = desired_slides(&s).into_iter().map(|m| m.id).collect();
         ids.sort_unstable();
@@ -264,17 +264,18 @@ mod tests {
         ids.sort_unstable();
         assert_eq!(ids, vec![12, 21, 31, 41, 51]);
 
-        s.open = Some(1);
-        s.feed_for = Some(1);
+        s.nav.open = Some(1);
+        s.nav.feed_for = Some(1);
         s.feed.push(sample_carousel_update(5, 1));
         let mut media_ids: Vec<i64> = desired_slides(&s).into_iter().map(|m| m.id).collect();
         media_ids.sort_unstable();
         assert_eq!(media_ids, vec![51]);
 
-        s.files.view = ProjectView::Files;
+        s.nav.open = None;
+        s.nav.tab = Tab::Notebook;
         assert!(desired_slides(&s).is_empty());
 
-        s.lightbox = Some(51);
+        s.lightbox.open = Some(51);
         let mut lb_ids: Vec<i64> = desired_slides(&s).into_iter().map(|m| m.id).collect();
         lb_ids.sort_unstable();
         assert_eq!(lb_ids, vec![51, 52]);

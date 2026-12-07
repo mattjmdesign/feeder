@@ -129,17 +129,16 @@ pub fn format_shortstat(raw: &str) -> Option<String> {
 }
 
 fn git_output(dir: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    cmd.arg("-C")
         .arg(dir)
         .arg("--no-optional-locks")
         .args(args)
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_COMMON_DIR")
-        .env_remove("GIT_INDEX_FILE")
-        .output()
-        .ok()?;
+        .env_remove("GIT_INDEX_FILE");
+    let out = crate::process::output_with_timeout(&mut cmd, std::time::Duration::from_secs(20)).ok()?;
     if !out.status.success() {
         return None;
     }
@@ -156,7 +155,11 @@ pub fn install_post_commit_hook(dir: &Path, feeder_bin: &Path) -> crate::Result<
         .ok_or_else(|| crate::Error::Invalid(format!("{} is not a git repository", dir.display())))?;
     std::fs::create_dir_all(&hooks_dir)?;
     let hook_path = hooks_dir.join("post-commit");
-    let existing = std::fs::read_to_string(&hook_path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(&hook_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let cleaned = strip_hook_block(&existing);
     let bin = feeder_bin.display().to_string().replace('\'', "'\\''");
     let snippet = format!(
@@ -173,13 +176,20 @@ pub fn install_post_commit_hook(dir: &Path, feeder_bin: &Path) -> crate::Result<
     if !next.starts_with("#!") {
         next = format!("#!/bin/sh\n{next}");
     }
-    std::fs::write(&hook_path, next)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&hook_path)?.permissions();
-        perms.set_mode(perms.mode() | 0o111);
-        std::fs::set_permissions(&hook_path, perms)?;
+    let temp = hooks_dir.join(format!(".feeder-post-commit-{}-{:08x}", std::process::id(), fastrand::u32(..)));
+    let written = (|| -> std::io::Result<()> {
+        std::fs::write(&temp, next)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&hook_path).map_or(0o755, |m| m.permissions().mode());
+            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode | 0o111))?;
+        }
+        std::fs::rename(&temp, &hook_path)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e.into());
     }
     Ok(hook_path)
 }
@@ -225,7 +235,8 @@ fn strip_hook_block(content: &str) -> String {
             out.push('\n');
         }
     }
-    out
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() { String::new() } else { format!("{trimmed}\n") }
 }
 
 #[cfg(test)]
@@ -237,6 +248,35 @@ mod tests {
         assert_eq!(slugify("My Cool_Project!"), "my-cool-project");
         assert_eq!(slugify("  "), "untitled");
         assert_eq!(slugify("feeder"), "feeder");
+    }
+
+    #[test]
+    fn an_unreadable_hook_is_not_replaced() {
+        let base = std::env::temp_dir().join(format!("feeder-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&base).status().unwrap().success());
+        let hook = base.join(".git").join("hooks").join("post-commit");
+        let original = [0xff_u8, 0xfe, 0x00];
+        std::fs::write(&hook, original).unwrap();
+        assert!(install_post_commit_hook(&base, Path::new("/usr/bin/true")).is_err());
+        assert_eq!(std::fs::read(&hook).unwrap(), original);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn installs_and_removes_only_its_hook_block() {
+        let base = std::env::temp_dir().join(format!("feeder-hook-ok-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&base).status().unwrap().success());
+        let hook = base.join(".git").join("hooks").join("post-commit");
+        std::fs::write(&hook, "#!/bin/sh\necho user\n").unwrap();
+        install_post_commit_hook(&base, Path::new("/usr/bin/true")).unwrap();
+        let with_hook = std::fs::read_to_string(&hook).unwrap();
+        assert!(with_hook.starts_with("#!/bin/sh\necho user\n"));
+        assert!(with_hook.contains(HOOK_START));
+        assert!(remove_post_commit_hook(&base).unwrap());
+        assert_eq!(std::fs::read_to_string(&hook).unwrap(), "#!/bin/sh\necho user\n");
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]

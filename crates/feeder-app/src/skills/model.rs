@@ -1,0 +1,1214 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use feeder_core::skills::{
+    SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillState, package_rank, parse_frontmatter, read_file, read_tree,
+    skill_package,
+};
+use rune::{TextEdit, Waker};
+use rune_kit::{PaneState, TreeModel};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StatusFilter {
+    #[default]
+    All,
+    Synced,
+    Edited,
+    Manual,
+}
+
+impl StatusFilter {
+    pub const ALL: [Self; 4] = [Self::All, Self::Synced, Self::Edited, Self::Manual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Synced => "Synced",
+            Self::Edited => "Edited",
+            Self::Manual => "Manual",
+        }
+    }
+
+    pub fn matches(self, state: SkillState) -> bool {
+        match self {
+            Self::All => true,
+            Self::Synced => state == SkillState::Synced,
+            Self::Edited => state == SkillState::Edited,
+            Self::Manual => state == SkillState::Manual,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DomainCategory {
+    DesignMotion,
+    Engineering,
+    WritingDocs,
+    ToolingOps,
+    Workflow,
+    General,
+}
+
+impl DomainCategory {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::DesignMotion => "domain:design-motion",
+            Self::Engineering => "domain:engineering",
+            Self::WritingDocs => "domain:writing-docs",
+            Self::ToolingOps => "domain:tooling-ops",
+            Self::Workflow => "domain:workflow",
+            Self::General => "domain:general",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DesignMotion => "Design & Motion",
+            Self::Engineering => "Engineering",
+            Self::WritingDocs => "Writing & Docs",
+            Self::ToolingOps => "Tooling & Ops",
+            Self::Workflow => "Workflow",
+            Self::General => "General",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CollectionKind {
+    Suite,
+    Domain(DomainCategory),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillCollection {
+    pub id: String,
+    pub label: String,
+    pub kind: CollectionKind,
+    pub members: Vec<String>,
+}
+
+pub use feeder_core::skills::SkillPackageKind as SkillSourceKind;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillSource {
+    pub id: String,
+    pub label: String,
+    pub kind: SkillSourceKind,
+    pub members: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum SkillShelf {
+    #[default]
+    All,
+    Collection(String),
+    Source(String),
+    Activity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillNavNode {
+    Package { id: String, label: String, kind: SkillSourceKind, count: usize },
+    Skill { name: String, label: String, search_blob: String },
+}
+
+impl SkillNavNode {
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Package { label, .. } | Self::Skill { label, .. } => label.as_str(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontmatterPair {
+    pub key: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FileBody {
+    Markdown(String),
+    Text { text: String, lang: &'static str },
+    Binary { mime_type: String, bytes: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillDetail {
+    pub name: String,
+    pub active_file: String,
+    pub content_hash: String,
+    pub files: Vec<SkillFile>,
+    pub frontmatter: Vec<FrontmatterPair>,
+    pub copy_source: Option<String>,
+    pub body: Option<FileBody>,
+    pub error: Option<String>,
+}
+
+struct SkillLoadDone {
+    generation: u64,
+    skill_name: String,
+    active_file: String,
+    result: Result<SkillDetail, String>,
+}
+
+pub struct Skills {
+    pub list: Vec<Skill>,
+    pub pane: PaneState,
+    pub main_w: f32,
+    pub tree: TreeModel<SkillNavNode>,
+    pub query: TextEdit,
+    pub shelf: SkillShelf,
+    pub status_filter: StatusFilter,
+    pub open: Option<String>,
+    pub active_file: String,
+    pub detail: Option<SkillDetail>,
+    pub loading_file: Option<String>,
+    pub syncing: bool,
+    pub copy_seq: u64,
+    pub collections: Vec<SkillCollection>,
+    pub skill_collection: HashMap<String, usize>,
+    pub sources: Vec<SkillSource>,
+    pub skill_source: HashMap<String, String>,
+    pub root_override: Option<PathBuf>,
+    pub activity: Vec<SkillEvent>,
+    pub activity_summary: SkillActivitySummary,
+    scene_candidates: Vec<String>,
+    generation: u64,
+    in_flight: Option<(u64, String, String, String)>,
+    pending_load: Arc<Mutex<Option<SkillLoadDone>>>,
+}
+
+impl Default for Skills {
+    fn default() -> Self {
+        Self {
+            list: Vec::new(),
+            pane: PaneState::new(252.0).range(200.0, 360.0),
+            main_w: 840.0,
+            tree: TreeModel::new(),
+            query: TextEdit::new(""),
+            shelf: SkillShelf::All,
+            status_filter: StatusFilter::All,
+            open: None,
+            active_file: SKILL_FILE.to_string(),
+            detail: None,
+            loading_file: None,
+            syncing: false,
+            copy_seq: 1,
+            collections: Vec::new(),
+            skill_collection: HashMap::new(),
+            sources: Vec::new(),
+            skill_source: HashMap::new(),
+            root_override: None,
+            activity: Vec::new(),
+            activity_summary: SkillActivitySummary::default(),
+            scene_candidates: Vec::new(),
+            generation: 0,
+            in_flight: None,
+            pending_load: Arc::new(Mutex::new(None)),
+        }
+    }
+}
+
+impl Skills {
+    pub fn is_typing(&self) -> bool {
+        self.query.focused
+    }
+
+    pub fn skill(&self, name: &str) -> Option<&Skill> {
+        self.list.iter().find(|s| s.name == name)
+    }
+
+    pub fn collection_for(&self, name: &str) -> Option<&SkillCollection> {
+        self.skill_collection.get(name).and_then(|&idx| self.collections.get(idx))
+    }
+
+    pub fn collection_by_id(&self, id: &str) -> Option<&SkillCollection> {
+        self.collections.iter().find(|c| c.id == id)
+    }
+
+    pub fn source_for(&self, name: &str) -> Option<&SkillSource> {
+        let id = self.skill_source.get(name)?;
+        self.sources.iter().find(|s| s.id == *id)
+    }
+
+    pub fn source_by_id(&self, id: &str) -> Option<&SkillSource> {
+        self.sources.iter().find(|s| s.id == id)
+    }
+
+    pub fn skill_root(&self) -> PathBuf {
+        self.root_override.clone().unwrap_or_else(|| feeder_core::data_dir().join("skills"))
+    }
+
+    pub fn set_activity(&mut self, events: Vec<SkillEvent>) {
+        if events == self.activity {
+            return;
+        }
+        self.activity_summary = SkillActivitySummary::from_events(&events);
+        self.activity = events;
+    }
+
+    pub fn set_skills(&mut self, mut list: Vec<Skill>, wake: Option<&Waker>) {
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        self.list = list;
+        self.rebuild_derived();
+        self.resolve_scene_candidates();
+        self.sync_tree();
+        if let Some(name) = self.open.clone() {
+            let need_reload = match &self.detail {
+                Some(d) if d.name == name && d.active_file == self.active_file => {
+                    let current_hash = self.skill(&name).map_or("", |s| s.content_hash.as_str());
+                    d.content_hash != current_hash && !current_hash.is_empty()
+                }
+                _ => true,
+            };
+            if need_reload {
+                if rune::tooling::headless_run().is_some() {
+                    self.load_detail_sync();
+                } else {
+                    self.request_detail(wake);
+                }
+            }
+        }
+    }
+
+    fn resolve_scene_candidates(&mut self) {
+        if self.scene_candidates.is_empty() || self.list.is_empty() {
+            return;
+        }
+        let chosen =
+            self.scene_candidates.iter().find(|c| self.skill(c).is_some()).cloned().or_else(|| self.list.first().map(|s| s.name.clone()));
+        self.scene_candidates.clear();
+        if let Some(name) = chosen {
+            self.open = Some(name.clone());
+            if self.active_file != SKILL_FILE {
+                let root = self.skill_root();
+                let detail = read_skill_detail(&root, &name, &self.active_file, "");
+                if detail.error.is_some() {
+                    self.active_file = SKILL_FILE.to_string();
+                }
+            }
+        }
+    }
+
+    pub fn select_scene_skill(&mut self, preferred: &[&str], file: Option<&str>) {
+        self.open = preferred.first().map(|s| (*s).to_string());
+        self.active_file = file.unwrap_or(SKILL_FILE).to_string();
+        self.scene_candidates = preferred.iter().map(|s| (*s).to_string()).collect();
+        self.detail = None;
+        if !self.list.is_empty() {
+            self.resolve_scene_candidates();
+            self.load_detail_sync();
+            self.sync_tree_selection();
+        }
+    }
+
+    fn rebuild_derived(&mut self) {
+        let collections = classify_skills(&self.list);
+        let mut skill_collection = HashMap::new();
+        for (idx, col) in collections.iter().enumerate() {
+            for member in &col.members {
+                skill_collection.insert(member.clone(), idx);
+            }
+        }
+        let (sources, skill_source) = group_sources(&self.list);
+        self.collections = collections;
+        self.skill_collection = skill_collection;
+        self.sources = sources;
+        self.skill_source = skill_source;
+    }
+
+    pub fn sync_tree(&mut self) {
+        let mut was_expanded = HashMap::new();
+        for src in &self.sources {
+            let folder_id = package_node_id(&src.id);
+            if self.tree.contains(&folder_id) {
+                was_expanded.insert(folder_id.clone(), self.tree.is_expanded(&folder_id));
+            }
+        }
+        self.tree.clear();
+        for src in &self.sources {
+            let folder_id = package_node_id(&src.id);
+            self.tree.insert(
+                None,
+                &folder_id,
+                SkillNavNode::Package { id: src.id.clone(), label: src.label.clone(), kind: src.kind, count: src.members.len() },
+            );
+            for member in &src.members {
+                let Some(skill) = self.skill(member) else { continue };
+                let collection_label = self.collection_for(member).map_or("", |c| c.label.as_str());
+                let search_blob = format!("{} {} {} {}", skill.name, skill.description, src.label, collection_label).to_lowercase();
+                self.tree.insert(
+                    Some(&folder_id),
+                    format!("skill:{}", skill.name),
+                    SkillNavNode::Skill { name: skill.name.clone(), label: skill.name.clone(), search_blob },
+                );
+            }
+            let open = was_expanded.get(&folder_id).copied().unwrap_or(self.sources.len() <= 2);
+            self.tree.set_expanded(&folder_id, open);
+        }
+        self.apply_tree_filter();
+        self.sync_tree_selection();
+    }
+
+    pub fn apply_tree_filter(&mut self) {
+        let words: Vec<String> = self.query.text.split_whitespace().map(str::to_lowercase).collect();
+        if words.is_empty() {
+            self.tree.clear_filter();
+        } else {
+            self.tree.filter(|node| match node {
+                SkillNavNode::Package { .. } => false,
+                SkillNavNode::Skill { search_blob, .. } => words.iter().all(|w| search_blob.contains(w.as_str())),
+            });
+        }
+    }
+
+    pub fn sync_tree_selection(&mut self) {
+        if let Some(name) = &self.open {
+            let id = format!("skill:{name}");
+            self.tree.expand_to(&id);
+            self.tree.select(&id);
+        } else if let SkillShelf::Source(id) = &self.shelf {
+            self.tree.select(&package_node_id(id));
+        } else {
+            self.tree.clear_selection();
+        }
+    }
+
+    pub fn set_shelf(&mut self, shelf: SkillShelf) {
+        self.shelf = shelf;
+        self.open = None;
+        self.active_file = SKILL_FILE.to_string();
+        self.loading_file = None;
+        self.sync_tree_selection();
+    }
+
+    pub fn reset_to_all(&mut self) {
+        self.shelf = SkillShelf::All;
+        self.status_filter = StatusFilter::All;
+        self.open = None;
+        self.active_file = SKILL_FILE.to_string();
+        self.detail = None;
+        self.loading_file = None;
+        self.in_flight = None;
+        self.sync_tree_selection();
+    }
+
+    pub fn open_skill(&mut self, name: &str, wake: Option<&Waker>) {
+        if self.open.as_deref() == Some(name)
+            && self.active_file == SKILL_FILE
+            && self.detail.as_ref().is_some_and(|d| d.name == name && d.active_file == SKILL_FILE)
+        {
+            return;
+        }
+        self.open = Some(name.to_string());
+        self.active_file = SKILL_FILE.to_string();
+        self.copy_seq = self.copy_seq.wrapping_add(1);
+        if !self.detail.as_ref().is_some_and(|d| d.name == name) {
+            self.detail = None;
+        }
+        self.sync_tree_selection();
+        self.request_detail(wake);
+    }
+
+    pub fn open_file(&mut self, rel: &str, wake: Option<&Waker>) {
+        if self.open.is_none() || self.active_file == rel && self.detail.as_ref().is_some_and(|d| d.active_file == rel) {
+            return;
+        }
+        self.active_file = rel.to_string();
+        self.copy_seq = self.copy_seq.wrapping_add(1);
+        self.request_detail(wake);
+    }
+
+    pub fn load_detail_sync(&mut self) {
+        let Some(name) = self.open.clone() else { return };
+        let hash = self.skill(&name).map_or("", |s| s.content_hash.as_str());
+        let result = read_skill_detail(&self.skill_root(), &name, &self.active_file, hash);
+        self.detail = Some(result);
+        self.loading_file = None;
+        self.in_flight = None;
+    }
+
+    pub fn request_detail(&mut self, wake: Option<&Waker>) {
+        let Some(name) = self.open.clone() else { return };
+        let file = self.active_file.clone();
+        let hash = self.skill(&name).map_or_else(String::new, |s| s.content_hash.clone());
+        if let Some(d) = &self.detail
+            && d.name == name
+            && d.active_file == file
+            && (d.content_hash == hash || hash.is_empty())
+        {
+            self.loading_file = None;
+            return;
+        }
+        if self.in_flight.as_ref().is_some_and(|(_, n, f, h)| *n == name && *f == file && *h == hash) {
+            return;
+        }
+        if wake.is_none() {
+            self.load_detail_sync();
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let gen_id = self.generation;
+        self.in_flight = Some((gen_id, name.clone(), file.clone(), hash.clone()));
+        self.loading_file = Some(file.clone());
+        let root = self.skill_root();
+        let slot = self.pending_load.clone();
+        let wake = wake.cloned();
+        let _ = std::thread::Builder::new().name("feeder-skill-read".into()).spawn(move || {
+            let detail = read_skill_detail(&root, &name, &file, &hash);
+            if let Ok(mut pending) = slot.lock() {
+                *pending = Some(SkillLoadDone { generation: gen_id, skill_name: name, active_file: file, result: Ok(detail) });
+            }
+            if let Some(w) = wake {
+                w();
+            }
+        });
+    }
+
+    pub fn poll(&mut self) -> bool {
+        let Ok(mut guard) = self.pending_load.lock() else { return false };
+        let Some(done) = guard.take() else { return false };
+        drop(guard);
+        if done.generation != self.generation
+            || self.open.as_deref() != Some(done.skill_name.as_str())
+            || self.active_file != done.active_file
+        {
+            return false;
+        }
+        self.loading_file = None;
+        self.in_flight = None;
+        if let Ok(detail) = done.result {
+            self.detail = Some(detail);
+        }
+        true
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+        self.active_file = SKILL_FILE.to_string();
+        self.loading_file = None;
+        self.in_flight = None;
+        self.sync_tree_selection();
+    }
+
+    pub fn escape(&mut self, wake: Option<&Waker>) -> bool {
+        if self.open.is_some() && self.active_file != SKILL_FILE {
+            self.open_file(SKILL_FILE, wake);
+            return true;
+        }
+        if self.open.is_some() {
+            self.close();
+            return true;
+        }
+        if self.status_filter != StatusFilter::All {
+            self.status_filter = StatusFilter::All;
+            return true;
+        }
+        if !self.query.text.is_empty() {
+            self.query = TextEdit::new("");
+            self.apply_tree_filter();
+            return true;
+        }
+        if self.shelf != SkillShelf::All {
+            self.set_shelf(SkillShelf::All);
+            return true;
+        }
+        false
+    }
+
+    pub fn shelf_skills(&self) -> Vec<&Skill> {
+        self.list
+            .iter()
+            .filter(|skill| match &self.shelf {
+                SkillShelf::All => true,
+                SkillShelf::Collection(col_id) => self.collection_for(&skill.name).is_some_and(|c| c.id == *col_id),
+                SkillShelf::Source(src_id) => self.skill_source.get(&skill.name).is_some_and(|id| id == src_id),
+                SkillShelf::Activity => false,
+            })
+            .collect()
+    }
+
+    pub fn available_statuses(&self) -> Vec<StatusFilter> {
+        let mut has_synced = false;
+        let mut has_edited = false;
+        let mut has_manual = false;
+        for s in self.shelf_skills() {
+            match s.state() {
+                SkillState::Synced => has_synced = true,
+                SkillState::Edited => has_edited = true,
+                SkillState::Manual => has_manual = true,
+            }
+        }
+        let mut out = vec![StatusFilter::All];
+        if has_synced {
+            out.push(StatusFilter::Synced);
+        }
+        if has_edited {
+            out.push(StatusFilter::Edited);
+        }
+        if has_manual {
+            out.push(StatusFilter::Manual);
+        }
+        out
+    }
+
+    pub fn filtered_skills(&self) -> Vec<&Skill> {
+        let words: Vec<String> = self.query.text.split_whitespace().map(str::to_lowercase).collect();
+        let mut matched: Vec<(usize, &Skill)> = self
+            .shelf_skills()
+            .into_iter()
+            .filter(|s| self.status_filter.matches(s.state()))
+            .filter_map(|s| {
+                if words.is_empty() {
+                    return Some((0, s));
+                }
+                let col_label = self.collection_for(&s.name).map_or("", |c| c.label.as_str());
+                let src_label = self.source_for(&s.name).map_or("", |src| src.label.as_str());
+                score_skill(s, col_label, src_label, &words).map(|sc| (sc, s))
+            })
+            .collect();
+        if !words.is_empty() {
+            matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+        }
+        matched.into_iter().map(|(_, s)| s).collect()
+    }
+
+    pub fn related_skills(&self, name: &str, limit: usize) -> Vec<&Skill> {
+        let Some(col) = self.collection_for(name) else {
+            return Vec::new();
+        };
+        col.members.iter().filter(|m| m.as_str() != name).filter_map(|m| self.skill(m)).take(limit).collect()
+    }
+}
+
+fn score_skill(s: &Skill, collection_label: &str, source_label: &str, words: &[String]) -> Option<usize> {
+    let name = s.name.to_lowercase();
+    let desc = s.description.to_lowercase();
+    let col = collection_label.to_lowercase();
+    let src = source_label.to_lowercase();
+    words.iter().try_fold(0, |acc, w| {
+        let hit = if name.contains(w.as_str()) {
+            6
+        } else if col.contains(w.as_str()) || src.contains(w.as_str()) {
+            4
+        } else if desc.contains(w.as_str()) {
+            2
+        } else {
+            return None;
+        };
+        Some(acc + hit)
+    })
+}
+
+pub fn read_skill_detail(root: &Path, name: &str, active_file: &str, content_hash: &str) -> SkillDetail {
+    if !is_safe_skill_name(name) {
+        return SkillDetail {
+            name: name.to_string(),
+            active_file: active_file.to_string(),
+            content_hash: content_hash.to_string(),
+            files: Vec::new(),
+            frontmatter: Vec::new(),
+            copy_source: None,
+            body: None,
+            error: Some("Skill name cannot leave the skills library.".to_string()),
+        };
+    }
+    let dir = root.join(name);
+    let files = read_tree(&dir).map_or_default(|tree| tree.files);
+    let mut frontmatter = Vec::new();
+    let mut copy_source = None;
+    if let Ok(skill_md) = read_file(&dir, SKILL_FILE)
+        && let Ok(text) = String::from_utf8(skill_md.bytes)
+    {
+        copy_source = Some(text.clone());
+        if let Ok(fm) = parse_frontmatter(&text) {
+            frontmatter = extract_extra_frontmatter(&fm);
+            if active_file == SKILL_FILE {
+                return SkillDetail {
+                    name: name.to_string(),
+                    active_file: active_file.to_string(),
+                    content_hash: content_hash.to_string(),
+                    files,
+                    frontmatter,
+                    copy_source,
+                    body: Some(FileBody::Markdown(fm.body)),
+                    error: None,
+                };
+            }
+        }
+    }
+
+    match read_file(&dir, active_file) {
+        Ok(content) => {
+            let is_md = active_file.to_ascii_lowercase().ends_with(".md");
+            let len = content.bytes.len() as u64;
+            let mime = content.mime_type;
+            let body = if !content.bytes.contains(&0)
+                && let Ok(text) = String::from_utf8(content.bytes)
+            {
+                copy_source = Some(text.clone());
+                if is_md {
+                    if active_file == SKILL_FILE
+                        && let Ok(fm) = parse_frontmatter(&text)
+                    {
+                        FileBody::Markdown(fm.body)
+                    } else {
+                        FileBody::Markdown(text)
+                    }
+                } else {
+                    FileBody::Text { text, lang: code_fence_lang(active_file) }
+                }
+            } else {
+                FileBody::Binary { mime_type: mime, bytes: len }
+            };
+            SkillDetail {
+                name: name.to_string(),
+                active_file: active_file.to_string(),
+                content_hash: content_hash.to_string(),
+                files,
+                frontmatter,
+                copy_source,
+                body: Some(body),
+                error: None,
+            }
+        }
+        Err(e) => SkillDetail {
+            name: name.to_string(),
+            active_file: active_file.to_string(),
+            content_hash: content_hash.to_string(),
+            files,
+            frontmatter,
+            copy_source,
+            body: None,
+            error: Some(format!("Couldn't open {active_file}: {e}")),
+        },
+    }
+}
+
+fn is_safe_skill_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\') && !name.contains('\0')
+}
+
+fn extract_extra_frontmatter(fm: &feeder_core::skills::Frontmatter) -> Vec<FrontmatterPair> {
+    let mut pairs = Vec::new();
+    for (key, value) in &fm.fields {
+        if key == "name" || key == "description" {
+            continue;
+        }
+        let formatted = if let Some(s) = value.as_str() {
+            s.trim().to_string()
+        } else if let Some(b) = value.as_bool() {
+            b.to_string()
+        } else if value.is_number() {
+            value.to_string()
+        } else if let Some(arr) = value.as_array() {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim).map(str::to_string).or_else(|| (!item.is_null()).then(|| item.to_string())))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        } else if !value.is_null() {
+            value.to_string()
+        } else {
+            String::new()
+        };
+        if !formatted.is_empty() {
+            pairs.push(FrontmatterPair { key: key.clone(), value: formatted });
+        }
+    }
+    pairs
+}
+
+const SUITE_MIN_MEMBERS: usize = 3;
+
+const GENERIC_SUITE_PREFIXES: &[&str] = &[
+    "add", "build", "check", "create", "develop", "find", "get", "improve", "install", "maintain", "make", "run", "setup", "test",
+    "update", "use", "write",
+];
+
+pub fn classify_skills(skills: &[Skill]) -> Vec<SkillCollection> {
+    let mut assigned = HashSet::new();
+    let mut suites = collect_two_token_suites(skills, &mut assigned);
+    suites.extend(collect_one_token_suites(skills, &mut assigned));
+    suites.sort_by(|a, b| b.members.len().cmp(&a.members.len()).then_with(|| a.label.cmp(&b.label)));
+
+    let mut by_domain: HashMap<DomainCategory, Vec<String>> = HashMap::new();
+    for skill in skills {
+        if assigned.contains(&skill.name) {
+            continue;
+        }
+        let domain = classify_domain(skill);
+        by_domain.entry(domain).or_default().push(skill.name.clone());
+    }
+
+    let domain_order = [
+        DomainCategory::DesignMotion,
+        DomainCategory::Engineering,
+        DomainCategory::WritingDocs,
+        DomainCategory::ToolingOps,
+        DomainCategory::Workflow,
+        DomainCategory::General,
+    ];
+    for domain in domain_order {
+        if let Some(mut members) = by_domain.remove(&domain) {
+            members.sort();
+            suites.push(SkillCollection {
+                id: domain.id().to_string(),
+                label: domain.label().to_string(),
+                kind: CollectionKind::Domain(domain),
+                members,
+            });
+        }
+    }
+    suites
+}
+
+fn collect_two_token_suites(skills: &[Skill], assigned: &mut HashSet<String>) -> Vec<SkillCollection> {
+    let mut groups: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for skill in skills {
+        if assigned.contains(&skill.name) {
+            continue;
+        }
+        let tokens: Vec<&str> = skill.name.split('-').filter(|t| !t.is_empty()).collect();
+        if tokens.len() < 2 {
+            continue;
+        }
+        let first = tokens[0].to_ascii_lowercase();
+        let second = tokens[1].to_ascii_lowercase();
+        if first == second || GENERIC_SUITE_PREFIXES.contains(&first.as_str()) {
+            continue;
+        }
+        groups.entry((first, second)).or_default().push(skill.name.clone());
+    }
+    let mut suites = Vec::new();
+    for ((first, second), mut members) in groups {
+        if members.len() < SUITE_MIN_MEMBERS {
+            continue;
+        }
+        members.sort();
+        for name in &members {
+            assigned.insert(name.clone());
+        }
+        suites.push(SkillCollection {
+            id: format!("suite:{first}-{second}"),
+            label: format!("{} {}", title_token(&first), title_token(&second)),
+            kind: CollectionKind::Suite,
+            members,
+        });
+    }
+    suites
+}
+
+fn collect_one_token_suites(skills: &[Skill], assigned: &mut HashSet<String>) -> Vec<SkillCollection> {
+    let mut groups: HashMap<String, Vec<String>> = HashMap::new();
+    for skill in skills {
+        if assigned.contains(&skill.name) {
+            continue;
+        }
+        let tokens: Vec<&str> = skill.name.split('-').filter(|t| !t.is_empty()).collect();
+        let Some(&head) = tokens.first() else { continue };
+        let head = head.to_ascii_lowercase();
+        if head.len() < 3 || GENERIC_SUITE_PREFIXES.contains(&head.as_str()) {
+            continue;
+        }
+        if tokens.len() >= 2 || skills.iter().any(|other| other.name.starts_with(&format!("{head}-"))) {
+            groups.entry(head).or_default().push(skill.name.clone());
+        }
+    }
+    let mut suites = Vec::new();
+    for (head, mut members) in groups {
+        if members.len() < SUITE_MIN_MEMBERS {
+            continue;
+        }
+        members.sort();
+        for name in &members {
+            assigned.insert(name.clone());
+        }
+        suites.push(SkillCollection { id: format!("suite:{head}"), label: title_token(&head), kind: CollectionKind::Suite, members });
+    }
+    suites
+}
+
+fn title_token(raw: &str) -> String {
+    match raw {
+        "ui" => "UI".to_string(),
+        "ux" => "UX".to_string(),
+        "ai" => "AI".to_string(),
+        "mcp" => "MCP".to_string(),
+        "cli" => "CLI".to_string(),
+        "sdk" => "SDK".to_string(),
+        _ => {
+            let mut chars = raw.chars();
+            let Some(first) = chars.next() else { return String::new() };
+            let mut out = first.to_uppercase().collect::<String>();
+            out.push_str(chars.as_str());
+            out
+        }
+    }
+}
+
+pub fn classify_domain(skill: &Skill) -> DomainCategory {
+    let name_tokens = split_tokens(&skill.name);
+    let desc_tokens = split_tokens(&skill.description);
+    let design = [
+        "emil",
+        "design",
+        "apple",
+        "animate",
+        "animation",
+        "motion",
+        "ui",
+        "ux",
+        "css",
+        "layout",
+        "typography",
+        "color",
+        "figma",
+        "interface",
+        "tactile",
+        "steel",
+        "impeccable",
+        "shadcn",
+        "coss",
+        "frontend",
+        "component",
+        "accessibility",
+        "wcag",
+        "craft",
+        "polish",
+        "interaction",
+    ];
+    let engineering = [
+        "rust",
+        "swift",
+        "typescript",
+        "react",
+        "next",
+        "code",
+        "architect",
+        "debug",
+        "diagnos",
+        "tdd",
+        "test",
+        "review",
+        "interrogate",
+        "blast",
+        "domain",
+        "security",
+        "audit",
+        "threat",
+        "refactor",
+        "api",
+        "sdk",
+        "database",
+        "sql",
+        "performance",
+        "lint",
+        "slop",
+        "verification",
+        "verify",
+    ];
+    let writing = [
+        "writing", "unslop", "copy", "doc", "docs", "readme", "rfc", "bro", "teach", "how", "why", "pdf", "comments", "glossary", "adr",
+        "markdown",
+    ];
+    let tooling = [
+        "deploy",
+        "cloudflare",
+        "vercel",
+        "ci",
+        "sentry",
+        "browser",
+        "playwright",
+        "screenshot",
+        "imagegen",
+        "herdr",
+        "git",
+        "mcp",
+        "cli",
+        "docker",
+        "release",
+        "webhook",
+        "tailscale",
+        "feeder",
+    ];
+    let workflow = [
+        "brainstorm",
+        "grill",
+        "plan",
+        "swarm",
+        "arena",
+        "prototype",
+        "recall",
+        "reflect",
+        "figure",
+        "automate",
+        "workflow",
+        "pstack",
+        "poteto",
+        "mode",
+    ];
+
+    let candidates: [(DomainCategory, &[&str]); 5] = [
+        (DomainCategory::DesignMotion, &design),
+        (DomainCategory::ToolingOps, &tooling),
+        (DomainCategory::WritingDocs, &writing),
+        (DomainCategory::Engineering, &engineering),
+        (DomainCategory::Workflow, &workflow),
+    ];
+    let mut best = (0usize, DomainCategory::General);
+    for (cat, kws) in candidates {
+        let sc = domain_score(&name_tokens, &desc_tokens, kws);
+        if sc > best.0 {
+            best = (sc, cat);
+        }
+    }
+    best.1
+}
+
+fn split_tokens(src: &str) -> Vec<String> {
+    src.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect()
+}
+
+fn token_matches(tokens: &[String], kw: &str) -> usize {
+    tokens.iter().filter(|t| if kw.len() <= 3 { t.as_str() == kw } else { t.as_str() == kw || t.starts_with(kw) }).count()
+}
+
+fn domain_score(name_tokens: &[String], desc_tokens: &[String], keywords: &[&str]) -> usize {
+    keywords.iter().map(|kw| token_matches(name_tokens, kw) * 4 + token_matches(desc_tokens, kw)).sum()
+}
+
+pub fn package_node_id(source_id: &str) -> String {
+    format!("pkg:{source_id}")
+}
+
+pub fn group_sources(skills: &[Skill]) -> (Vec<SkillSource>, HashMap<String, String>) {
+    let mut by_id: HashMap<String, SkillSource> = HashMap::new();
+    let mut skill_source = HashMap::new();
+    for skill in skills {
+        let (id, label, kind) = detect_source(skill);
+        skill_source.insert(skill.name.clone(), id.clone());
+        by_id.entry(id.clone()).or_insert_with(|| SkillSource { id, label, kind, members: Vec::new() }).members.push(skill.name.clone());
+    }
+    let mut sources: Vec<SkillSource> = by_id.into_values().collect();
+    for source in &mut sources {
+        source.members.sort();
+    }
+    sources.sort_by(|a, b| {
+        package_rank(a.kind)
+            .cmp(&package_rank(b.kind))
+            .then_with(|| b.members.len().cmp(&a.members.len()))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    (sources, skill_source)
+}
+
+pub fn detect_source(skill: &Skill) -> (String, String, SkillSourceKind) {
+    let package = skill_package(skill);
+    (package.id, package.label, package.kind)
+}
+
+pub fn format_files_count(n: usize) -> String {
+    if n == 1 { "1 file".to_string() } else { format!("{n} files") }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+pub fn longest_backtick_run(text: &str) -> usize {
+    let mut max_run = 0;
+    let mut cur = 0;
+    for ch in text.chars() {
+        if ch == '`' {
+            cur += 1;
+            max_run = max_run.max(cur);
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
+}
+
+pub fn code_fence_lang(path: &str) -> &'static str {
+    let ext = Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    match ext.as_str() {
+        "rs" => "rust",
+        "py" => "python",
+        "sh" | "zsh" | "bash" => "sh",
+        "ts" | "mts" => "ts",
+        "tsx" => "tsx",
+        "js" | "mjs" => "js",
+        "jsx" => "jsx",
+        "json" => "json",
+        "toml" => "toml",
+        "yml" | "yaml" => "yaml",
+        "css" => "css",
+        "html" => "html",
+        "sql" => "sql",
+        "swift" => "swift",
+        "go" => "go",
+        _ => "text",
+    }
+}
+
+pub fn relative_skill_target(url: &str, files: &[SkillFile]) -> Option<String> {
+    if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("feeder://") || url.starts_with('#') {
+        return None;
+    }
+    let clean = url.split('#').next().unwrap_or(url).trim_start_matches("./");
+    files.iter().find(|f| f.path == clean).map(|f| f.path.clone())
+}
+
+pub fn is_safe_external_url(url: &str) -> bool {
+    url.starts_with("https://") || url.starts_with("http://")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_skill(name: &str, desc: &str, source: Option<&str>, repo: Option<&str>) -> Skill {
+        Skill {
+            id: 1,
+            name: name.to_string(),
+            description: desc.to_string(),
+            source: source.map(PathBuf::from),
+            source_repo: repo.map(str::to_string),
+            source_hash: source.map(|_| "abc".to_string()),
+            content_hash: "abc".to_string(),
+            files: 2,
+            bytes: 1200,
+            created_at: 1000,
+            updated_at: 2000,
+            synced_at: source.map(|_| 2000),
+        }
+    }
+
+    #[test]
+    fn classification_prefers_dynamic_suites_then_domains_without_verb_false_positives() {
+        let skills = vec![
+            sample_skill("design-engineering-page-layout", "Page shell layout.", None, None),
+            sample_skill("design-engineering-user-flow", "Task flow design.", None, None),
+            sample_skill("design-engineering-state-coverage", "Empty and error states.", None, None),
+            sample_skill("better-ui", "Surface polish.", None, None),
+            sample_skill("better-colors", "Color palettes.", None, None),
+            sample_skill("better-typography", "Type rendering.", None, None),
+            sample_skill("emil-design-eng", "Fluid motion and interface craft.", None, None),
+            sample_skill("apple-design", "Native macOS craft.", None, None),
+            sample_skill("create-verification-skill", "Generate test script.", None, None),
+            sample_skill("create-widget-helper", "Generate helper.", None, None),
+            sample_skill("create-db-seed", "Database seed helper for building sql fixtures.", None, None),
+            sample_skill("cloudflare-deploy", "Deploy workers and pages.", None, None),
+            sample_skill("unslop", "Tighten writing and remove AI tells.", None, None),
+            sample_skill("grilling", "Stress-test a plan.", None, None),
+        ];
+
+        let cols = classify_skills(&skills);
+        let labels: Vec<&str> = cols.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"Design Engineering"));
+        assert!(labels.contains(&"Better"));
+        assert!(!labels.contains(&"Create"));
+        assert_eq!(classify_domain(&skills[6]), DomainCategory::DesignMotion);
+        assert_eq!(classify_domain(&skills[7]), DomainCategory::DesignMotion);
+        assert_eq!(classify_domain(&skills[10]), DomainCategory::Engineering);
+        assert_eq!(classify_domain(&skills[11]), DomainCategory::ToolingOps);
+        assert_eq!(classify_domain(&skills[12]), DomainCategory::WritingDocs);
+        assert_eq!(classify_domain(&skills[13]), DomainCategory::Workflow);
+    }
+
+    #[test]
+    fn sources_formatting_and_safety_checks_behave_cleanly() {
+        let gh = sample_skill("a", "Desc", Some("/Users/x/.claude/skills/a"), Some("acme/skills"));
+        let antigravity = sample_skill("b", "Desc", Some("/Users/x/.gemini/antigravity/skills/b"), None);
+        let t3 = sample_skill("c", "Desc", Some("/Users/x/.claude-work-t3/skills/c"), None);
+        let manual = sample_skill("d", "Desc", None, None);
+
+        assert_eq!(detect_source(&gh).1, "acme/skills");
+        assert_eq!(detect_source(&antigravity).1, "Antigravity");
+        assert_eq!(detect_source(&t3).1, "T3 Code");
+        assert_eq!(detect_source(&manual).1, "Manual");
+
+        assert_eq!(format_files_count(1), "1 file");
+        assert_eq!(format_files_count(3), "3 files");
+        assert_eq!(format_bytes(800), "800 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(longest_backtick_run("a ``` b ```` c"), 4);
+
+        let files = vec![SkillFile { path: "references/motion.md".into(), digest: "x".into(), size: 10 }];
+        assert_eq!(relative_skill_target("./references/motion.md#springs", &files).as_deref(), Some("references/motion.md"));
+        assert!(relative_skill_target("https://example.com", &files).is_none());
+        assert!(is_safe_external_url("https://example.com"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn reading_skill_detail_extracts_frontmatter_and_rejects_traversal() {
+        let dir = std::env::temp_dir().join(format!("feeder-skill-model-{}-{}", std::process::id(), feeder_core::now_ms()));
+        let skill_dir = dir.join("emil-design-eng");
+        std::fs::create_dir_all(skill_dir.join("references")).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: emil-design-eng\ndescription: Interface motion craft.\nversion: 1.2\ntags:\n  - motion\n  - tactile\n---\n\n# Motion\n\nSee [springs](references/springs.md).\n",
+        )
+        .unwrap();
+        std::fs::write(skill_dir.join("references/springs.md"), "# Springs\n\nKeep duration < 300ms.\n").unwrap();
+
+        let bad = read_skill_detail(&dir, "../etc", "SKILL.md", "h");
+        assert!(bad.error.is_some());
+
+        let traversal = read_skill_detail(&dir, "emil-design-eng", "../secret.txt", "h");
+        assert!(traversal.error.is_some());
+
+        let md = read_skill_detail(&dir, "emil-design-eng", "SKILL.md", "h");
+        assert!(md.error.is_none());
+        assert_eq!(md.files.len(), 2);
+        assert_eq!(md.frontmatter.len(), 2);
+        assert!(md.frontmatter.iter().any(|p| p.key == "version" && p.value == "1.2"));
+        assert!(md.frontmatter.iter().any(|p| p.key == "tags" && p.value == "motion, tactile"));
+        assert!(matches!(md.body, Some(FileBody::Markdown(ref b)) if b.contains("# Motion")));
+
+        let sub = read_skill_detail(&dir, "emil-design-eng", "references/springs.md", "h");
+        assert!(matches!(sub.body, Some(FileBody::Markdown(ref b)) if b.contains("300ms")));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escape_unwinds_file_then_detail_then_status_then_query_then_shelf() {
+        let mut s = Skills {
+            shelf: SkillShelf::Source("manual".into()),
+            query: TextEdit::new("motion"),
+            status_filter: StatusFilter::Edited,
+            open: Some("emil-design-eng".into()),
+            active_file: "references/springs.md".into(),
+            ..Default::default()
+        };
+
+        assert!(s.escape(None));
+        assert_eq!(s.active_file, SKILL_FILE);
+        assert!(s.open.is_some());
+
+        assert!(s.escape(None));
+        assert!(s.open.is_none());
+
+        assert!(s.escape(None));
+        assert_eq!(s.status_filter, StatusFilter::All);
+
+        assert!(s.escape(None));
+        assert!(s.query.text.is_empty());
+
+        assert!(s.escape(None));
+        assert_eq!(s.shelf, SkillShelf::All);
+
+        assert!(!s.escape(None));
+    }
+}

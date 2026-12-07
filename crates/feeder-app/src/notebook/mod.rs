@@ -1,24 +1,23 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use feeder_core::{
-    CANONICAL_TOPICS, Kind, Page, PageDraft, Standing, ago, count_markdown_tasks, infer_topic, normalize_topic, toggle_markdown_task,
-    topic_counts, topic_label,
+    CANONICAL_TOPICS, Kind, Page, PageDraft, Standing, TopicSummary, ago, infer_topic, normalize_topic, toggle_markdown_task, topic_counts,
+    topic_label,
 };
 use rune::{
-    Color, Cursor, El, Icon, Key, KeyEvent, LineCap, Link, LinkPaint, ScrollSpec, Shape, Span, TextEdit, Transition, Tx, canvas, col, el,
-    icon, memo, oklch, row, text, text_input,
+    Color, Cursor, El, Icon, Key, KeyEvent, Link, LinkPaint, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, memo, row, text,
+    text_input,
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
-use rune_kit::syntax::{self, SyntaxTheme};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, Markdown, Menu, MenuItem, PaneState, Placement,
-    SegmentedControl, Select, SelectAppearance, SidebarHeader, SidebarRow, SplitView, TextInput, Toolbar, Tree, TreeItem, TreeModel,
-    TreeRow, TreeStyle, scroll_bar,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, Menu, MenuItem, PaneState, Placement, SegmentedControl, Select,
+    SelectAppearance, SidebarHeader, SidebarRow, SplitView, TextInput, Toolbar, Tree, TreeItem, TreeModel, TreeRow, TreeStyle, scroll_bar,
 };
 
 use crate::style::{self, Palette};
 use crate::watch::NotebookOp;
-use crate::{CopyTarget, State, ToastItem, ToastKind, agents, chrome, feed};
+use crate::{CopyTarget, State, ToastItem, ToastKind, agents};
 
 pub(crate) const INDEX_MAX_W: f32 = 720.0;
 const CARD_MIN_W: f32 = 408.0;
@@ -48,8 +47,6 @@ static MORE_ICON: Icon = Icon {
     body: r#"<circle cx="3.5" cy="8" r="1.2" fill="currentColor"/><circle cx="8" cy="8" r="1.2" fill="currentColor"/><circle cx="12.5" cy="8" r="1.2" fill="currentColor"/>"#,
 };
 
-pub(crate) const SETTINGS_CORNER_H: f32 = 44.0;
-
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Shelf {
     #[default]
@@ -73,6 +70,28 @@ impl NavNode {
     }
 }
 
+#[derive(Default)]
+struct Derived {
+    pages_revision: u64,
+    index: HashMap<i64, usize>,
+    topics: Vec<TopicSummary>,
+    backlinks: HashMap<i64, Vec<i64>>,
+    related: HashMap<i64, Vec<i64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VisibleKey {
+    pages_revision: u64,
+    query: String,
+    shelf: Shelf,
+}
+
+#[derive(Default)]
+struct VisibleCache {
+    key: Option<VisibleKey>,
+    ids: Vec<i64>,
+}
+
 pub struct Notebook {
     pub pages: Vec<Page>,
     pub pane: PaneState,
@@ -87,12 +106,14 @@ pub struct Notebook {
     pub auto_open_first: bool,
     pub pending_open_created: bool,
     pub gardener: crate::watch::GardenerView,
-    pub chat: crate::gardener::Chat,
+    pub chat: crate::curator_chat::Chat,
     pub preview_chats: Option<Vec<feeder_core::gardener::ChatSummary>>,
     pub preview_changes: Option<Vec<feeder_core::Change>>,
     pub preview_backends: Option<Vec<feeder_core::gardener::Backend>>,
     pub curator_backend: Option<feeder_core::gardener::Backend>,
     pub provider_open: bool,
+    derived: Derived,
+    visible: RefCell<VisibleCache>,
 }
 
 impl Default for Notebook {
@@ -111,12 +132,14 @@ impl Default for Notebook {
             auto_open_first: false,
             pending_open_created: false,
             gardener: crate::watch::GardenerView::default(),
-            chat: crate::gardener::Chat::default(),
+            chat: crate::curator_chat::Chat::default(),
             preview_chats: None,
             preview_changes: None,
             preview_backends: None,
             curator_backend: None,
             provider_open: false,
+            derived: Derived::default(),
+            visible: RefCell::new(VisibleCache::default()),
         }
     }
 }
@@ -261,6 +284,7 @@ impl Notebook {
 
     pub fn set_pages(&mut self, pages: Vec<Page>) {
         self.pages = pages;
+        self.rebuild_derived();
         if self.auto_open_first {
             self.auto_open_first = false;
             let first_id = if self.open.is_none() { self.current().next().map(|p| p.id) } else { None };
@@ -271,8 +295,39 @@ impl Notebook {
         self.sync_tree();
     }
 
-    pub fn sync_tree(&mut self) {
+    fn rebuild_derived(&mut self) {
         let topics = topic_counts(&self.pages);
+        let index = self.pages.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let (backlinks, related) = link_index(&self.pages);
+        let visible = self.visible.get_mut();
+        visible.key = None;
+        visible.ids.clear();
+        let derived = &mut self.derived;
+        derived.pages_revision = derived.pages_revision.wrapping_add(1);
+        derived.index = index;
+        derived.topics = topics;
+        derived.backlinks = backlinks;
+        derived.related = related;
+    }
+
+    fn topics(&self) -> &[TopicSummary] {
+        &self.derived.topics
+    }
+
+    fn backlinks(&self, id: i64) -> Vec<&Page> {
+        self.derived.backlinks.get(&id).map_or_else(Vec::new, |ids| self.pages_by_ids(ids))
+    }
+
+    fn related(&self, id: i64) -> Vec<&Page> {
+        self.derived.related.get(&id).map_or_else(Vec::new, |ids| self.pages_by_ids(ids))
+    }
+
+    fn pages_by_ids(&self, ids: &[i64]) -> Vec<&Page> {
+        ids.iter().filter_map(|id| self.derived.index.get(id).map(|&i| &self.pages[i])).collect()
+    }
+
+    pub fn sync_tree(&mut self) {
+        let topics = self.derived.topics.clone();
         let mut was_expanded: HashMap<String, bool> = HashMap::new();
         for ts in &topics {
             let id = format!("topic:{}", ts.topic);
@@ -327,6 +382,20 @@ impl Notebook {
     }
 
     pub fn visible(&self) -> Vec<&Page> {
+        self.refresh_visible();
+        let cache = self.visible.borrow();
+        cache.ids.iter().filter_map(|id| self.derived.index.get(id).map(|&i| &self.pages[i])).collect()
+    }
+
+    fn refresh_visible(&self) {
+        let key = VisibleKey { pages_revision: self.derived.pages_revision, query: self.query.text.clone(), shelf: self.shelf.clone() };
+        let cached = {
+            let cache = self.visible.borrow();
+            cache.key.as_ref() == Some(&key)
+        };
+        if cached {
+            return;
+        }
         let words: Vec<String> = self.query.text.split_whitespace().map(str::to_lowercase).collect();
         let search_all_active = !words.is_empty() && !matches!(self.shelf, Shelf::Archived);
         let on_shelf = |p: &&Page| -> bool {
@@ -344,11 +413,16 @@ impl Notebook {
         if !words.is_empty() {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated_at.cmp(&a.1.updated_at)));
         }
-        scored.into_iter().map(|(_, p)| p).collect()
+        let mut cache = self.visible.borrow_mut();
+        cache.key = Some(key);
+        cache.ids = scored.into_iter().map(|(_, p)| p.id).collect();
     }
 }
 
 fn score(p: &Page, words: &[String]) -> Option<usize> {
+    if words.is_empty() {
+        return Some(0);
+    }
     let title = p.title.to_lowercase();
     let topic_slug = p.topic.to_lowercase();
     let topic_name = topic_label(&p.topic).to_lowercase();
@@ -374,6 +448,16 @@ impl State {
         if let Some(w) = &self.watcher {
             w.notebook(op);
         }
+    }
+
+    pub fn set_page_standing(&mut self, id: i64, standing: Standing, open_page: bool) {
+        if let Some(page) = self.notebook.pages.iter_mut().find(|page| page.id == id) {
+            page.standing = standing;
+        }
+        self.notebook.rebuild_derived();
+        self.notebook.open = open_page.then_some(id);
+        self.notebook.sync_tree();
+        self.notebook_send(NotebookOp::SetStanding(id, standing));
     }
 
     pub fn try_leave_editor(&mut self) -> bool {
@@ -435,15 +519,15 @@ impl State {
     }
 
     pub fn open_notebook_page_from_anywhere(&mut self, id: i64) {
-        self.open = None;
-        self.tab = crate::Tab::Notebook;
+        self.nav.open = None;
+        self.nav.tab = crate::Tab::Notebook;
         self.notebook_open_page(id);
     }
 
     pub fn flag_update_for_notebook(&mut self, update_id: i64) {
         self.review_statuses.insert(update_id, feeder_core::FeedReviewStatus::Queued);
         self.notebook_send(NotebookOp::FlagUpdate(update_id));
-        let project_id = self.feed.iter().chain(&self.timeline).chain(&self.search_hits).find(|u| u.id == update_id).map(|u| u.project_id);
+        let project_id = self.feed.iter().chain(&self.timeline).chain(&self.search.hits).find(|u| u.id == update_id).map(|u| u.project_id);
         self.push_toast(
             "flagged-for-notebook",
             ToastItem {
@@ -471,7 +555,9 @@ impl State {
             && let Some(updated) = toggle_markdown_task(&page.body, task_index, checked)
         {
             page.body = updated;
+            page.updated_at = crate::now_ms();
         }
+        self.notebook.rebuild_derived();
         self.notebook_send(NotebookOp::ToggleTask(page_id, task_index, checked));
     }
 
@@ -496,7 +582,7 @@ impl State {
         let draft = match editor.draft().checked() {
             Ok(d) => d,
             Err(e) => {
-                editor.error = Some(sentence_case(&e.to_string().replace('`', "")));
+                editor.error = Some(crate::prose::capitalize_first(&e.to_string().replace('`', "")));
                 return;
             }
         };
@@ -513,6 +599,7 @@ impl State {
                     }
                     page.updated_at = crate::now_ms();
                 }
+                self.notebook.rebuild_derived();
                 self.notebook_send(NotebookOp::Revise(id, draft));
                 self.notebook.open = Some(id);
                 self.notebook.sync_tree();
@@ -585,10 +672,12 @@ fn editor_field(s: &mut State, pick: fn(&mut Editor) -> &mut TextEdit) -> &mut T
     }
 }
 
-fn sentence_case(s: &str) -> String {
-    let mut c = s.chars();
-    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
-}
+mod markdown;
+mod patterns;
+
+use markdown::{markdown_decorations, parse_ordered_prefix};
+pub(crate) use markdown::{render_article_markdown, render_live_markdown};
+use patterns::{pattern_banner, pattern_tile, topic_slot};
 
 pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
     let nb = &s.notebook;
@@ -632,7 +721,10 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .instant_changes()
         .child(scroll_area);
 
-    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(chrome::tabs(s, k)).trailing(chrome::curator_button(s, p));
+    let toolbar = Toolbar::new()
+        .leading(toolbar_breadcrumb(s, p, k))
+        .trailing(crate::widgets::tabs(s, k))
+        .trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
         .sidebar(&nb.pane, |s: &mut State| &mut s.notebook.pane, sidebar_view(s, p, k))
@@ -709,7 +801,7 @@ fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
 fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
     let nb = &s.notebook;
     let current_count = nb.current().count();
-    let topics = topic_counts(&nb.pages);
+    let topics = nb.topics();
     let archived_count = nb.pages.iter().filter(|pg| pg.is_archived()).count();
     let query = nb.query.text.trim().to_string();
 
@@ -761,7 +853,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .pb(SETTINGS_CORNER_H)
+        .pb(crate::widgets::SETTINGS_CORNER_H)
         .instant_changes()
         .child(header)
         .child(el().w_full().px(8.0).child(topics_head.build(k)));
@@ -848,7 +940,7 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
         let question = nb.query.text.trim().to_string();
         let heading = if question.is_empty() { "No matching notes".to_string() } else { format!("No notes match “{question}”") };
         let mut empty = col().w_full().max_w(INDEX_MAX_W).py(32.0).gap(14.0).child(text(heading).font(style::NAME).color(p.text_2));
-        if let (false, Some(agent)) = (question.is_empty(), crate::gardener::selected_backend(s)) {
+        if let (false, Some(agent)) = (question.is_empty(), crate::curator_settings::selected(s)) {
             empty = empty.child(ask_curator_card(s, &question, agent, p, k));
         }
         list = list.child(empty);
@@ -869,13 +961,11 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
                 .role("button")
                 .label(format!("Open category {}", topic_label(topic)))
                 .focusable(true)
-                .gap(8.0)
                 .center_y()
                 .pb(12.0)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.notebook_shelf(Shelf::Topic(slug.clone())))
-                .child(text(topic_label(topic).to_string()).font(style::NAME).color(p.text))
-                .child(text(members.len().to_string()).font(style::META).color(p.text_3));
+                .child(text(topic_label(topic).to_string()).font(style::SECTION_TITLE).color(p.text));
             list = list.child(
                 col().key(format!("nb-group-{topic}")).w_full().pt(if i == 0 { 0.0 } else { 32.0 }).child(heading).child(card_grid(
                     s,
@@ -937,195 +1027,8 @@ fn index_card(s: &State, page: &Page, rank: usize, p: &Palette) -> El {
         .child(info)
 }
 
-#[derive(Clone, Copy)]
-struct CategoryDuotone {
-    #[cfg_attr(not(test), allow(dead_code))]
-    hue: f32,
-    ground: Color,
-    bright: Color,
-    dim: Color,
-    border: Color,
-}
-
-fn category_duotone(seed: u64, rank: usize, dark: bool) -> CategoryDuotone {
-    const GOLDEN_ANGLE: f32 = 137.507_77;
-    let jitter = ((seed >> 8) % 100) as f32 / 100.0 * 10.0 - 5.0;
-    let hue = (255.0 + rank as f32 * GOLDEN_ANGLE + jitter).rem_euclid(360.0);
-    let ground = if dark { oklch(0.21, 0.060, hue) } else { oklch(0.25, 0.068, hue) };
-    let bright = if dark { oklch(0.86, 0.095, hue) } else { oklch(0.88, 0.095, hue) };
-    let dim = if dark { oklch(0.54, 0.095, hue) } else { oklch(0.56, 0.095, hue) };
-    let border = if dark { oklch(0.82, 0.06, hue).alpha(0.16) } else { Color::TRANSPARENT };
-    CategoryDuotone { hue, ground, bright, dim, border }
-}
-
-fn topic_seed(topic: &str) -> u64 {
-    topic.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3))
-}
-
-fn topic_slot(topic: &str) -> usize {
-    CANONICAL_TOPICS.iter().position(|t| t.slug == topic).unwrap_or_else(|| CANONICAL_TOPICS.len() + (topic_seed(topic) % 12) as usize)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PatternKind {
-    Fade,
-    Bands,
-    Rings,
-    Wave,
-    Checker,
-    Scatter,
-}
-
-impl PatternKind {
-    const ALL: [Self; 6] = [Self::Fade, Self::Bands, Self::Rings, Self::Wave, Self::Checker, Self::Scatter];
-
-    fn for_topic(topic: &str, rank: usize) -> Self {
-        match topic {
-            "nextjs" | "data" => Self::Rings,
-            "react-native" | "tooling" | "general" => Self::Bands,
-            "react" | "agents" => Self::Wave,
-            "rust" => Self::Checker,
-            "swift" | "taste" => Self::Scatter,
-            "typescript" | "design" => Self::Fade,
-            _ => Self::ALL[rank % Self::ALL.len()],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PatternSurface {
-    Tile,
-    Banner,
-}
-
-impl PatternSurface {
-    const fn size(self) -> [f32; 2] {
-        match self {
-            Self::Tile => [TILE, TILE],
-            Self::Banner => [DOC_MAX_W, BANNER_H],
-        }
-    }
-
-    const fn pad(self) -> f32 {
-        match self {
-            Self::Tile => 0.0,
-            Self::Banner => 7.0,
-        }
-    }
-
-    const fn key_tag(self) -> &'static str {
-        match self {
-            Self::Tile => "tile",
-            Self::Banner => "banner",
-        }
-    }
-}
-
-const PATTERN_PITCH: f32 = 6.0;
-const PATTERN_DOT: f32 = 2.0;
-
-fn pattern_grid_dims([w, h]: [f32; 2], pad: f32) -> (usize, usize) {
-    let inner_w = (w - pad * 2.0).max(PATTERN_DOT);
-    let inner_h = (h - pad * 2.0).max(PATTERN_DOT);
-    let nx = (inner_w / PATTERN_PITCH).floor().max(2.0) as usize;
-    let ny = (inner_h / PATTERN_PITCH).floor().max(2.0) as usize;
-    (nx, ny)
-}
-
-fn pattern_dots(seed: u64, kind: PatternKind, palette: CategoryDuotone, [w, h]: [f32; 2], pad: f32) -> Shape {
-    let mut rng = seed | 1;
-    let mut next = move || {
-        rng ^= rng << 13;
-        rng ^= rng >> 7;
-        rng ^= rng << 17;
-        (rng >> 11) as f32 / (1u64 << 53) as f32
-    };
-    let (freq, phase, angle, cx, cy) = (2.0 + next() * 4.0, next() * std::f32::consts::TAU, next() * std::f32::consts::PI, next(), next());
-    let flip = next() < 0.5;
-    let (nx, ny) = pattern_grid_dims([w, h], pad);
-    let inset_x = (w - (nx as f32 - 1.0) * PATTERN_PITCH) / 2.0;
-    let inset_y = (h - (ny as f32 - 1.0) * PATTERN_PITCH) / 2.0;
-    let aspect = (nx - 1) as f32 / (ny - 1) as f32;
-    let cx = cx * aspect;
-    let dir = (seed >> 3) % 4;
-    let mut shape = Shape::new();
-    for row_i in 0..ny {
-        for col_i in 0..nx {
-            let u = col_i as f32 / (ny - 1) as f32;
-            let across = col_i as f32 / (nx - 1) as f32;
-            let mut v = row_i as f32 / (ny - 1) as f32;
-            if flip {
-                v = 1.0 - v;
-            }
-            let r = next();
-            let on = match kind {
-                PatternKind::Fade => {
-                    let t = match dir {
-                        0 => v,
-                        1 => 1.0 - v,
-                        2 => across,
-                        _ => (across + v) / 2.0,
-                    };
-                    r < t.powf(1.3)
-                }
-                PatternKind::Bands => ((u * angle.cos() + v * angle.sin()) * freq + phase).rem_euclid(1.0) < 0.45,
-                PatternKind::Rings => (((u - cx).hypot(v - cy)) * freq * 1.5).rem_euclid(1.0) < 0.5,
-                PatternKind::Wave => v > 0.5 + 0.28 * (u * freq * 1.2 + phase).sin() - r * 0.08,
-                PatternKind::Checker => (((u * freq * 1.5) as i32 + (v * freq * 1.5) as i32) % 2 == 0) && r < 0.9,
-                PatternKind::Scatter => r < 0.36,
-            };
-            if !on {
-                continue;
-            }
-            let tone = if next() < 0.55 { palette.bright } else { palette.dim };
-            let centre = [inset_x + col_i as f32 * PATTERN_PITCH, inset_y + row_i as f32 * PATTERN_PITCH];
-            shape = shape.line(centre, centre, PATTERN_DOT, LineCap::Round, tone);
-        }
-    }
-    shape
-}
-
-fn pattern_field(topic: &str, rank: usize, dark: bool, surface: PatternSurface) -> El {
-    let seed = topic_seed(topic);
-    let [w, h] = surface.size();
-    memo(format!("nb-pattern-{}-{topic}", surface.key_tag()), (seed, rank, dark), || {
-        let kind = PatternKind::for_topic(topic, rank);
-        let palette = category_duotone(seed, rank, dark);
-        el().size(w, h)
-            .fill(palette.ground)
-            .child(canvas(pattern_dots(seed, kind, palette, [w, h], surface.pad())).size(w, h).absolute(0.0, 0.0))
-            .a11y_hidden()
-    })
-}
-
-fn pattern_tile(topic: &str, rank: usize, dark: bool) -> El {
-    let palette = category_duotone(topic_seed(topic), rank, dark);
-    el().size(TILE, TILE)
-        .radius(8.0)
-        .clip_rounded(8.0)
-        .fill(palette.ground)
-        .border(1.0, palette.border)
-        .child(pattern_field(topic, rank, dark, PatternSurface::Tile))
-        .a11y_hidden()
-}
-
-fn pattern_banner(topic: &str, rank: usize, dark: bool) -> El {
-    let palette = category_duotone(topic_seed(topic), rank, dark);
-    el().key("nb-banner")
-        .w_full()
-        .h(BANNER_H)
-        .radius(12.0)
-        .clip_rounded(12.0)
-        .fill(palette.ground)
-        .border(1.0, palette.border)
-        .child(pattern_field(topic, rank, dark, PatternSurface::Banner))
-        .a11y_hidden()
-}
-
 fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = page.id;
-    let project = page.project_id.and_then(|pid| s.summary(pid)).map(|sum| sum.project.name.clone());
-    let markdown = page.to_markdown(project.as_deref(), s.now);
     let copied = s.is_copied(CopyTarget::NotebookPage(id));
 
     let back_a11y = if page.is_archived() { "Back to Archived".to_string() } else { format!("Back to {}", topic_label(&page.topic)) };
@@ -1136,8 +1039,14 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         .control_size(ControlSize::Regular)
         .help("Copy note as Markdown")
         .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-            tx.copy(markdown.clone());
-            s.mark_copied(CopyTarget::NotebookPage(id));
+            let markdown = s.notebook.page(id).map(|page| {
+                let project = page.project_id.and_then(|pid| s.summary(pid)).map(|sum| sum.project.name.clone());
+                page.to_markdown(project.as_deref(), s.now)
+            });
+            if let Some(markdown) = markdown {
+                tx.copy(markdown);
+                s.mark_copied(CopyTarget::NotebookPage(id));
+            }
         })
         .build(k)
         .key("nb-copy");
@@ -1174,12 +1083,7 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         .on_close(|s: &mut State| s.notebook.action_menu_open = false)
         .item(MenuItem::new(archive_label).on_select(move |s: &mut State| {
             s.notebook.action_menu_open = false;
-            if let Some(pg) = s.notebook.pages.iter_mut().find(|p| p.id == id) {
-                pg.standing = standing;
-            }
-            s.notebook.open = None;
-            s.notebook.sync_tree();
-            s.notebook_send(NotebookOp::SetStanding(id, standing));
+            s.set_page_standing(id, standing, false);
             if standing == Standing::Archived {
                 s.push_toast(
                     "notebook-archived",
@@ -1247,6 +1151,7 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
                     .on_press(move |s: &mut State| {
                         s.notebook_send(NotebookOp::Delete(id));
                         s.notebook.pages.retain(|p| p.id != id);
+                        s.notebook.rebuild_derived();
                         s.notebook.delete_confirm = None;
                         s.notebook.open = None;
                         s.notebook.sync_tree();
@@ -1287,13 +1192,16 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         row().key("nb-meta").w_full().mt(12.0).gap(8.0).center_y().child(topic_pill).child(text(revised).font(style::META).color(p.text_3));
     doc = doc.child(meta);
 
-    doc = doc.child(render_article_markdown(&page.body, Some(id), p, k).mt(28.0));
+    doc = doc.child(
+        memo(format!("nb-body-{id}"), (page.revision, page.updated_at, p.dark), || render_article_markdown(&page.body, Some(id), p, k))
+            .mt(28.0),
+    );
 
-    let backlinks = linked_from(&s.notebook, id);
+    let backlinks = s.notebook.backlinks(id);
     if !backlinks.is_empty() {
         doc = doc.child(Divider::horizontal().build(k).mt(36.0)).child(page_list("Linked from", "nb-backlink", &backlinks, p, k));
     }
-    let related: Vec<&Page> = related_pages(&s.notebook, page).into_iter().filter(|r| !backlinks.iter().any(|b| b.id == r.id)).collect();
+    let related: Vec<&Page> = s.notebook.related(id).into_iter().filter(|r| !backlinks.iter().any(|b| b.id == r.id)).collect();
     if !related.is_empty() {
         if backlinks.is_empty() {
             doc = doc.child(Divider::horizontal().build(k).mt(36.0));
@@ -1327,7 +1235,7 @@ fn ask_curator_card(s: &State, question: &str, agent: feeder_core::gardener::Bac
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text("Ask Curator").font(style::NAME).color(p.text)).child(
             text(format!("“{question}” · answers from your notes with {}", agent.label())).font(style::META).color(p.text_2).truncate(),
         ))
-        .child(icon(&crate::gardener::SEND_ICON, 14.0).color(p.text_3).a11y_hidden())
+        .child(icon(&crate::curator_chat::SEND_ICON, 14.0).color(p.text_3).a11y_hidden())
 }
 
 fn page_list(title: &str, key: &str, pages: &[&Page], p: &Palette, k: &Kit) -> El {
@@ -1355,303 +1263,110 @@ fn page_list(title: &str, key: &str, pages: &[&Page], p: &Palette, k: &Kit) -> E
     list
 }
 
-fn links_to(body: &str, id: i64) -> bool {
-    [format!("feeder://notebook/{id}"), format!("feeder://library/{id}")]
-        .into_iter()
-        .any(|target| body.match_indices(&target).any(|(at, _)| !body[at + target.len()..].starts_with(|c: char| c.is_ascii_digit())))
-}
-
-fn linked_from(nb: &Notebook, id: i64) -> Vec<&Page> {
-    let mut pages: Vec<&Page> = nb.current().filter(|p| p.id != id && links_to(&p.body, id)).collect();
-    pages.sort_by_key(|p| std::cmp::Reverse(p.updated_at));
-    pages
-}
-
-fn related_pages<'a>(nb: &'a Notebook, page: &Page) -> Vec<&'a Page> {
-    let mut scored: Vec<(usize, &Page)> = nb
-        .current()
-        .filter(|p| p.id != page.id)
-        .map(|p| {
-            let linked = usize::from(links_to(&page.body, p.id) || links_to(&p.body, page.id));
-            let shared_tags = p.tags.iter().filter(|t| page.tags.contains(t)).count();
-            let same_topic = usize::from(p.topic == page.topic);
-            (linked * 10 + shared_tags * 3 + same_topic, p)
-        })
-        .filter(|(sc, _)| *sc > 0)
-        .collect();
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.helped.cmp(&a.1.helped)).then(b.1.updated_at.cmp(&a.1.updated_at)));
-    scored.into_iter().take(3).map(|(_, p)| p).collect()
-}
-
-static CALLOUT_NOTE_ICON: Icon = Icon {
-    name: "nb-callout-note",
-    view: 16.0,
-    body: r#"<circle cx="8" cy="8" r="5.75" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8 7.5V10.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="8" cy="5.35" r="0.75" fill="currentColor"/>"#,
-};
-
-static CALLOUT_TIP_ICON: Icon = Icon {
-    name: "nb-callout-tip",
-    view: 16.0,
-    body: r#"<path d="M6.25 11.75H9.75M6.75 13.75H9.25M5.5 9.25C4.55 8.45 4 7.3 4 6A4 4 0 1 1 12 6C12 7.3 11.45 8.45 10.5 9.25C10.05 9.65 9.75 10.2 9.75 10.85V11.25H6.25V10.85C6.25 10.2 5.95 9.65 5.5 9.25Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-static CALLOUT_WARN_ICON: Icon = Icon {
-    name: "nb-callout-warn",
-    view: 16.0,
-    body: r#"<path d="M8 2.6L13.7 12.6C14 13.1 13.65 13.75 13.05 13.75H2.95C2.35 13.75 2 13.1 2.3 12.6L8 2.6Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.4V9.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="8" cy="11.45" r="0.7" fill="currentColor"/>"#,
-};
-
-static CALLOUT_IMPORTANT_ICON: Icon = Icon {
-    name: "nb-callout-important",
-    view: 16.0,
-    body: r#"<path d="M4.5 2.75H11.5C11.9 2.75 12.25 3.1 12.25 3.5V13.4L8 10.85L3.75 13.4V3.5C3.75 3.1 4.1 2.75 4.5 2.75Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
-};
-
-static CALLOUT_CAUTION_ICON: Icon = Icon {
-    name: "nb-callout-caution",
-    view: 16.0,
-    body: r#"<path d="M5.75 2.5H10.25L13.5 5.75V10.25L10.25 13.5H5.75L2.5 10.25V5.75L5.75 2.5Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 5.5V8.7" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="8" cy="10.85" r="0.7" fill="currentColor"/>"#,
-};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CalloutKind {
-    Note,
-    Tip,
-    Warning,
-    Important,
-    Caution,
-}
-
-impl CalloutKind {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw.to_ascii_lowercase().as_str() {
-            "note" | "info" => Some(Self::Note),
-            "tip" | "hint" | "takeaway" => Some(Self::Tip),
-            "warning" | "warn" => Some(Self::Warning),
-            "important" => Some(Self::Important),
-            "caution" | "danger" | "bug" => Some(Self::Caution),
-            _ => None,
+fn link_index(pages: &[Page]) -> (HashMap<i64, Vec<i64>>, HashMap<i64, Vec<i64>>) {
+    let current: Vec<usize> = pages.iter().enumerate().filter(|(_, p)| !p.is_archived()).map(|(i, _)| i).collect();
+    let positions: HashMap<i64, usize> = pages.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+    let mut outbound: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut inbound: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut by_topic: HashMap<&str, Vec<usize>> = HashMap::new();
+    let mut by_tag: HashMap<&str, Vec<usize>> = HashMap::new();
+    for &i in &current {
+        let page = &pages[i];
+        by_topic.entry(page.topic.as_str()).or_default().push(i);
+        for tag in &page.tags {
+            by_tag.entry(tag.as_str()).or_default().push(i);
         }
     }
-
-    fn default_title(self) -> &'static str {
-        match self {
-            Self::Note => "Note",
-            Self::Tip => "Tip",
-            Self::Warning => "Warning",
-            Self::Important => "Important",
-            Self::Caution => "Caution",
-        }
-    }
-
-    fn icon(self) -> &'static Icon {
-        match self {
-            Self::Note => &CALLOUT_NOTE_ICON,
-            Self::Tip => &CALLOUT_TIP_ICON,
-            Self::Warning => &CALLOUT_WARN_ICON,
-            Self::Important => &CALLOUT_IMPORTANT_ICON,
-            Self::Caution => &CALLOUT_CAUTION_ICON,
-        }
-    }
-
-    fn icon_color(self, p: &Palette) -> Color {
-        match self {
-            Self::Note => p.text_2,
-            Self::Tip => {
-                if p.dark {
-                    oklch(0.73, 0.085, 155.0)
-                } else {
-                    oklch(0.49, 0.095, 155.0)
-                }
+    for (i, page) in pages.iter().enumerate() {
+        for id in linked_ids(&page.body) {
+            let Some(&j) = positions.get(&id) else { continue };
+            if j == i {
+                continue;
             }
-            Self::Warning => {
-                if p.dark {
-                    oklch(0.76, 0.10, 68.0)
-                } else {
-                    oklch(0.54, 0.11, 64.0)
-                }
-            }
-            Self::Important => {
-                if p.dark {
-                    oklch(0.74, 0.09, 255.0)
-                } else {
-                    oklch(0.50, 0.10, 255.0)
-                }
-            }
-            Self::Caution => {
-                if p.dark {
-                    oklch(0.73, 0.11, 26.0)
-                } else {
-                    oklch(0.52, 0.12, 26.0)
-                }
+            push_once(outbound.entry(i).or_default(), j);
+            if !page.is_archived() {
+                push_once(inbound.entry(j).or_default(), i);
             }
         }
     }
-}
 
-#[derive(Debug, PartialEq, Eq)]
-enum ArticleChunk {
-    Markdown { text: String, task_offset: usize },
-    Callout { kind: CalloutKind, title: String, body: String, task_offset: usize },
-}
-
-fn parse_callout_header(line: &str) -> Option<(CalloutKind, String)> {
-    let rest = line.trim_start().strip_prefix('>')?.trim_start();
-    let after_open = rest.strip_prefix("[!")?;
-    let end = after_open.find(']')?;
-    let tag = &after_open[..end];
-    let kind = CalloutKind::parse(tag)?;
-    let custom = after_open[end + 1..].trim();
-    let title = if custom.is_empty() { kind.default_title().to_string() } else { custom.to_string() };
-    Some((kind, title))
-}
-
-fn parse_fence_line(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let ch = trimmed.bytes().next()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
+    let mut backlinks: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (target, sources) in &inbound {
+        let mut ordered = sources.clone();
+        ordered.sort_by_key(|&i| std::cmp::Reverse(pages[i].updated_at));
+        backlinks.insert(pages[*target].id, ordered.into_iter().map(|i| pages[i].id).collect());
     }
-    let count = trimmed.bytes().take_while(|&b| b == ch).count();
-    (count >= 3).then_some((ch as char, count))
-}
 
-fn split_article_chunks(src: &str) -> Vec<ArticleChunk> {
-    let lines: Vec<&str> = src.lines().collect();
-    let mut chunks = Vec::new();
-    let mut buf: Vec<&str> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
-    let mut task_offset = 0usize;
-    let mut i = 0;
-
-    let flush_md = |buf: &mut Vec<&str>, chunks: &mut Vec<ArticleChunk>, task_offset: &mut usize| {
-        while buf.first().is_some_and(|l| l.trim().is_empty()) {
-            buf.remove(0);
+    let mut related: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (i, page) in pages.iter().enumerate() {
+        let mut candidates: Vec<usize> = Vec::new();
+        for j in by_topic.get(page.topic.as_str()).into_iter().flatten() {
+            push_once(&mut candidates, *j);
         }
-        while buf.last().is_some_and(|l| l.trim().is_empty()) {
-            buf.pop();
-        }
-        if buf.is_empty() {
-            return;
-        }
-        let text = buf.join("\n");
-        buf.clear();
-        let n = count_markdown_tasks(&text);
-        chunks.push(ArticleChunk::Markdown { text, task_offset: *task_offset });
-        *task_offset += n;
-    };
-
-    while i < lines.len() {
-        let line = lines[i];
-        if let Some((ch, count)) = parse_fence_line(line) {
-            match fence {
-                None => fence = Some((ch, count)),
-                Some((open_ch, open_count)) if open_ch == ch && count >= open_count => fence = None,
-                _ => {}
+        for tag in &page.tags {
+            for j in by_tag.get(tag.as_str()).into_iter().flatten() {
+                push_once(&mut candidates, *j);
             }
-            buf.push(line);
-            i += 1;
-            continue;
         }
-        if fence.is_none()
-            && let Some((kind, title)) = parse_callout_header(line)
-        {
-            flush_md(&mut buf, &mut chunks, &mut task_offset);
-            let mut body_lines = Vec::new();
-            i += 1;
-            while i < lines.len() {
-                if let Some(after) = lines[i].trim_start().strip_prefix('>') {
-                    body_lines.push(after.strip_prefix(' ').unwrap_or(after));
-                    i += 1;
-                } else {
-                    break;
-                }
+        for j in outbound.get(&i).into_iter().flatten().chain(inbound.get(&i).into_iter().flatten()) {
+            if !pages[*j].is_archived() {
+                push_once(&mut candidates, *j);
             }
-            let body = body_lines.join("\n").trim().to_string();
-            let n = count_markdown_tasks(&body);
-            chunks.push(ArticleChunk::Callout { kind, title, body, task_offset });
-            task_offset += n;
-            continue;
         }
-        buf.push(line);
-        i += 1;
-    }
-    flush_md(&mut buf, &mut chunks, &mut task_offset);
-    chunks
-}
-
-const LIVE_WORD_FADE: f32 = 0.22;
-
-fn handle_markdown_link(s: &mut State, url: &str, tx: &mut Tx) {
-    if !s.open_feeder_url(url) {
-        let _ = tx.open_url(url);
-    }
-}
-
-pub(crate) fn render_live_markdown(src: &str, reduced_motion: bool, p: &Palette, k: &Kit) -> El {
-    let md_style = feed::markdown_style(p, k).body_font(style::PROSE);
-    Markdown::new(src.to_string())
-        .selectable(true)
-        .streaming(true)
-        .reveal(if reduced_motion { 0.0 } else { LIVE_WORD_FADE })
-        .tasks_read_only()
-        .on_link_tx(handle_markdown_link)
-        .render(&md_style)
-}
-
-pub(crate) fn render_article_markdown(src: &str, page_id: Option<i64>, p: &Palette, k: &Kit) -> El {
-    let md_style = feed::markdown_style(p, k).body_font(style::PROSE);
-    let article_markdown = |text: String| Markdown::new(text).selectable(true).on_link_tx(handle_markdown_link);
-    let chunks = split_article_chunks(src);
-    if chunks.is_empty() {
-        return el().w_full();
-    }
-    let mut stack = col().w_full().gap(14.0);
-    for (idx, chunk) in chunks.into_iter().enumerate() {
-        match chunk {
-            ArticleChunk::Markdown { text, task_offset } => {
-                let mut md = article_markdown(text);
-                if let Some(pid) = page_id {
-                    md = md.on_task(move |s: &mut State, _key, local_idx, checked| {
-                        s.notebook_toggle_task(pid, task_offset + local_idx, checked);
-                    });
-                } else {
-                    md = md.tasks_read_only();
-                }
-                stack = stack.child(md.render(&md_style).key(format!("nb-md-{idx}")));
-            }
-            ArticleChunk::Callout { kind, title, body, task_offset } => {
-                let glyph = el().pt(2.0).child(icon(kind.icon(), 15.0).color(kind.icon_color(p)));
-                let mut inner = col().grow(1.0).min_w(0.0).gap(4.0).child(text(title).font(style::NAME).color(p.text));
-                if !body.is_empty() {
-                    let mut md = article_markdown(body);
-                    if let Some(pid) = page_id {
-                        md = md.on_task(move |s: &mut State, _key, local_idx, checked| {
-                            s.notebook_toggle_task(pid, task_offset + local_idx, checked);
-                        });
-                    } else {
-                        md = md.tasks_read_only();
-                    }
-                    inner = inner.child(md.render(&md_style));
-                }
-                stack = stack.child(
-                    row()
-                        .key(format!("nb-callout-{idx}"))
-                        .w_full()
-                        .px(14.0)
-                        .py(12.0)
-                        .gap(10.0)
-                        .radius(10.0)
-                        .fill(k.c.layer_01)
-                        .border(1.0, k.c.border_muted)
-                        .items_start()
-                        .child(glyph)
-                        .child(inner),
+        let mut scored: Vec<(usize, usize)> = candidates
+            .into_iter()
+            .filter(|&j| j != i)
+            .filter_map(|j| {
+                let linked = usize::from(
+                    outbound.get(&i).is_some_and(|ids| ids.contains(&j)) || inbound.get(&i).is_some_and(|ids| ids.contains(&j)),
                 );
-            }
+                let shared_tags = pages[j].tags.iter().filter(|t| page.tags.contains(t)).count();
+                let same_topic = usize::from(pages[j].topic == page.topic);
+                let score = linked * 10 + shared_tags * 3 + same_topic;
+                (score > 0).then_some((score, j))
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(pages[b.1].helped.cmp(&pages[a.1].helped))
+                .then(pages[b.1].updated_at.cmp(&pages[a.1].updated_at))
+                .then(a.1.cmp(&b.1))
+        });
+        let ids: Vec<i64> = scored.into_iter().take(3).map(|(_, j)| pages[j].id).collect();
+        if !ids.is_empty() {
+            related.insert(page.id, ids);
         }
     }
-    stack
+    (backlinks, related)
+}
+
+fn push_once(items: &mut Vec<usize>, item: usize) {
+    if !items.contains(&item) {
+        items.push(item);
+    }
+}
+
+fn linked_ids(body: &str) -> Vec<i64> {
+    const PREFIX: &str = "feeder://";
+    let mut ids = Vec::new();
+    for (at, _) in body.match_indices(PREFIX) {
+        let rest = &body[at + PREFIX.len()..];
+        let Some(rest) = ["notebook/", "library/"].iter().find_map(|p| rest.strip_prefix(*p)) else { continue };
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0
+            && let Ok(id) = rest[..digits].parse::<i64>()
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+#[cfg(test)]
+fn links_to(body: &str, id: i64) -> bool {
+    linked_ids(body).contains(&id)
 }
 
 #[derive(Clone, Copy)]
@@ -1699,9 +1414,9 @@ fn editor_view(nb: &Notebook, ed: &Editor, p: &Palette, k: &Kit, layer: &mut Vec
     for spec in CANONICAL_TOPICS {
         topic_options.push((spec.label.to_string(), TopicChoice::Selected(spec.slug.to_string())));
     }
-    for ts in topic_counts(&nb.pages) {
+    for ts in nb.topics() {
         if !CANONICAL_TOPICS.iter().any(|c| c.slug == ts.topic) {
-            topic_options.push((ts.label, TopicChoice::Selected(ts.topic)));
+            topic_options.push((ts.label.clone(), TopicChoice::Selected(ts.topic.clone())));
         }
     }
     if let TopicChoice::Selected(slug) = &ed.topic_choice
@@ -1712,11 +1427,8 @@ fn editor_view(nb: &Notebook, ed: &Editor, p: &Palette, k: &Kit, layer: &mut Vec
     topic_options.push(("New Category…".to_string(), TopicChoice::Custom));
 
     let option_labels: Vec<String> = topic_options.iter().map(|(l, _)| l.clone()).collect();
-    let current_topic_label = topic_options
-        .iter()
-        .find(|(_, choice)| *choice == ed.topic_choice)
-        .map(|(l, _)| l.clone())
-        .unwrap_or_else(|| "New Category…".to_string());
+    let current_topic_label =
+        topic_options.iter().find(|(_, choice)| *choice == ed.topic_choice).map_or_else(|| "New Category…".to_string(), |(l, _)| l.clone());
 
     let map_opts = topic_options.clone();
     let topic_select = Select::new("nb-ed-topic", &option_labels)
@@ -2052,15 +1764,6 @@ fn smart_enter_edit(edit: &mut TextEdit) {
     edit.insert("\n");
 }
 
-fn parse_ordered_prefix(rest: &str) -> Option<(usize, usize)> {
-    let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len == 0 || !rest[digits_len..].starts_with(". ") {
-        return None;
-    }
-    let n: usize = rest[..digits_len].parse().ok()?;
-    Some((digits_len + 2, n + 1))
-}
-
 fn indent_current_line(edit: &mut TextEdit, indent: bool) {
     let (start, _) = edit.range();
     let line_idx = edit.line_of_byte(start);
@@ -2193,193 +1896,6 @@ fn apply_md_action(edit: &mut TextEdit, action: MdAction) {
     }
 }
 
-fn markdown_decorations(src: &str, p: &Palette, k: &Kit) -> Vec<Span> {
-    let mut spans = Vec::new();
-    let syntax_theme = SyntaxTheme::from_kit(k);
-    let syntax_dim = p.text_3.alpha(0.75);
-    let code_bg = k.c.layer_02;
-
-    let mut offset = 0usize;
-    let mut in_fence = false;
-    let mut fence_lang: Option<String> = None;
-    let mut fence_body_start = 0usize;
-
-    for raw_line in src.split_inclusive('\n') {
-        let line = raw_line.strip_suffix('\n').unwrap_or(raw_line);
-        let line_start = offset;
-        let line_end = line_start + line.len();
-        offset += raw_line.len();
-
-        let trimmed = line.trim_start();
-        if let Some(after_ticks) = trimmed.strip_prefix("```") {
-            if line_start < line_end {
-                spans.push(Span::new(line_start, line_end).mono().color(syntax_dim));
-            }
-            if !in_fence {
-                in_fence = true;
-                let lang = after_ticks.split_whitespace().next().unwrap_or("");
-                fence_lang = (!lang.is_empty()).then(|| lang.to_string());
-                fence_body_start = offset;
-            } else {
-                if fence_body_start < line_start {
-                    let code_slice = &src[fence_body_start..line_start];
-                    spans.push(Span::new(fence_body_start, line_start).mono().size(style::CONTROL.size));
-                    let hl = syntax::highlight(fence_lang.as_deref(), code_slice);
-                    spans.extend(syntax_theme.spans(&hl, fence_body_start));
-                }
-                in_fence = false;
-                fence_lang = None;
-            }
-            continue;
-        }
-
-        if in_fence {
-            continue;
-        }
-
-        if line.is_empty() {
-            continue;
-        }
-
-        if matches!(trimmed, "---" | "***" | "___") {
-            spans.push(Span::new(line_start, line_end).color(syntax_dim));
-            continue;
-        }
-
-        let hashes = line.bytes().take_while(|&b| b == b'#').count();
-        if (1..=4).contains(&hashes) && line[hashes..].starts_with(' ') {
-            let size = match hashes {
-                1 => style::DISPLAY.size,
-                2 => style::TITLE.size,
-                _ => style::BODY.size,
-            };
-            spans.push(Span::new(line_start, line_start + hashes + 1).size(size).color(syntax_dim));
-            if line_start + hashes + 1 < line_end {
-                spans.push(Span::new(line_start + hashes + 1, line_end).size(size).weight(style::MEDIUM).color(p.text));
-            }
-            continue;
-        }
-
-        if parse_callout_header(line).is_some() {
-            let tag_end = line.find(']').map(|idx| line_start + idx + 1).unwrap_or(line_end);
-            spans.push(Span::new(line_start, tag_end).mono().color(syntax_dim));
-            if tag_end < line_end {
-                spans.push(Span::new(tag_end, line_end).weight(style::MEDIUM).color(p.text));
-            }
-            continue;
-        }
-
-        let indent = line.len() - trimmed.len();
-        let mut content_offset = line_start + indent;
-        if let Some(after_q) = trimmed.strip_prefix('>') {
-            let marker_end = content_offset + 1 + usize::from(after_q.starts_with(' '));
-            spans.push(Span::new(content_offset, marker_end).color(syntax_dim));
-            if marker_end < line_end {
-                spans.push(Span::new(marker_end, line_end).color(p.text_2));
-                decorate_inline(&src[marker_end..line_end], marker_end, p, syntax_dim, code_bg, &mut spans);
-            }
-            continue;
-        }
-
-        if trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
-            let done = trimmed.as_bytes()[3] != b' ';
-            let marker_end = content_offset + 6;
-            spans.push(Span::new(content_offset, marker_end).mono().color(if done { CalloutKind::Tip.icon_color(p) } else { syntax_dim }));
-            if done && marker_end < line_end {
-                spans.push(Span::new(marker_end, line_end).color(p.text_3));
-            }
-            content_offset = marker_end;
-        } else if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
-            let marker_end = content_offset + 2;
-            spans.push(Span::new(content_offset, marker_end).color(syntax_dim));
-            content_offset = marker_end;
-        } else if let Some((plen, _)) = parse_ordered_prefix(trimmed) {
-            let marker_end = content_offset + plen;
-            spans.push(Span::new(content_offset, marker_end).color(syntax_dim));
-            content_offset = marker_end;
-        }
-
-        if content_offset < line_end {
-            decorate_inline(&src[content_offset..line_end], content_offset, p, syntax_dim, code_bg, &mut spans);
-        }
-    }
-
-    if in_fence && fence_body_start < src.len() {
-        let code_slice = &src[fence_body_start..];
-        spans.push(Span::new(fence_body_start, src.len()).mono().size(style::CONTROL.size));
-        let hl = syntax::highlight(fence_lang.as_deref(), code_slice);
-        spans.extend(syntax_theme.spans(&hl, fence_body_start));
-    }
-
-    spans
-}
-
-fn decorate_inline(text: &str, base: usize, p: &Palette, dim: Color, code_bg: Color, out: &mut Vec<Span>) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        if bytes[i] == b'`'
-            && let Some(rel) = text[i + 1..].find('`')
-            && rel > 0
-        {
-            let close = i + 1 + rel;
-            out.push(Span::new(base + i, base + i + 1).mono().color(dim));
-            out.push(Span::new(base + i + 1, base + close).mono().size(style::CONTROL.size).bg(code_bg, 2.5));
-            out.push(Span::new(base + close, base + close + 1).mono().color(dim));
-            i = close + 1;
-            continue;
-        }
-
-        if i + 3 < len
-            && bytes[i] == b'*'
-            && bytes[i + 1] == b'*'
-            && let Some(rel) = text[i + 2..].find("**")
-            && rel > 0
-        {
-            let close = i + 2 + rel;
-            out.push(Span::new(base + i, base + i + 2).color(dim));
-            out.push(Span::new(base + i + 2, base + close).bold());
-            out.push(Span::new(base + close, base + close + 2).color(dim));
-            i = close + 2;
-            continue;
-        }
-
-        if i + 2 < len
-            && bytes[i] == b'*'
-            && bytes[i + 1] != b'*'
-            && bytes[i + 1] != b' '
-            && let Some(rel) = text[i + 1..].find('*')
-            && rel > 0
-        {
-            let close = i + 1 + rel;
-            out.push(Span::new(base + i, base + i + 1).color(dim));
-            out.push(Span::new(base + i + 1, base + close).italic());
-            out.push(Span::new(base + close, base + close + 1).color(dim));
-            i = close + 1;
-            continue;
-        }
-
-        if bytes[i] == b'['
-            && let Some(mid_rel) = text[i + 1..].find("](")
-            && let Some(end_rel) = text[i + 1 + mid_rel + 2..].find(')')
-        {
-            let mid = i + 1 + mid_rel;
-            let end = mid + 2 + end_rel;
-            out.push(Span::new(base + i, base + i + 1).color(dim));
-            if i + 1 < mid {
-                out.push(Span::new(base + i + 1, base + mid).color(p.text).underline(p.text_3));
-            }
-            out.push(Span::new(base + mid, base + end + 1).color(dim));
-            i = end + 1;
-            continue;
-        }
-
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
-    }
-}
-
 fn empty_notebook(s: &State, p: &Palette, k: &Kit) -> El {
     let primary = Button::new("Write a Note")
         .icon(&PLUS_ICON)
@@ -2393,10 +1909,10 @@ fn empty_notebook(s: &State, p: &Palette, k: &Kit) -> El {
         Button::new("Connect Your Tools")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
-            .on_press_tx(chrome::open_agent_setup)
+            .on_press_tx(crate::widgets::open_agent_setup)
             .build(k)
             .key("nb-empty-connect")
-    } else if crate::gardener::selected_backend(s).is_none() {
+    } else if crate::curator_settings::selected(s).is_none() {
         Button::new("Set Up Curator")
             .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Regular)
@@ -2433,6 +1949,8 @@ fn empty_notebook(s: &State, p: &Palette, k: &Kit) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notebook::markdown::{ArticleChunk, CalloutKind, split_article_chunks};
+    use crate::notebook::patterns::{PatternKind, PatternSurface, category_duotone, pattern_grid_dims, topic_slot};
 
     fn page(id: i64, kind: Kind, topic: &str, title: &str, tags: &[&str], standing: Standing) -> Page {
         Page {
@@ -2471,6 +1989,53 @@ mod tests {
         assert!(links_to(body, 3));
         assert!(!links_to(body, 1), "12 doesn't count as a link to 1");
         assert!(!links_to("no links here", 12));
+    }
+
+    #[test]
+    fn visible_is_cached_and_invalidated_by_query_or_pages() {
+        let mut nb = notebook();
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [3, 2, 4]);
+        let revision = nb.derived.pages_revision;
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [3, 2, 4]);
+        assert_eq!(nb.derived.pages_revision, revision, "reading visible does not rebuild the pages revision");
+
+        nb.query = TextEdit::new("sqlite");
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        nb.query = TextEdit::new("");
+        nb.shelf = Shelf::Topic("rust".into());
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [3]);
+        nb.shelf = Shelf::Archived;
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [1]);
+
+        nb.shelf = Shelf::All;
+        nb.pages.push(page(5, Kind::Note, "rust", "Rust async cancellation", &["rust"], Standing::Current));
+        nb.set_pages(nb.pages.clone());
+        assert!(nb.derived.pages_revision > revision);
+        assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [3, 2, 4, 5]);
+    }
+
+    #[test]
+    fn backlinks_and_related_are_built_once_per_pages_revision() {
+        let mut nb = notebook();
+        assert!(nb.backlinks(3).is_empty());
+        assert!(nb.related(3).is_empty());
+
+        nb.pages.iter_mut().find(|p| p.id == 2).unwrap().body = "The layout fix is feeder://library/3.".into();
+        nb.set_pages(nb.pages.clone());
+        assert_eq!(nb.backlinks(3).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(nb.related(3).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(nb.related(2).iter().map(|p| p.id).collect::<Vec<_>>(), [3]);
+        assert_eq!(nb.related(2).iter().map(|p| p.id).collect::<Vec<_>>(), [3], "a second read matches the cached order");
+
+        let before = nb.derived.pages_revision;
+        assert_eq!(nb.related(3).iter().map(|p| p.id).collect::<Vec<_>>(), [2]);
+        assert_eq!(nb.derived.pages_revision, before, "reading related does not rebuild the pages revision");
+
+        nb.pages.iter_mut().find(|p| p.id == 2).unwrap().body = "The link is gone now.".into();
+        nb.set_pages(nb.pages.clone());
+        assert!(nb.backlinks(3).is_empty());
+        assert!(nb.related(3).is_empty());
+        assert!(nb.related(2).is_empty());
     }
 
     #[test]
@@ -2604,6 +2169,22 @@ mod tests {
             assert!(s <= e && e <= src.len(), "out of bounds span {s}..{e}");
             assert!(src.is_char_boundary(s) && src.is_char_boundary(e), "non-char-boundary span {s}..{e}");
         }
+    }
+
+    #[test]
+    fn set_page_standing_archives_restores_and_moves_the_open_page() {
+        let mut s = State::new();
+        s.notebook.set_pages(vec![
+            page(1, Kind::Note, "rust", "One", &["rust"], Standing::Current),
+            page(2, Kind::Note, "rust", "Two", &["rust"], Standing::Current),
+        ]);
+        s.notebook.open = Some(2);
+        s.set_page_standing(1, Standing::Archived, false);
+        assert_eq!(s.notebook.page(1).unwrap().standing, Standing::Archived);
+        assert_eq!(s.notebook.open, None);
+        s.set_page_standing(1, Standing::Current, true);
+        assert_eq!(s.notebook.page(1).unwrap().standing, Standing::Current);
+        assert_eq!(s.notebook.open, Some(1));
     }
 
     #[test]

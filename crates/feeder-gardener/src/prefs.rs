@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,8 +8,9 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{Backend, profile};
-use crate::{Error, Result};
+use crate::profile;
+use feeder_core::gardener::Backend;
+use feeder_core::{Error, Result};
 
 const FILE: &str = "curator.json";
 pub const NICKNAME_CHARS: usize = 32;
@@ -89,25 +89,17 @@ pub struct ModelInfo {
 
 impl Prefs {
     pub fn load(dir: &Path) -> Prefs {
-        std::fs::read_to_string(dir.join(FILE)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let path = dir.join(FILE);
+        let Ok(text) = std::fs::read_to_string(&path) else { return Prefs::default() };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&path, dir.join(format!("{FILE}.bad")));
+            Prefs::default()
+        })
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
-        std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!("{FILE}.tmp-{}-{:08x}", std::process::id(), fastrand::u32(..)));
         let data = serde_json::to_string_pretty(self).expect("curator prefs serialize");
-        let written = (|| -> io::Result<()> {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp)?;
-            file.write_all(data.as_bytes())?;
-            file.sync_all()
-        })();
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error);
-        }
-        std::fs::rename(&tmp, dir.join(FILE)).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        feeder_core::atomic::replace_private(&dir.join(FILE), data.as_bytes())
     }
 
     pub fn get(&self, backend: Backend) -> Provider {
@@ -165,48 +157,46 @@ pub fn effort_label(effort: &str) -> String {
         "minimal" => "Minimal".into(),
         other => {
             let mut chars = other.chars();
-            chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
+            chars.next().map_or_default(|c| c.to_uppercase().chain(chars).collect())
         }
     }
 }
 
-impl Backend {
-    pub fn models(self, data: &Path) -> Result<Vec<ModelInfo>> {
-        match self {
-            Backend::ClaudeCode => {
-                let efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"].map(String::from).to_vec();
-                Ok([("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("fable", "Fable")]
-                    .into_iter()
-                    .map(|(id, label)| ModelInfo { id: id.into(), label: label.into(), efforts: efforts.clone() })
-                    .collect())
-            }
-            Backend::Codex => codex_models(data),
-            Backend::OpenCode => {
-                Ok(parse_opencode_with_cache(&self.list(data, &["models", "--standalone"])?, opencode_models_cache().as_ref()))
-            }
-            Backend::Antigravity => Ok(parse_antigravity(&self.list(data, &["models"])?)),
+pub fn models(backend: Backend, data: &Path) -> Result<Vec<ModelInfo>> {
+    match backend {
+        Backend::ClaudeCode => {
+            let efforts: Vec<String> = ["low", "medium", "high", "xhigh", "max"].map(String::from).to_vec();
+            Ok([("opus", "Opus"), ("sonnet", "Sonnet"), ("haiku", "Haiku"), ("fable", "Fable")]
+                .into_iter()
+                .map(|(id, label)| ModelInfo { id: id.into(), label: label.into(), efforts: efforts.clone() })
+                .collect())
         }
+        Backend::Codex => codex_models(data),
+        Backend::OpenCode => {
+            Ok(parse_opencode_with_cache(&list(backend, data, &["models", "--standalone"])?, opencode_models_cache().as_ref()))
+        }
+        Backend::Antigravity => Ok(parse_antigravity(&list(backend, data, &["models"])?)),
     }
+}
 
-    fn list(self, data: &Path, args: &[&str]) -> Result<String> {
-        let bin = self.binary().ok_or_else(|| Error::NotFound(format!("{} isn't installed", self.label())))?;
-        let mut cmd = profile::command(self, &bin, data)?;
-        cmd.args(args);
-        if self == Self::Antigravity {
-            profile::add_antigravity_gemini_dir(&mut cmd, data)?;
-        }
-        let (status, text) = read_command_stdout(&mut cmd, LIST_TIMEOUT).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
-                Error::Invalid(format!("{} took too long to list its models", self.label()))
-            } else {
-                Error::Io(e)
-            }
-        })?;
-        if !status.success() {
-            return Err(Error::Invalid(format!("{} couldn't list its models. Is it signed in?", self.label())));
-        }
-        Ok(text)
+fn list(backend: Backend, data: &Path, args: &[&str]) -> Result<String> {
+    let bin = backend.binary().ok_or_else(|| Error::NotFound(format!("{} isn't installed", backend.label())))?;
+    let mut cmd = profile::command(backend, &bin, data)?;
+    cmd.args(args);
+    if backend == Backend::Antigravity {
+        profile::add_antigravity_gemini_dir(&mut cmd, data)?;
     }
+    let (status, text) = read_command_stdout(&mut cmd, LIST_TIMEOUT).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            Error::Invalid(format!("{} took too long to list its models", backend.label()))
+        } else {
+            Error::Io(e)
+        }
+    })?;
+    if !status.success() {
+        return Err(Error::Invalid(format!("{} couldn't list its models. Is it signed in?", backend.label())));
+    }
+    Ok(text)
 }
 
 fn read_command_stdout(cmd: &mut Command, timeout: Duration) -> io::Result<(std::process::ExitStatus, String)> {
@@ -223,14 +213,14 @@ fn read_command_stdout(cmd: &mut Command, timeout: Duration) -> io::Result<(std:
         });
         let start = Instant::now();
         let exited = loop {
-            match crate::process::has_exited(child.id()) {
+            match feeder_core::process::has_exited(child.id()) {
                 Ok(true) => break Ok(()),
                 Ok(false) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
                 Ok(false) => break Err(io::Error::new(io::ErrorKind::TimedOut, "model list timed out")),
                 Err(error) => break Err(error),
             }
         };
-        let status = crate::process::terminate_group(&mut child);
+        let status = feeder_core::process::terminate_group(&mut child);
         let text = reader.join().unwrap_or_default();
         exited?;
         Ok((status?, text))

@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Backend, profile};
+use crate::profile;
+use feeder_core::gardener::Backend;
 
 const CODEX_ACCOUNT_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -30,42 +31,40 @@ impl AccountStatus {
     }
 }
 
-impl Backend {
-    pub fn account_status(self, data_dir: &Path) -> AccountStatus {
-        let Some(bin) = self.binary() else { return AccountStatus::from_status(ConnectionStatus::NotInstalled) };
-        let Ok(mut cmd) = profile::command(self, &bin, data_dir) else { return AccountStatus::from_status(ConnectionStatus::Unknown) };
-        let args: &[&str] = match self {
-            Self::ClaudeCode => &["auth", "status", "--json"],
-            Self::Codex => &["login", "status"],
-            Self::OpenCode => &["auth", "list", "--format", "json", "--standalone"],
-            Self::Antigravity => &["models"],
-        };
-        cmd.args(args);
-        if self == Self::Antigravity && profile::add_antigravity_gemini_dir(&mut cmd, data_dir).is_err() {
-            return AccountStatus::from_status(ConnectionStatus::Unknown);
-        }
-        let Ok((status, stdout, stderr)) = read_output(&mut cmd, Duration::from_secs(5)) else {
-            return AccountStatus::from_status(ConnectionStatus::Unknown);
-        };
-        let conn = classify(self, status.code(), &stdout, &stderr);
-        let label = if conn == ConnectionStatus::Connected {
-            match self {
-                Self::ClaudeCode => claude_account_label(&stdout),
-                Self::OpenCode => opencode_account_label(&stdout),
-                Self::Codex => codex_account_label(&bin, data_dir),
-                Self::Antigravity => None,
-            }
-        } else {
-            None
-        };
-        AccountStatus { status: conn, label }
+pub fn account_status(backend: Backend, data_dir: &Path) -> AccountStatus {
+    let Some(bin) = backend.binary() else { return AccountStatus::from_status(ConnectionStatus::NotInstalled) };
+    let Ok(mut cmd) = profile::command(backend, &bin, data_dir) else { return AccountStatus::from_status(ConnectionStatus::Unknown) };
+    let args: &[&str] = match backend {
+        Backend::ClaudeCode => &["auth", "status", "--json"],
+        Backend::Codex => &["login", "status"],
+        Backend::OpenCode => &["auth", "list", "--format", "json", "--standalone"],
+        Backend::Antigravity => &["models"],
+    };
+    cmd.args(args);
+    if backend == Backend::Antigravity && profile::add_antigravity_gemini_dir(&mut cmd, data_dir).is_err() {
+        return AccountStatus::from_status(ConnectionStatus::Unknown);
     }
+    let Ok((status, stdout, stderr)) = read_output(&mut cmd, Duration::from_secs(5)) else {
+        return AccountStatus::from_status(ConnectionStatus::Unknown);
+    };
+    let conn = classify(backend, status.code(), &stdout, &stderr);
+    let label = if conn == ConnectionStatus::Connected {
+        match backend {
+            Backend::ClaudeCode => claude_account_label(&stdout),
+            Backend::OpenCode => opencode_account_label(&stdout),
+            Backend::Codex => codex_account_label(&bin, data_dir),
+            Backend::Antigravity => None,
+        }
+    } else {
+        None
+    };
+    AccountStatus { status: conn, label }
 }
 
 fn clean_piece(raw: &str, max_chars: usize) -> Option<String> {
     let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() { None } else { Some(super::clip(trimmed, max_chars)) }
+    if trimmed.is_empty() { None } else { Some(feeder_core::gardener::clip(trimmed, max_chars)) }
 }
 
 fn title_word(raw: &str) -> Option<String> {
@@ -175,14 +174,14 @@ fn read_output(cmd: &mut Command, timeout: Duration) -> io::Result<(ExitStatus, 
         let stderr = scope.spawn(move || read_bounded(stderr));
         let start = Instant::now();
         let exited = loop {
-            match crate::process::has_exited(child.id()) {
+            match feeder_core::process::has_exited(child.id()) {
                 Ok(true) => break Ok(()),
                 Ok(false) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
                 Ok(false) => break Err(io::Error::new(io::ErrorKind::TimedOut, "provider status check timed out")),
                 Err(error) => break Err(error),
             }
         };
-        let status = crate::process::terminate_group(&mut child);
+        let status = feeder_core::process::terminate_group(&mut child);
         exited?;
         let stdout = stdout.join().map_err(|_| io::Error::other("couldn't read provider status"))??;
         let stderr = stderr.join().map_err(|_| io::Error::other("couldn't read provider status"))??;

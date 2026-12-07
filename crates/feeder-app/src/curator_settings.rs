@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 
-use feeder_core::gardener::{Backend, CuratorPrefs, ModelInfo, NICKNAME_CHARS, effort_label};
+use feeder_gardener::{Backend, CuratorPrefs, ModelInfo, NICKNAME_CHARS, effort_label, models};
 use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SegmentedControl, Select, SelectAppearance, Switch, TextInput, popover, scroll_bar,
@@ -29,6 +30,7 @@ pub struct Curator {
     tx: Sender<(Backend, Result<Vec<ModelInfo>, String>)>,
     rx: Receiver<(Backend, Result<Vec<ModelInfo>, String>)>,
     nicknames: HashMap<Backend, TextEdit>,
+    nickname_due: Option<(Backend, Instant)>,
     pub open_select: Option<String>,
     pub picker_open: bool,
     pub picker_compact: bool,
@@ -45,6 +47,7 @@ impl Default for Curator {
             tx,
             rx,
             nicknames: HashMap::new(),
+            nickname_due: None,
             open_select: None,
             picker_open: false,
             picker_compact: false,
@@ -80,7 +83,7 @@ impl Curator {
         let tx = self.tx.clone();
         let wake = wake.cloned();
         let spawned = std::thread::Builder::new().name("feeder-curator-models".into()).spawn(move || {
-            let result = backend.models(&feeder_core::data_dir()).map_err(|e| e.to_string());
+            let result = models(backend, &feeder_core::data_dir()).map_err(|e| e.to_string());
             let _ = tx.send((backend, result));
             if let Some(wake) = wake {
                 wake();
@@ -103,7 +106,7 @@ impl Curator {
         });
         self.nicknames = Backend::ALL.into_iter().map(|b| (b, TextEdit::new(prefs.get(b).nickname))).collect();
         self.prefs = prefs;
-        if let Ok(list) = Backend::ClaudeCode.models(&feeder_core::data_dir()) {
+        if let Ok(list) = models(Backend::ClaudeCode, &feeder_core::data_dir()) {
             self.models.insert(Backend::ClaudeCode, Models::Ready(list));
         }
         self.models.insert(Backend::Codex, Models::Loading);
@@ -112,7 +115,7 @@ impl Curator {
     pub fn demo_opencode(&mut self) {
         self.demo();
         self.prefs.set_enabled(Backend::OpenCode, true);
-        if let Ok(list) = Backend::OpenCode.models(&feeder_core::data_dir()) {
+        if let Ok(list) = models(Backend::OpenCode, &feeder_core::data_dir()) {
             self.models.insert(Backend::OpenCode, Models::Ready(list));
         }
     }
@@ -121,6 +124,16 @@ impl Curator {
         let mut changed = false;
         while let Ok((backend, result)) = self.rx.try_recv() {
             self.models.insert(backend, result.map_or_else(Models::Failed, Models::Ready));
+            changed = true;
+        }
+        if let Some((backend, due)) = self.nickname_due
+            && Instant::now() >= due
+        {
+            self.nickname_due = None;
+            let text = self.nicknames.get(&backend).map_or_default(|e| e.text.clone());
+            if self.prefs.get(backend).nickname != text {
+                self.edit(|p| p.set_nickname(backend, &text));
+            }
             changed = true;
         }
         changed
@@ -139,7 +152,7 @@ impl Curator {
     }
 
     fn efforts(&self, backend: Backend) -> Vec<String> {
-        self.model_info(backend).map(|m| m.efforts.clone()).unwrap_or_default()
+        self.model_info(backend).map_or_default(|m| m.efforts.clone())
     }
 
     fn model_label(&self, backend: Backend) -> Option<String> {
@@ -196,8 +209,20 @@ impl Curator {
 }
 
 pub fn open_settings(s: &mut State) {
-    s.settings_page = crate::chrome::SettingsPage::Curator;
-    s.settings_open = true;
+    s.nav.settings_page = crate::widgets::SettingsPage::Curator;
+    s.nav.settings_open = true;
+}
+
+fn default_choices(prefs: &CuratorPrefs, enabled: &[Backend]) -> Vec<(Backend, String)> {
+    enabled
+        .iter()
+        .map(|backend| {
+            let name = prefs.name(*backend);
+            let duplicate = enabled.iter().any(|other| other != backend && prefs.name(*other) == name);
+            let label = if duplicate { format!("{name} · {}", backend.label()) } else { name };
+            (*backend, label)
+        })
+        .collect()
 }
 
 pub fn selected(s: &State) -> Option<Backend> {
@@ -218,9 +243,13 @@ pub fn pane(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let enabled: Vec<Backend> = prefs.enabled().into_iter().filter(|b| installed.contains(b)).collect();
     if enabled.len() > 1 {
-        let names: Vec<String> = enabled.iter().map(|b| prefs.name(*b)).collect();
-        let current = prefs.default_backend().filter(|b| enabled.contains(b)).or_else(|| enabled.first().copied()).map(|b| prefs.name(b));
-        let choices = enabled.clone();
+        let choices = default_choices(prefs, &enabled);
+        let names: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
+        let current = prefs
+            .default_backend()
+            .filter(|b| enabled.contains(b))
+            .or_else(|| enabled.first().copied())
+            .and_then(|backend| choices.iter().find(|(b, _)| *b == backend).map(|(_, label)| label.clone()));
         let select = Select::new("curator-default", &names)
             .appearance(SelectAppearance::Field)
             .label("Default for new chats")
@@ -230,7 +259,7 @@ pub fn pane(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
             .on_toggle(|s: &mut State| toggle_select(s, "curator-default"))
             .on_close(|s: &mut State| s.curator.close_select())
             .on_choose(move |s: &mut State, chosen: &str, _: &mut Tx| {
-                let pick = choices.iter().copied().find(|b| s.curator.prefs.name(*b) == chosen);
+                let pick = choices.iter().find(|(_, label)| label == chosen).map(|(backend, _)| *backend);
                 s.curator.edit(|p| p.default = pick.map(|b| b.as_str().to_string()));
                 s.curator.close_select();
             })
@@ -343,7 +372,7 @@ fn details(s: &State, backend: Backend, p: &Palette, k: &Kit, layer: &mut Vec<El
         .width(Some(MODEL_FIELD_W))
         .on_edit(move |s: &mut State| s.curator.nicknames.entry(backend).or_insert_with(|| TextEdit::new("")))
         .on_change(move |s: &mut State, _| {
-            let text = s.curator.nicknames.get(&backend).map(|e| e.text.clone()).unwrap_or_default();
+            let text = s.curator.nicknames.get(&backend).map_or_default(|e| e.text.clone());
             if text.chars().count() > NICKNAME_CHARS {
                 let cut: String = text.chars().take(NICKNAME_CHARS).collect();
                 let end = cut.len();
@@ -352,8 +381,10 @@ fn details(s: &State, backend: Backend, p: &Palette, k: &Kit, layer: &mut Vec<El
                     edit.set_caret(end);
                 }
             }
-            let saved = s.curator.nicknames.get(&backend).map(|e| e.text.clone()).unwrap_or_default();
-            s.curator.edit(|p| p.set_nickname(backend, &saved));
+            let saved = s.curator.nicknames.get(&backend).map_or_default(|e| e.text.clone());
+            if s.curator.prefs.get(backend).nickname != saved {
+                s.curator.nickname_due = Some((backend, Instant::now() + Duration::from_millis(600)));
+            }
         })
         .build(k)
         .key(format!("curator-nick-{}", backend.as_str()));
@@ -390,6 +421,107 @@ fn matches_default_label(query: &str) -> bool {
     words.iter().all(|w| haystack.contains(w.as_str()))
 }
 
+#[derive(Clone)]
+enum ModelPick {
+    Select { anchor: String },
+    Inline,
+    InlineSubmit,
+}
+
+fn finish_pick(mode: &ModelPick, s: &mut State, tx: &mut Tx) {
+    match mode {
+        ModelPick::Select { anchor } => {
+            s.curator.close_select();
+            tx.focus_when_shown(anchor.clone(), false);
+        }
+        ModelPick::Inline => {}
+        ModelPick::InlineSubmit => {
+            s.curator.close_picker();
+            tx.focus_when_shown("curator-picker-chip", false);
+        }
+    }
+}
+
+fn model_rows(s: &State, p: &Palette, backend: Backend, list: &[ModelInfo], query: &str, chosen: Option<&str>, mode: &ModelPick) -> El {
+    let filtered = filter_models(list, query);
+    let show_default = matches_default_label(query);
+    let mut rows = col().w_full().gap(2.0).instant_changes();
+    if show_default {
+        let mode = mode.clone();
+        rows = rows.child(option_row_tx(
+            p,
+            MODEL_DEFAULT.to_string(),
+            chosen.is_none(),
+            Some(sub_mark(s, backend, p)),
+            move |s: &mut State, tx: &mut Tx| {
+                s.curator.choose_model(backend, None);
+                finish_pick(&mode, s, tx);
+            },
+        ));
+    }
+    for model in &filtered {
+        let id = model.id.clone();
+        let mode = mode.clone();
+        rows = rows.child(option_row_tx(
+            p,
+            model.label.clone(),
+            chosen == Some(model.id.as_str()),
+            Some(model_mark(s, &model.id, backend, p)),
+            move |s: &mut State, tx: &mut Tx| {
+                s.curator.choose_model(backend, Some(id.clone()));
+                finish_pick(&mode, s, tx);
+            },
+        ));
+    }
+    if !show_default && filtered.is_empty() {
+        rows = rows.child(text(format!("No models match “{query}”")).font(style::META).color(p.text_3).wrap().px(8.0).py(10.0));
+    }
+    rows
+}
+
+fn model_search_input(
+    k: &Kit,
+    backend: Backend,
+    edit: &TextEdit,
+    field: fn(&mut State) -> &mut TextEdit,
+    list: &[ModelInfo],
+    mode: &ModelPick,
+) -> TextInput {
+    let query = edit.text.trim().to_string();
+    let filtered = filter_models(list, &query);
+    let submit_choice = pick_model_on_submit(&query, matches_default_label(&query), filtered.first().map(|m| m.id.clone()));
+    let submit_mode = mode.clone();
+    let key_mode = mode.clone();
+    let mut search = TextInput::new(edit)
+        .placeholder("Search models")
+        .label("Search models")
+        .leading_icon(k.glyph.search)
+        .width(None)
+        .on_edit(move |s: &mut State| field(s))
+        .on_action(move |s: &mut State, _| *field(s) = TextEdit::new(""))
+        .on_submit(move |s: &mut State, tx: &mut Tx| {
+            if let Some(choice) = submit_choice.clone() {
+                s.curator.choose_model(backend, choice);
+                finish_pick(&submit_mode, s, tx);
+            }
+        })
+        .on_key(move |s: &mut State, e: &KeyEvent, tx: &mut Tx| {
+            if matches!(e.key, Key::Escape) {
+                if field(s).text.is_empty() {
+                    finish_pick(&key_mode, s, tx);
+                } else {
+                    *field(s) = TextEdit::new("");
+                }
+                return true;
+            }
+            false
+        });
+    if !edit.text.is_empty() {
+        search = search.clear_button();
+    }
+    search
+}
+
 fn model_select(s: &State, backend: Backend, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let c = &s.curator;
     let key = format!("curator-model-{}", backend.as_str());
@@ -420,78 +552,10 @@ fn model_select(s: &State, backend: Backend, p: &Palette, k: &Kit, layer: &mut V
             }
 
             let query = c.model_search.text.trim().to_string();
-            let filtered = filter_models(list, &query);
-            let show_default = matches_default_label(&query);
             let chosen = c.prefs.get(backend).model;
-            let first_match_id = filtered.first().map(|m| m.id.clone());
-            let submit_choice = pick_model_on_submit(&query, show_default, first_match_id);
-            let focus_back = anchor_key.clone();
-            let esc_back = anchor_key.clone();
-
-            let mut search = TextInput::new(&c.model_search)
-                .placeholder("Search models")
-                .label("Search models")
-                .leading_icon(k.glyph.search)
-                .width(None)
-                .on_edit(|s: &mut State| &mut s.curator.model_search)
-                .on_action(|s: &mut State, _| s.curator.model_search = TextEdit::new(""))
-                .on_submit(move |s: &mut State, tx: &mut Tx| {
-                    if let Some(choice) = submit_choice.clone() {
-                        s.curator.choose_model(backend, choice);
-                        s.curator.close_select();
-                        tx.focus_when_shown(focus_back.clone(), false);
-                    }
-                })
-                .on_key(move |s: &mut State, e: &KeyEvent, tx: &mut Tx| {
-                    if matches!(e.key, Key::Escape) {
-                        if !s.curator.model_search.text.is_empty() {
-                            s.curator.model_search = TextEdit::new("");
-                        } else {
-                            s.curator.close_select();
-                            tx.focus_when_shown(esc_back.clone(), false);
-                        }
-                        return true;
-                    }
-                    false
-                });
-            if !c.model_search.text.is_empty() {
-                search = search.clear_button();
-            }
-
-            let mut rows = col().w_full().gap(2.0).instant_changes();
-            if show_default {
-                let back = anchor_key.clone();
-                rows = rows.child(option_row_tx(
-                    p,
-                    MODEL_DEFAULT.to_string(),
-                    chosen.is_none(),
-                    Some(sub_mark(s, backend, p)),
-                    move |s: &mut State, tx: &mut Tx| {
-                        s.curator.choose_model(backend, None);
-                        s.curator.close_select();
-                        tx.focus_when_shown(back.clone(), false);
-                    },
-                ));
-            }
-            for m in &filtered {
-                let id = m.id.clone();
-                let back = anchor_key.clone();
-                rows = rows.child(option_row_tx(
-                    p,
-                    m.label.clone(),
-                    chosen.as_deref() == Some(m.id.as_str()),
-                    Some(model_mark(s, &m.id, backend, p)),
-                    move |s: &mut State, tx: &mut Tx| {
-                        s.curator.choose_model(backend, Some(id.clone()));
-                        s.curator.close_select();
-                        tx.focus_when_shown(back.clone(), false);
-                    },
-                ));
-            }
-            if !show_default && filtered.is_empty() {
-                rows = rows.child(text(format!("No models match “{query}”")).font(style::META).color(p.text_3).wrap().px(8.0).py(10.0));
-            }
-
+            let mode = ModelPick::Select { anchor: anchor_key.clone() };
+            let search = model_search_input(k, backend, &c.model_search, |s: &mut State| &mut s.curator.model_search, list, &mode);
+            let rows = model_rows(s, p, backend, list, &query, chosen.as_deref(), &mode);
             let scroll_viewport = col().w_full().max_h(280.0).shrink().min_h(0.0).child(rows).scroll(ScrollSpec { stick_bottom: false });
             let list_el =
                 scroll_bar(k, &format!("{key}-scroll-area"), &format!("{key}-scroll"), scroll_viewport).w_full().shrink().min_h(0.0);
@@ -640,72 +704,19 @@ pub fn picker(s: &State, current: Backend, p: &Palette, k: &Kit, layer: &mut Vec
         Some(Models::Ready(list)) => {
             let searchable = list.len() >= PICKER_SEARCH_MIN;
             let query = if searchable { c.picker_search.text.trim().to_string() } else { String::new() };
-            let filtered = filter_models(list, &query);
-            let show_default = matches_default_label(&query);
             let chosen = prefs.get(current).model;
-
             if searchable {
-                let first_match_id = filtered.first().map(|m| m.id.clone());
-                let submit_choice = pick_model_on_submit(&query, show_default, first_match_id);
-                let mut search = TextInput::new(&c.picker_search)
-                    .placeholder("Search models")
-                    .label("Search models")
-                    .leading_icon(k.glyph.search)
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.curator.picker_search)
-                    .on_action(|s: &mut State, _| s.curator.picker_search = TextEdit::new(""))
-                    .on_submit(move |s: &mut State, tx: &mut Tx| {
-                        if let Some(choice) = submit_choice.clone() {
-                            s.curator.choose_model(current, choice);
-                            s.curator.close_picker();
-                            tx.focus_when_shown("curator-picker-chip", false);
-                        }
-                    })
-                    .on_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| {
-                        if matches!(e.key, Key::Escape) {
-                            if !s.curator.picker_search.text.is_empty() {
-                                s.curator.picker_search = TextEdit::new("");
-                            } else {
-                                s.curator.close_picker();
-                                tx.focus_when_shown("curator-picker-chip", false);
-                            }
-                            return true;
-                        }
-                        false
-                    });
-                if !c.picker_search.text.is_empty() {
-                    search = search.clear_button();
-                }
+                let search = model_search_input(
+                    k,
+                    current,
+                    &c.picker_search,
+                    |s: &mut State| &mut s.curator.picker_search,
+                    list,
+                    &ModelPick::InlineSubmit,
+                );
                 body = body.child(search.build(k).key("curator-picker-search"));
             }
-
-            let mut models = col().w_full().gap(2.0).instant_changes();
-            if show_default {
-                models = models.child(option_row(
-                    p,
-                    MODEL_DEFAULT.to_string(),
-                    chosen.is_none(),
-                    Some(sub_mark(s, current, p)),
-                    move |s: &mut State| {
-                        s.curator.choose_model(current, None);
-                    },
-                ));
-            }
-            for m in &filtered {
-                let id = m.id.clone();
-                models = models.child(option_row(
-                    p,
-                    m.label.clone(),
-                    chosen.as_deref() == Some(m.id.as_str()),
-                    Some(model_mark(s, &m.id, current, p)),
-                    move |s: &mut State| {
-                        s.curator.choose_model(current, Some(id.clone()));
-                    },
-                ));
-            }
-            if !show_default && filtered.is_empty() {
-                models = models.child(text(format!("No models match “{query}”")).font(style::META).color(p.text_3).wrap().px(8.0).py(10.0));
-            }
+            let models = model_rows(s, p, current, list, &query, chosen.as_deref(), &ModelPick::Inline);
             let scroll_viewport = col().w_full().max_h(240.0).shrink().min_h(0.0).child(models).scroll(ScrollSpec { stick_bottom: false });
             body = body
                 .child(scroll_bar(k, "curator-picker-models-area", "curator-picker-models", scroll_viewport).w_full().shrink().min_h(0.0));
@@ -924,5 +935,18 @@ mod tests {
             pick_model_on_submit("deep", false, Some("opencode-go/deepseek-v4-pro".into())),
             Some(Some("opencode-go/deepseek-v4-pro".into()))
         );
+    }
+
+    #[test]
+    fn duplicate_nicknames_keep_their_backend_identity() {
+        let mut prefs = CuratorPrefs::default();
+        prefs.set_enabled(Backend::ClaudeCode, true);
+        prefs.set_enabled(Backend::Codex, true);
+        prefs.set_nickname(Backend::ClaudeCode, "Work");
+        prefs.set_nickname(Backend::Codex, "Work");
+        let choices = default_choices(&prefs, &[Backend::ClaudeCode, Backend::Codex]);
+        assert_eq!(choices[0], (Backend::ClaudeCode, "Work · Claude Code".into()));
+        assert_eq!(choices[1], (Backend::Codex, "Work · Codex".into()));
+        assert_ne!(choices[0].1, choices[1].1);
     }
 }

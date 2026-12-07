@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::Backend;
-use crate::{Error, Result};
+use feeder_core::gardener::Backend;
+use feeder_core::{Error, Result};
 
 pub(super) fn command(backend: Backend, binary: &Path, data: &Path) -> Result<Command> {
     let profile = profile_dir(backend, data)?;
@@ -17,9 +17,27 @@ pub(super) fn command(backend: Backend, binary: &Path, data: &Path) -> Result<Co
     cmd.env_clear().current_dir(&profile);
 
     cmd.env("HOME", dirs::home_dir().unwrap_or_else(|| profile.clone()));
-    cmd.env("PATH", crate::setup::search_path_env(binary.parent()));
+    cmd.env("PATH", feeder_core::path::search_path_env(binary.parent()));
 
-    for var in ["LANG", "LC_ALL", "TERM", "USER", "LOGNAME", "TMPDIR"] {
+    for var in [
+        "LANG",
+        "LC_ALL",
+        "TERM",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "HTTPS_PROXY",
+        "HTTP_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "https_proxy",
+        "http_proxy",
+        "all_proxy",
+        "no_proxy",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "NODE_EXTRA_CA_CERTS",
+    ] {
         if let Some(value) = std::env::var_os(var) {
             cmd.env(var, value);
         }
@@ -48,7 +66,7 @@ struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
-        let _ = crate::process::terminate_group(&mut self.0);
+        let _ = feeder_core::process::terminate_group(&mut self.0);
     }
 }
 

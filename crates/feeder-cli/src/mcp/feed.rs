@@ -2,9 +2,10 @@ use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use feeder_core::skills::{skill_package, summary};
 use feeder_core::{
-    FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, MAX_TODO_CHARS, NewFlag, NewUpdate, PageFilter, Reply, Store, ago, detect_git_meta,
-    detect_project, now_ms, parse_attention, secret_in, validate_body,
+    FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, NewFlag, NewUpdate, PageFilter, Reply, Store, TodoItem, ago, detect_git_meta,
+    detect_project, now_ms, secret_in, validate_body,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,6 +16,7 @@ use super::protocol::{
 };
 use super::{ImageBlock, Server, ToolOutput};
 use crate::{project_json, todo_json, update_json};
+use std::fmt::Write as _;
 
 const MAX_INLINE_SCREENSHOTS: usize = 6;
 const MAX_INLINE_SCREENSHOT_BYTES: u64 = 4 * 1024 * 1024;
@@ -129,6 +131,14 @@ struct UpdateProjectArgs {
     reopen_todos: Option<Vec<i64>>,
 }
 
+struct ProjectUpdateOutcome {
+    summary_parts: Vec<String>,
+    pulse: Value,
+    added_todos: Vec<TodoItem>,
+    completed_todos: Vec<i64>,
+    reopened_todos: Vec<i64>,
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum DeleteKind {
@@ -221,22 +231,7 @@ fn validate_todo_titles(titles: Vec<String>) -> Result<Vec<String>, String> {
     if titles.len() > MAX_BATCH_ITEMS {
         return Err(format!("add at most {MAX_BATCH_ITEMS} to-dos per call"));
     }
-    let mut cleaned = Vec::with_capacity(titles.len());
-    for raw in titles {
-        let title: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if title.is_empty() {
-            return Err("to-do cannot be empty".into());
-        }
-        let chars = title.chars().count();
-        if chars > MAX_TODO_CHARS {
-            return Err(format!("to-do is {chars} characters; keep it to {MAX_TODO_CHARS} or fewer"));
-        }
-        if let Some(what) = secret_in(&title) {
-            return Err(format!("to-do looks like {what} — remove the secret before saving"));
-        }
-        cleaned.push(title);
-    }
-    Ok(cleaned)
+    titles.into_iter().map(|title| feeder_core::normalize_todo_title(&title).map_err(|e| e.to_string())).collect()
 }
 
 fn validate_pulse_status(raw: Option<String>) -> Result<String, String> {
@@ -264,29 +259,44 @@ fn validate_existing_todos(store: &Store, ids: &[i64], project_id: Option<i64>, 
     Ok(ids)
 }
 
+fn resolve_changed_ids_scope(
+    store: &Store,
+    explicit_project_id: Option<i64>,
+    dismiss_update: Option<&FeedUpdate>,
+    complete_todos: &[i64],
+    reopen_todos: &[i64],
+    mark_reply_ids: &[i64],
+) -> Result<Option<i64>, String> {
+    let mut scope = explicit_project_id;
+    let mut claim = |owner: i64, label: &str, id: i64| -> Result<(), String> {
+        match scope {
+            Some(current) if current != owner => Err(format!("{label} #{id} belongs to another project")),
+            Some(_) => Ok(()),
+            None => {
+                scope = Some(owner);
+                Ok(())
+            }
+        }
+    };
+    if let Some(update) = dismiss_update {
+        claim(update.project_id, "update", update.id)?;
+    }
+    for &tid in complete_todos.iter().chain(reopen_todos) {
+        let todo = store.todo(tid).map_err(|e| e.to_string())?.ok_or_else(|| format!("no to-do {tid}"))?;
+        claim(todo.project_id, "to-do", tid)?;
+    }
+    for &rid in mark_reply_ids {
+        let reply = store.reply(rid).map_err(|e| e.to_string())?.ok_or_else(|| format!("no reply {rid}"))?;
+        claim(reply.project_id, "reply", rid)?;
+    }
+    Ok(scope)
+}
+
 impl Server {
     pub(super) fn feed_call(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
-        match name {
-            "list_projects" => self.list_projects(args),
-            "get_feed" => self.get_feed(args),
-            "search_updates" => self.search_updates(args),
-            "post_update" => self.post_update(args),
-            "reply_to_update" => self.reply_to_update(args),
-            "edit_update" => self.edit_update(args),
-            "update_project" => self.update_project(args),
-            "delete_item" => self.delete_item(args),
-            "get_recent_activity" => self.get_recent_activity(args),
-            "get_pending_decisions" => self.legacy_get_pending_decisions(args),
-            "dismiss_attention" => self.legacy_dismiss_attention(args),
-            "mark_replies_read" => self.legacy_mark_replies_read(args),
-            "set_project_brief" => self.legacy_set_project_brief(args),
-            "pulse" => self.legacy_pulse(args),
-            "list_todos" => self.legacy_list_todos(args),
-            "add_todo" => self.legacy_add_todo(args),
-            "toggle_todo" => self.legacy_toggle_todo(args),
-            "delete_todo" => self.legacy_delete_todo(args),
-            "delete_update" => self.legacy_delete_update(args),
-            _ => Err(format!("unknown tool: {name}")),
+        match FEED_TOOLS.iter().find(|tool| tool.name == name) {
+            Some(tool) => (tool.call)(self, args),
+            None => Err(format!("unknown tool: {name}")),
         }
     }
 
@@ -334,7 +344,7 @@ impl Server {
             }
             let pin = if p.project.pinned { " [pinned]" } else { "" };
             let needs = if p.needs_you { " [needs you]" } else { "" };
-            let pulse = p.active_pulse.as_ref().map(|pu| format!(" [working: {}]", pu.status)).unwrap_or_default();
+            let pulse = p.active_pulse.as_ref().map_or_default(|pu| format!(" [working: {}]", pu.status));
             let unread_tag = if p.unread_replies > 0 {
                 format!(", {} unread repl{}", p.unread_replies, if p.unread_replies == 1 { "y" } else { "ies" })
             } else {
@@ -342,7 +352,7 @@ impl Server {
             };
             let todos = if p.open_todos > 0 { format!(", {} open to-do(s)", p.open_todos) } else { String::new() };
             let tag = if p.project.archived { " [archived]" } else { "" };
-            text.push_str(&format!("{}{pin}{needs}{pulse}{tag} — {} update(s){unread_tag}{todos}, {last}", p.project.name, p.updates));
+            let _ = write!(text, "{}{pin}{needs}{pulse}{tag} — {} update(s){unread_tag}{todos}, {last}", p.project.name, p.updates);
             let mut v = project_json(&p.project);
             v["updates"] = json!(p.updates);
             v["last_at"] = json!(p.last_at);
@@ -353,35 +363,27 @@ impl Server {
             v["active_pulse"] = p
                 .active_pulse
                 .as_ref()
-                .map(|pu| {
+                .map_or(Value::Null, |pu| {
                     json!({ "agent": pu.agent, "branch": pu.branch, "status": pu.status, "updated_at": pu.updated_at, "expires_at": pu.expires_at })
-                })
-                .unwrap_or(Value::Null);
+                });
             list.push(v);
         }
         if filter == "pending" {
             let unread = store.unread_human_replies(None).map_err(|e| e.to_string())?;
             if !unread.is_empty() {
-                text.push_str(&format!("\n\nUnread human replies ({}):", unread.len()));
+                let _ = write!(text, "\n\nUnread human replies ({}):", unread.len());
                 for r in &unread {
-                    let pname = names.get(&r.project_id).map(String::as_str).unwrap_or("Unknown");
-                    text.push_str(&format!(
-                        "\n- reply #{} ({pname}, update #{}, {}): {}",
-                        r.id,
-                        r.update_id,
-                        ago(r.created_at, now),
-                        r.body
-                    ));
+                    let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
+                    let _ = write!(text, "\n- reply #{} ({pname}, update #{}, {}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
                 }
             }
             let flagged: Vec<_> = projects.iter().filter(|p| p.needs_you).collect();
             if !flagged.is_empty() {
-                text.push_str(&format!("\n\nOpen Decision/Blocked cards ({}):", flagged.len()));
+                let _ = write!(text, "\n\nOpen Decision/Blocked cards ({}):", flagged.len());
                 for s in &flagged {
-                    let uid = s.last_update_id.unwrap_or(0);
-                    let when = s.last_at.map(|t| ago(t, now)).unwrap_or_else(|| "recently".into());
-                    let body = s.last_body.as_deref().unwrap_or("");
-                    text.push_str(&format!("\n- {} #{uid} ({when}): {body}", s.project.name));
+                    let Some(pending) = s.pending.as_ref() else { continue };
+                    let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
+                    let _ = write!(text, "\n- {} #{} ({when}): {}", s.project.name, pending.update_id, pending.body);
                 }
             }
             let unread_json: Vec<_> = unread
@@ -395,13 +397,14 @@ impl Server {
             let flagged_json: Vec<_> = flagged
                 .iter()
                 .filter_map(|s| {
+                    let pending = s.pending.as_ref()?;
                     Some(json!({
-                        "id": s.last_update_id?,
+                        "id": pending.update_id,
                         "project_id": s.project.id,
                         "project": s.project.name,
                         "agent": s.last_agent,
-                        "body": s.last_body.as_deref()?,
-                        "created_at": s.last_at?,
+                        "body": pending.body,
+                        "created_at": s.last_at,
                     }))
                 })
                 .collect();
@@ -435,10 +438,12 @@ impl Server {
                 None => detect_project(&self.base(project_path_arg.as_deref())).name,
             };
             let mut data = json!({ "project": null, "todos": [], "updates": [], "unread_replies": [] });
-            if task.is_some() {
+            let mut text = format!("{name} has no updates yet.");
+            if let Some(task) = task.as_deref() {
                 data["related_notes"] = json!([]);
+                data["related_skills"] = self.append_task_skills(&store, task, &mut text)?;
             }
-            return Ok(ToolOutput::text(format!("{name} has no updates yet."), data));
+            return Ok(ToolOutput::text(text, data));
         };
         let feed = store.feed(project.id, limit, None).map_err(|e| e.to_string())?;
         let ids: Vec<i64> = feed.iter().map(|u| u.id).collect();
@@ -446,21 +451,17 @@ impl Server {
         let todos = store.todos(project.id).map_err(|e| e.to_string())?;
         let unread = store.unread_human_replies(Some(project.id)).map_err(|e| e.to_string())?;
         let now = now_ms();
-        let needs_you = feed.first().is_some_and(|u| {
-            u.attention_dismissed_at.is_none()
-                && parse_attention(&u.body).is_some()
-                && !replies.iter().any(|r| r.update_id == u.id && r.from_human)
-        });
+        let needs_you = store.pending_attention(project.id).map_err(|e| e.to_string())?.is_some();
         let mut text = if feed.is_empty() {
             format!("{} has no updates yet.", project.name)
         } else {
             format!("Latest {} update(s) for {}, newest first:", feed.len(), project.name)
         };
-        if needs_you && let Some(latest) = feed.first() {
-            text.push_str(&format!("\n\nStatus: Needs you (open attention on update #{}).", latest.id));
+        if needs_you && let Some(pending) = store.pending_attention(project.id).map_err(|e| e.to_string())? {
+            let _ = write!(text, "\n\nStatus: Needs you (open attention on update #{}).", pending.update_id);
         }
         if let Some(brief) = &project.brief {
-            text.push_str(&format!("\n\nPinned brief:\n{brief}"));
+            let _ = write!(text, "\n\nPinned brief:\n{brief}");
         }
         let mut related_notes = Vec::new();
         if let Some(task) = task.as_ref().filter(|task| task.chars().take(160).any(char::is_alphanumeric)) {
@@ -473,26 +474,30 @@ impl Server {
                 let url = format!("feeder://library/{}", page.id);
                 let scope = if page.project_id.is_some() { "project" } else { "shared" };
                 let excerpt = page.excerpt(160);
-                text.push_str(&format!("\n- #{} {} ({scope}) — {excerpt}", page.id, page.title));
+                let _ = write!(text, "\n- #{} {} ({scope}) — {excerpt}", page.id, page.title);
                 related_notes.push(json!({ "id": page.id, "title": page.title, "excerpt": excerpt, "url": url, "scope": scope }));
             }
         }
+        let related_skills = match task.as_deref() {
+            Some(task) => self.append_task_skills(&store, task, &mut text)?,
+            None => Value::Null,
+        };
         if !todos.is_empty() {
             let open_count = todos.iter().filter(|t| !t.done).count();
-            text.push_str(&format!("\n\nTo-dos ({open_count} open / {} total):", todos.len()));
+            let _ = write!(text, "\n\nTo-dos ({open_count} open / {} total):", todos.len());
             for t in &todos {
                 let mark = if t.done { "x" } else { " " };
-                text.push_str(&format!("\n- [{mark}] {} (#{})", t.title, t.id));
+                let _ = write!(text, "\n- [{mark}] {} (#{})", t.title, t.id);
             }
         }
         if !unread.is_empty() {
-            text.push_str(&format!("\n\nUnread human replies ({}):", unread.len()));
+            let _ = write!(text, "\n\nUnread human replies ({}):", unread.len());
             for r in &unread {
-                text.push_str(&format!("\n- reply #{} on update #{} ({}): {}", r.id, r.update_id, ago(r.created_at, now), r.body));
+                let _ = write!(text, "\n- reply #{} on update #{} ({}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
             }
         }
         for u in &feed {
-            text.push_str(&format!("\n\n{}", format_update_line(None, u, &replies, now)));
+            let _ = write!(text, "\n\n{}", format_update_line(None, u, &replies, now));
         }
         let images = if include_shots { collect_screenshots(store.dir(), &feed) } else { Vec::new() };
         let updates: Vec<_> = feed
@@ -514,8 +519,21 @@ impl Server {
         });
         if task.is_some() {
             data["related_notes"] = json!(related_notes);
+            data["related_skills"] = related_skills;
         }
         Ok(ToolOutput { text, data, images })
+    }
+
+    fn append_task_skills(&self, store: &Store, task: &str, text: &mut String) -> Result<Value, String> {
+        let query: String = task.chars().take(160).collect();
+        let skills = self.skills_for_task(store, &query)?;
+        if !skills.is_empty() {
+            text.push_str("\n\nSkills for this task (load with read_skill):");
+        }
+        for skill in &skills {
+            let _ = write!(text, "\n- {} ({}): {}", skill.name, skill_package(skill).label, summary(&skill.description));
+        }
+        Ok(json!(skills.iter().map(|skill| json!({ "name": skill.name, "package": skill_package(skill).label })).collect::<Vec<_>>()))
     }
 
     fn search_updates(&self, args: &Value) -> Result<ToolOutput, String> {
@@ -554,8 +572,8 @@ impl Server {
         };
         let mut list = Vec::new();
         for u in &hits {
-            let pname = projects.get(&u.project_id).map(String::as_str).unwrap_or("Unknown");
-            text.push_str(&format!("\n\n{}", format_update_line(Some(pname), u, &replies, now)));
+            let pname = projects.get(&u.project_id).map_or("Unknown", String::as_str);
+            let _ = write!(text, "\n\n{}", format_update_line(Some(pname), u, &replies, now));
             let mut v = update_json(u);
             v["project"] = json!(pname);
             v["replies"] = json!(replies.iter().filter(|r| r.update_id == u.id).map(reply_json).collect::<Vec<_>>());
@@ -642,43 +660,43 @@ impl Server {
         } else {
             project.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
         };
-        let meta = git_dir.as_deref().map(detect_git_meta).unwrap_or_default();
+        let meta = git_dir.as_deref().map_or_default(detect_git_meta);
         let branch = non_empty(parsed.branch).or(meta.branch);
         let diff_stat = non_empty(parsed.diff_stat).or(meta.diff_stat);
         let commit_sha = meta.commit_sha;
 
+        let mark_read = parsed.mark_replies_read.unwrap_or(false);
+        let mut added_todos = Vec::with_capacity(add_todos.len());
+        let mut flagged_id = None;
         let posted = store
-            .post(
+            .post_with(
                 project.id,
                 NewUpdate { agent, body: parsed.summary, screenshot: None, screenshots: media_paths, branch, diff_stat, commit_sha },
+                |posted| {
+                    if mark_read {
+                        store.mark_project_replies_read(project.id)?;
+                    }
+                    for &tid in &complete_todos {
+                        store.set_todo_done(tid, true)?;
+                    }
+                    for title in &add_todos {
+                        added_todos.push(store.add_todo(project.id, title)?);
+                    }
+                    for &pid in &helped_ids {
+                        store.mark_page_helped(pid)?;
+                    }
+                    if let Some((kind, note, page_id, suggestion, shared)) = flag_checked {
+                        let flag = store.flag_knowledge_with_source(
+                            NewFlag { kind, page_id, project_id: if shared { None } else { Some(project.id) }, note, suggestion },
+                            &posted.agent,
+                            Some(posted.id),
+                        )?;
+                        flagged_id = Some(flag.id);
+                    }
+                    Ok(())
+                },
             )
             .map_err(|e| e.to_string())?;
-
-        if parsed.mark_replies_read.unwrap_or(false) {
-            store.mark_project_replies_read(project.id).map_err(|e| e.to_string())?;
-        }
-        for &tid in &complete_todos {
-            store.set_todo_done(tid, true).map_err(|e| e.to_string())?;
-        }
-        let mut added_todos = Vec::with_capacity(add_todos.len());
-        for title in add_todos {
-            added_todos.push(store.add_todo(project.id, &title).map_err(|e| e.to_string())?);
-        }
-        for &pid in &helped_ids {
-            store.mark_page_helped(pid).map_err(|e| e.to_string())?;
-        }
-        let flagged_id = if let Some((kind, note, page_id, suggestion, shared)) = flag_checked {
-            let flag = store
-                .flag_knowledge_with_source(
-                    NewFlag { kind, page_id, project_id: if shared { None } else { Some(project.id) }, note, suggestion },
-                    &posted.agent,
-                    Some(posted.id),
-                )
-                .map_err(|e| e.to_string())?;
-            Some(flag.id)
-        } else {
-            None
-        };
 
         let unread = store.unread_human_replies(Some(project.id)).map_err(|e| e.to_string())?;
         let media_note = match posted.media.len() {
@@ -688,27 +706,28 @@ impl Server {
         };
         let mut text = format!("Posted update #{} to {}'s feed as {}{media_note}.", posted.id, project.name, posted.agent);
         if !complete_todos.is_empty() {
-            text.push_str(&format!(" Completed {} to-do(s).", complete_todos.len()));
+            let _ = write!(text, " Completed {} to-do(s).", complete_todos.len());
         }
         if !added_todos.is_empty() {
-            text.push_str(&format!(" Added {} to-do(s).", added_todos.len()));
+            let _ = write!(text, " Added {} to-do(s).", added_todos.len());
         }
         if !helped_ids.is_empty() {
-            text.push_str(&format!(" Marked {} note(s) helpful.", helped_ids.len()));
+            let _ = write!(text, " Marked {} note(s) helpful.", helped_ids.len());
         }
         if let Some(fid) = flagged_id {
-            text.push_str(&format!(" Flagged lesson #{fid} for Curator."));
+            let _ = write!(text, " Flagged lesson #{fid} for Curator.");
         }
         if !unread.is_empty() {
             let now = now_ms();
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n\nNote: {} has {} unread human repl{}:",
                 project.name,
                 unread.len(),
                 if unread.len() == 1 { "y" } else { "ies" }
-            ));
+            );
             for r in &unread {
-                text.push_str(&format!("\n- reply #{} on update #{} ({}): {}", r.id, r.update_id, ago(r.created_at, now), r.body));
+                let _ = write!(text, "\n- reply #{} on update #{} ({}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
             }
         }
         let unread_json: Vec<_> = unread.iter().map(reply_json).collect();
@@ -820,9 +839,10 @@ impl Server {
         }
 
         let store = self.open_store()?;
-        if let Some(uid) = parsed.dismiss_update_id {
-            store.update(uid).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {uid}"))?;
-        }
+        let dismissed_update = match parsed.dismiss_update_id {
+            Some(uid) => Some(store.update(uid).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {uid}"))?),
+            None => None,
+        };
         let needs_project_create = matches!(pulse_plan, Some(Some(_))) || validated_brief.is_some() || !add_todos.is_empty();
         let needs_project_existing = matches!(pulse_plan, Some(None)) || clear_brief || dismiss_project || mark_project_read;
         let explicit_project_scope = project_name_arg.is_some() || project_path_arg.is_some();
@@ -834,117 +854,152 @@ impl Server {
         if !needs_project_create && (needs_project_existing || explicit_project_scope) && resolved_existing.is_none() {
             return Err(format!("no matching project found{}", self.known_projects_hint(&store)));
         }
-        let scope_pid = resolved_existing.as_ref().map(|p| p.id);
+        let has_id_references =
+            dismissed_update.is_some() || !complete_todos.is_empty() || !reopen_todos.is_empty() || !mark_reply_ids.is_empty();
+        if explicit_project_scope && resolved_existing.is_none() && has_id_references {
+            return Err(format!("no matching project found{}", self.known_projects_hint(&store)));
+        }
+        let explicit_project_id = if explicit_project_scope { resolved_existing.as_ref().map(|p| p.id) } else { None };
+        let scope_pid = resolve_changed_ids_scope(
+            &store,
+            explicit_project_id,
+            dismissed_update.as_ref(),
+            &complete_todos,
+            &reopen_todos,
+            &mark_reply_ids,
+        )?;
+        if has_id_references && scope_pid.is_none() {
+            return Err("pass `project` or `project_path` when changing ids".into());
+        }
         validate_existing_todos(&store, &complete_todos, scope_pid, "complete_todos")?;
         validate_existing_todos(&store, &reopen_todos, scope_pid, "reopen_todos")?;
-        let project_opt = if needs_project_create {
-            Some(match resolved_existing {
-                Some(p) => p,
-                None => {
-                    self.resolve_project(&store, project_name_arg.as_deref(), project_path_arg.as_deref(), true)?.ok_or("no project")?
-                }
-            })
-        } else {
-            resolved_existing
+        let project_opt = match scope_pid {
+            Some(pid) => Some(match resolved_existing {
+                Some(p) if p.id == pid => p,
+                _ => store.project(pid).map_err(|e| e.to_string())?.ok_or_else(|| format!("no project {pid}"))?,
+            }),
+            None => match resolved_existing {
+                Some(p) => Some(p),
+                None if needs_project_create => Some(
+                    self.resolve_project(&store, project_name_arg.as_deref(), project_path_arg.as_deref(), true)?.ok_or("no project")?,
+                ),
+                None => None,
+            },
+        };
+        let pulse_branch = match (&pulse_plan, &project_opt) {
+            (Some(Some((_, branch_override, _))), Some(proj)) => {
+                let git_dir = if project_path_arg.is_some() || project_name_arg.is_none() {
+                    Some(self.base(project_path_arg.as_deref()))
+                } else {
+                    proj.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
+                };
+                let meta = git_dir.as_deref().map_or_default(detect_git_meta);
+                branch_override.clone().or(meta.branch)
+            }
+            _ => None,
         };
 
-        let mut summary_parts = Vec::new();
-        let mut pulse_json = Value::Null;
-        if let (Some(plan), Some(proj)) = (&pulse_plan, &project_opt) {
-            match plan {
-                None => {
-                    store.clear_pulse(proj.id, &agent).map_err(|e| e.to_string())?;
-                    summary_parts.push(format!("Cleared live pulse for {} ({agent}).", proj.name));
-                    pulse_json = json!({ "cleared": true, "agent": agent });
+        let outcome = store
+            .in_transaction(|store| {
+                let mut summary_parts = Vec::new();
+                let mut pulse_json = Value::Null;
+                if let (Some(plan), Some(proj)) = (&pulse_plan, &project_opt) {
+                    match plan {
+                        None => {
+                            store.clear_pulse(proj.id, &agent)?;
+                            summary_parts.push(format!("Cleared live pulse for {} ({agent}).", proj.name));
+                            pulse_json = json!({ "cleared": true, "agent": agent });
+                        }
+                        Some((status, _, ttl_secs)) => {
+                            let ttl_ms = (*ttl_secs * 1000) as i64;
+                            let pulse = store.set_pulse(proj.id, &agent, pulse_branch.as_deref(), status, ttl_ms)?;
+                            summary_parts.push(format!("Pulse active on {} ({}): {}.", proj.name, pulse.agent, pulse.status));
+                            pulse_json = json!({
+                                "agent": pulse.agent,
+                                "branch": pulse.branch,
+                                "status": pulse.status,
+                                "updated_at": pulse.updated_at,
+                                "expires_at": pulse.expires_at,
+                            });
+                        }
+                    }
                 }
-                Some((status, branch_override, ttl_secs)) => {
-                    let git_dir = if project_path_arg.is_some() || project_name_arg.is_none() {
-                        Some(self.base(project_path_arg.as_deref()))
-                    } else {
-                        proj.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
-                    };
-                    let meta = git_dir.as_deref().map(detect_git_meta).unwrap_or_default();
-                    let branch = branch_override.clone().or(meta.branch);
-                    let ttl_ms = (*ttl_secs * 1000) as i64;
-                    let pulse = store.set_pulse(proj.id, &agent, branch.as_deref(), status, ttl_ms).map_err(|e| e.to_string())?;
-                    summary_parts.push(format!("Pulse active on {} ({}): {}.", proj.name, pulse.agent, pulse.status));
-                    pulse_json = json!({
-                        "agent": pulse.agent,
-                        "branch": pulse.branch,
-                        "status": pulse.status,
-                        "updated_at": pulse.updated_at,
-                        "expires_at": pulse.expires_at,
-                    });
+                if let Some(proj) = &project_opt {
+                    if let Some(brief) = &validated_brief {
+                        store.set_project_brief(proj.id, Some(brief))?;
+                        summary_parts.push(format!("Updated pinned brief for {}.", proj.name));
+                    } else if clear_brief {
+                        store.set_project_brief(proj.id, None)?;
+                        summary_parts.push(format!("Cleared pinned brief for {}.", proj.name));
+                    }
+                    if dismiss_project {
+                        let dismissed = store.dismiss_project_attention(proj.id)?;
+                        summary_parts.push(if dismissed {
+                            format!("Dismissed Needs you for {}.", proj.name)
+                        } else {
+                            format!("{} had no updates to dismiss.", proj.name)
+                        });
+                    }
+                    if mark_project_read {
+                        store.mark_project_replies_read(proj.id)?;
+                        summary_parts.push(format!("Marked unread replies for {} as read.", proj.name));
+                    }
                 }
-            }
-        }
-        if let Some(proj) = &project_opt {
-            if let Some(brief) = &validated_brief {
-                store.set_project_brief(proj.id, Some(brief)).map_err(|e| e.to_string())?;
-                summary_parts.push(format!("Updated pinned brief for {}.", proj.name));
-            } else if clear_brief {
-                store.set_project_brief(proj.id, None).map_err(|e| e.to_string())?;
-                summary_parts.push(format!("Cleared pinned brief for {}.", proj.name));
-            }
-            if dismiss_project {
-                let dismissed = store.dismiss_project_attention(proj.id).map_err(|e| e.to_string())?;
-                summary_parts.push(if dismissed {
-                    format!("Dismissed Needs you for {}.", proj.name)
-                } else {
-                    format!("{} had no updates to dismiss.", proj.name)
-                });
-            }
-            if mark_project_read {
-                store.mark_project_replies_read(proj.id).map_err(|e| e.to_string())?;
-                summary_parts.push(format!("Marked unread replies for {} as read.", proj.name));
-            }
-        }
-        if let Some(uid) = parsed.dismiss_update_id {
-            store.dismiss_attention(uid).map_err(|e| e.to_string())?;
-            summary_parts.push(format!("Dismissed Needs you on update #{uid}."));
-        }
-        if !mark_reply_ids.is_empty() {
-            store.mark_replies_read(&mark_reply_ids).map_err(|e| e.to_string())?;
-            summary_parts.push(format!(
-                "Marked {} repl{} as read.",
-                mark_reply_ids.len(),
-                if mark_reply_ids.len() == 1 { "y" } else { "ies" }
-            ));
-        }
-        let mut added_todos = Vec::new();
-        if let Some(proj) = &project_opt {
-            for title in add_todos {
-                added_todos.push(store.add_todo(proj.id, &title).map_err(|e| e.to_string())?);
-            }
-        }
-        if !added_todos.is_empty() {
-            summary_parts.push(format!("Added {} to-do(s).", added_todos.len()));
-        }
-        for &tid in &complete_todos {
-            store.set_todo_done(tid, true).map_err(|e| e.to_string())?;
-        }
-        if !complete_todos.is_empty() {
-            summary_parts.push(format!("Completed {} to-do(s).", complete_todos.len()));
-        }
-        for &tid in &reopen_todos {
-            store.set_todo_done(tid, false).map_err(|e| e.to_string())?;
-        }
-        if !reopen_todos.is_empty() {
-            summary_parts.push(format!("Reopened {} to-do(s).", reopen_todos.len()));
-        }
+                if let Some(uid) = parsed.dismiss_update_id {
+                    store.dismiss_attention(uid)?;
+                    summary_parts.push(format!("Dismissed Needs you on update #{uid}."));
+                }
+                if !mark_reply_ids.is_empty() {
+                    store.mark_replies_read(&mark_reply_ids)?;
+                    summary_parts.push(format!(
+                        "Marked {} repl{} as read.",
+                        mark_reply_ids.len(),
+                        if mark_reply_ids.len() == 1 { "y" } else { "ies" }
+                    ));
+                }
+                let mut added_todos = Vec::new();
+                if let Some(proj) = &project_opt {
+                    for title in &add_todos {
+                        added_todos.push(store.add_todo(proj.id, title)?);
+                    }
+                }
+                if !added_todos.is_empty() {
+                    summary_parts.push(format!("Added {} to-do(s).", added_todos.len()));
+                }
+                for &tid in &complete_todos {
+                    store.set_todo_done(tid, true)?;
+                }
+                if !complete_todos.is_empty() {
+                    summary_parts.push(format!("Completed {} to-do(s).", complete_todos.len()));
+                }
+                for &tid in &reopen_todos {
+                    store.set_todo_done(tid, false)?;
+                }
+                if !reopen_todos.is_empty() {
+                    summary_parts.push(format!("Reopened {} to-do(s).", reopen_todos.len()));
+                }
+                Ok(ProjectUpdateOutcome {
+                    summary_parts,
+                    pulse: pulse_json,
+                    added_todos,
+                    completed_todos: complete_todos,
+                    reopened_todos: reopen_todos,
+                })
+            })
+            .map_err(|e| e.to_string())?;
         let refreshed_project = match &project_opt {
             Some(p) => store.project(p.id).map_err(|e| e.to_string())?.map(|proj| project_json(&proj)),
             None => None,
         };
-        let added_json: Vec<_> = added_todos.iter().map(todo_json).collect();
+        let added_json: Vec<_> = outcome.added_todos.iter().map(todo_json).collect();
         Ok(ToolOutput::text(
-            summary_parts.join(" "),
+            outcome.summary_parts.join(" "),
             json!({
                 "project": refreshed_project.unwrap_or(Value::Null),
-                "pulse": pulse_json,
+                "pulse": outcome.pulse,
                 "added_todos": added_json,
-                "completed_todos": complete_todos,
-                "reopened_todos": reopen_todos,
+                "completed_todos": outcome.completed_todos,
+                "reopened_todos": outcome.reopened_todos,
                 "marked_reply_ids": mark_reply_ids,
                 "dismissed_update_id": parsed.dismiss_update_id,
             }),
@@ -992,28 +1047,21 @@ impl Server {
             text.push_str("No pending decisions or unread replies.");
         } else {
             if !unread.is_empty() {
-                text.push_str(&format!("Unread human replies ({}):", unread.len()));
+                let _ = write!(text, "Unread human replies ({}):", unread.len());
                 for r in &unread {
-                    let pname = names.get(&r.project_id).map(String::as_str).unwrap_or("Unknown");
-                    text.push_str(&format!(
-                        "\n- reply #{} ({pname}, update #{}, {}): {}",
-                        r.id,
-                        r.update_id,
-                        ago(r.created_at, now),
-                        r.body
-                    ));
+                    let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
+                    let _ = write!(text, "\n- reply #{} ({pname}, update #{}, {}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
                 }
             }
             if !needs_you.is_empty() {
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
-                text.push_str(&format!("Open Decision/Blocked cards ({}):", needs_you.len()));
+                let _ = write!(text, "Open Decision/Blocked cards ({}):", needs_you.len());
                 for s in &needs_you {
-                    let uid = s.last_update_id.unwrap_or(0);
-                    let when = s.last_at.map(|t| ago(t, now)).unwrap_or_else(|| "recently".into());
-                    let body = s.last_body.as_deref().unwrap_or("");
-                    text.push_str(&format!("\n- {} #{uid} ({when}): {body}", s.project.name));
+                    let Some(pending) = s.pending.as_ref() else { continue };
+                    let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
+                    let _ = write!(text, "\n- {} #{} ({when}): {}", s.project.name, pending.update_id, pending.body);
                 }
             }
         }
@@ -1028,13 +1076,14 @@ impl Server {
         let flagged_json: Vec<_> = needs_you
             .iter()
             .filter_map(|s| {
+                let pending = s.pending.as_ref()?;
                 Some(json!({
-                    "id": s.last_update_id?,
+                    "id": pending.update_id,
                     "project_id": s.project.id,
                     "project": s.project.name,
                     "agent": s.last_agent,
-                    "body": s.last_body.as_deref()?,
-                    "created_at": s.last_at?,
+                    "body": pending.body,
+                    "created_at": s.last_at,
                 }))
             })
             .collect();
@@ -1126,7 +1175,7 @@ impl Server {
         } else {
             project.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
         };
-        let meta = git_dir.as_deref().map(detect_git_meta).unwrap_or_default();
+        let meta = git_dir.as_deref().map_or_default(detect_git_meta);
         let branch = non_empty(parsed.branch).or(meta.branch);
         let ttl_secs = parsed.ttl_seconds.unwrap_or(120).clamp(5, 3600);
         let ttl_ms = (ttl_secs * 1000) as i64;
@@ -1166,7 +1215,7 @@ impl Server {
             let mut out = format!("To-dos for {} ({}):", project.name, todos.len());
             for t in &todos {
                 let mark = if t.done { "x" } else { " " };
-                out.push_str(&format!("\n- [{mark}] {} (#{})", t.title, t.id));
+                let _ = write!(out, "\n- [{mark}] {} (#{})", t.title, t.id);
             }
             out
         };
@@ -1228,8 +1277,8 @@ fn reply_json(r: &Reply) -> Value {
 }
 
 fn format_update_line(project: Option<&str>, u: &FeedUpdate, replies: &[Reply], now: i64) -> String {
-    let branch = u.branch.as_deref().map(|b| format!(" · {b}")).unwrap_or_default();
-    let diff = u.diff_stat.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
+    let branch = u.branch.as_deref().map_or_default(|b| format!(" · {b}"));
+    let diff = u.diff_stat.as_deref().map_or_default(|d| format!(" · {d}"));
     let header = match project {
         Some(p) => format!("── {p} · {} · {}{branch}{diff} (#{})", u.agent, ago(u.created_at, now), u.id),
         None => format!("── {} · {}{branch}{diff} (#{})", u.agent, ago(u.created_at, now), u.id),
@@ -1237,14 +1286,14 @@ fn format_update_line(project: Option<&str>, u: &FeedUpdate, replies: &[Reply], 
     let mut out = format!("{header}\n{}", u.body);
     if !u.media.is_empty() {
         for m in &u.media {
-            out.push_str(&format!("\n[media: {}]", m.path.display()));
+            let _ = write!(out, "\n[media: {}]", m.path.display());
         }
     } else if let Some(shot) = &u.screenshot {
-        out.push_str(&format!("\n[media: {}]", shot.display()));
+        let _ = write!(out, "\n[media: {}]", shot.display());
     }
     for r in replies.iter().filter(|r| r.update_id == u.id) {
         let badge = if r.from_human && r.read_at.is_none() { " [unread]" } else { "" };
-        out.push_str(&format!("\n  ↳ {} ({}){badge}: {}", r.author, ago(r.created_at, now), r.body));
+        let _ = write!(out, "\n  ↳ {} ({}){badge}: {}", r.author, ago(r.created_at, now), r.body);
     }
     out
 }
@@ -1330,182 +1379,245 @@ pub(super) fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-pub(super) fn tools() -> Value {
-    let project = project_schema();
-    let project_path = project_path_schema();
-    json!([
-        {
-            "name": "list_projects",
-            "title": "List projects",
-            "description": "List Feeder projects with update counts, unread replies, open to-dos, active pulses, and attention state. Pass `filter: \"pending\"` for unread human replies and open Decision/Blocked updates.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "filter": {
-                        "type": "string",
-                        "enum": ["active", "pending", "archived", "all"]
-                    }
-                }
-            },
-            "annotations": ann_read_only()
+fn list_projects_schema() -> Value {
+    json!({
+        "title": "List projects",
+        "description": "List Feeder projects with update counts, unread replies, open to-dos, active pulses, and attention state. Pass `filter: \"pending\"` for unread human replies and open Decision/Blocked updates.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "filter": {
+                    "type": "string",
+                    "enum": ["active", "pending", "archived", "all"]
+                },
+                "include_archived": { "type": "boolean" }
+            }
         },
-        {
-            "name": "get_feed",
-            "title": "Read a project's feed",
-            "description": "Read a project's latest updates, brief, to-dos, and unread replies. Pass `task` keywords when starting work to get up to 3 relevant Library notes.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "project": project,
-                    "project_path": project_path,
-                    "task": { "type": "string", "maxLength": 160, "description": "Task keywords to match Library notes." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 5." },
-                    "include_screenshots": { "type": "boolean", "description": "Inline PNG/JPEG/WEBP/GIF blocks (4 MB total cap)." }
-                }
-            },
-            "annotations": ann_read_only()
+        "annotations": ann_read_only()
+    })
+}
+
+fn get_feed_schema() -> Value {
+    json!({
+        "title": "Read a project's feed",
+        "description": "Read a project's latest updates, brief, to-dos, and unread replies. Pass `task` keywords when starting work for matching Library notes and skills.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": project_schema(),
+                "project_path": project_path_schema(),
+                "task": { "type": "string", "maxLength": 160, "description": "Task keywords." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 5." },
+                "include_screenshots": { "type": "boolean", "description": "Inline PNG/JPEG/WEBP/GIF blocks (4 MB total cap)." }
+            }
         },
-        {
-            "name": "search_updates",
-            "title": "Search or list Feed updates",
-            "description": "Search updates across or within projects. Omit `query` for recent activity.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "query": { "type": "string" },
-                    "project": project,
-                    "project_path": project_path,
-                    "include_archived": { "type": "boolean" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." },
-                    "include_screenshots": { "type": "boolean" }
-                }
-            },
-            "annotations": ann_read_only()
+        "annotations": ann_read_only()
+    })
+}
+
+fn search_updates_schema() -> Value {
+    json!({
+        "title": "Search or list Feed updates",
+        "description": "Search updates across or within projects. Omit `query` for recent activity.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "query": { "type": "string" },
+                "project": project_schema(),
+                "project_path": project_path_schema(),
+                "include_archived": { "type": "boolean" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 10." },
+                "include_screenshots": { "type": "boolean" }
+            }
         },
-        {
-            "name": "post_update",
-            "title": "Post a Feed update",
-            "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next or Decision needed / Blocked) to a project feed, clearing active pulse. Can clear unread replies, update to-dos, mark helpful notes, and flag a lesson in one call.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "summary": { "type": "string", "description": "1-3 Markdown blocks (<= 900 chars)." },
-                    "project": project,
-                    "project_path": project_path,
-                    "agent": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "diff_stat": { "type": "string" },
-                    "media": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "maxItems": MAX_MEDIA_PER_UPDATE,
-                        "description": "Up to 8 screenshot/clip paths."
+        "annotations": ann_read_only()
+    })
+}
+
+fn post_update_schema() -> Value {
+    json!({
+        "title": "Post a Feed update",
+        "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next or Decision needed / Blocked) to a project feed, clearing active pulse. Can clear unread replies, update to-dos, mark helpful notes, and flag a lesson in one call.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "summary": { "type": "string", "description": "1-3 Markdown blocks (<= 900 chars)." },
+                "project": project_schema(),
+                "project_path": project_path_schema(),
+                "agent": { "type": "string" },
+                "branch": { "type": "string" },
+                "diff_stat": { "type": "string" },
+                "media": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_MEDIA_PER_UPDATE,
+                    "description": "Up to 8 screenshot/clip paths."
+                },
+                "screenshot_path": { "type": "string", "description": "Single image path (legacy alias for `media`)." },
+                "screenshots": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "maxItems": MAX_MEDIA_PER_UPDATE,
+                    "description": "Image or clip paths (legacy alias for `media`)."
+                },
+                "mark_replies_read": { "type": "boolean" },
+                "helped_notes": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
+                "complete_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
+                "add_todos": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_BATCH_ITEMS },
+                "flag_lesson": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": { "type": "string", "enum": ["missing", "wrong", "outdated"] },
+                        "note": { "type": "string" },
+                        "page_id": { "type": "integer" },
+                        "suggestion": { "type": "string", "description": "Full Markdown draft (<= 10,000 chars)." },
+                        "shared": { "type": "boolean" }
                     },
-                    "mark_replies_read": { "type": "boolean" },
-                    "helped_notes": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
-                    "complete_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
-                    "add_todos": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_BATCH_ITEMS },
-                    "flag_lesson": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "kind": { "type": "string", "enum": ["missing", "wrong", "outdated"] },
-                            "note": { "type": "string" },
-                            "page_id": { "type": "integer" },
-                            "suggestion": { "type": "string", "description": "Full Markdown draft (<= 10,000 chars)." },
-                            "shared": { "type": "boolean" }
-                        },
-                        "required": ["note"]
-                    }
-                },
-                "required": ["summary"]
-            },
-            "annotations": ann_local_write()
-        },
-        {
-            "name": "reply_to_update",
-            "title": "Reply to an update",
-            "description": "Post an agent reply on an update and mark unread human replies on that update read by default.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "id": { "type": "integer" },
-                    "summary": { "type": "string" },
-                    "agent": { "type": "string" },
-                    "mark_replies_read": { "type": "boolean", "description": "Default true." }
-                },
-                "required": ["id", "summary"]
-            },
-            "annotations": ann_local_write()
-        },
-        {
-            "name": "edit_update",
-            "title": "Edit an update",
-            "description": "Replace an update's Markdown body by ID.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "id": { "type": "integer" },
-                    "summary": { "type": "string" }
-                },
-                "required": ["id", "summary"]
-            },
-            "annotations": ann_local_idempotent()
-        },
-        {
-            "name": "update_project",
-            "title": "Update project state",
-            "description": "Batch pulse, brief, attention dismissal, reply acks, and checklist updates for a project.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "project": project,
-                    "project_path": project_path,
-                    "agent": { "type": "string" },
-                    "pulse": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "properties": {
-                            "status": { "type": "string" },
-                            "branch": { "type": "string" },
-                            "ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 3600 },
-                            "clear": { "type": "boolean" }
-                        }
-                    },
-                    "brief": { "type": "string", "description": "Pinned Goal/Focus/Commands (<= 600 chars)." },
-                    "clear_brief": { "type": "boolean" },
-                    "dismiss_attention": { "type": "boolean" },
-                    "dismiss_update_id": { "type": "integer" },
-                    "mark_replies_read": { "type": "boolean" },
-                    "mark_reply_ids": { "type": "array", "items": { "type": "integer" } },
-                    "add_todos": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_BATCH_ITEMS },
-                    "complete_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
-                    "reopen_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS }
+                    "required": ["note"]
                 }
             },
-            "annotations": ann_local_idempotent()
+            "required": ["summary"]
         },
-        {
-            "name": "delete_item",
-            "title": "Delete an update or to-do",
-            "description": "Permanently delete a Feed update (and its media) or a project to-do.",
-            "inputSchema": {
-                "type": "object",
-                "additionalProperties": false,
-                "properties": {
-                    "kind": { "type": "string", "enum": ["update", "todo"] },
-                    "id": { "type": "integer" }
-                },
-                "required": ["kind", "id"]
+        "annotations": ann_local_write()
+    })
+}
+
+fn reply_to_update_schema() -> Value {
+    json!({
+        "title": "Reply to an update",
+        "description": "Post an agent reply on an update and mark unread human replies on that update read by default.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "id": { "type": "integer" },
+                "summary": { "type": "string" },
+                "agent": { "type": "string" },
+                "mark_replies_read": { "type": "boolean", "description": "Default true." }
             },
-            "annotations": ann_destructive()
-        }
-    ])
+            "required": ["id", "summary"]
+        },
+        "annotations": ann_local_write()
+    })
+}
+
+fn edit_update_schema() -> Value {
+    json!({
+        "title": "Edit an update",
+        "description": "Replace an update's Markdown body by ID.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "id": { "type": "integer" },
+                "summary": { "type": "string" }
+            },
+            "required": ["id", "summary"]
+        },
+        "annotations": ann_local_idempotent()
+    })
+}
+
+fn update_project_schema() -> Value {
+    json!({
+        "title": "Update project state",
+        "description": "Batch pulse, brief, attention dismissal, reply acks, and checklist updates for a project.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "project": project_schema(),
+                "project_path": project_path_schema(),
+                "agent": { "type": "string" },
+                "pulse": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "status": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "ttl_seconds": { "type": "integer", "minimum": 5, "maximum": 3600 },
+                        "clear": { "type": "boolean" }
+                    }
+                },
+                "brief": { "type": "string", "description": "Pinned Goal/Focus/Commands (<= 600 chars)." },
+                "clear_brief": { "type": "boolean" },
+                "dismiss_attention": { "type": "boolean" },
+                "dismiss_update_id": { "type": "integer" },
+                "mark_replies_read": { "type": "boolean" },
+                "mark_reply_ids": { "type": "array", "items": { "type": "integer" } },
+                "add_todos": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_BATCH_ITEMS },
+                "complete_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
+                "reopen_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS }
+            }
+        },
+        "annotations": ann_local_write()
+    })
+}
+
+fn delete_item_schema() -> Value {
+    json!({
+        "title": "Delete an update or to-do",
+        "description": "Permanently delete a Feed update (and its media) or a project to-do.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "kind": { "type": "string", "enum": ["update", "todo"] },
+                "id": { "type": "integer" }
+            },
+            "required": ["kind", "id"]
+        },
+        "annotations": ann_destructive()
+    })
+}
+
+pub(super) struct FeedTool {
+    pub name: &'static str,
+    pub hidden: bool,
+    pub(super) schema: Option<fn() -> Value>,
+    call: fn(&Server, &Value) -> Result<ToolOutput, String>,
+}
+
+pub(super) const FEED_TOOLS: &[FeedTool] = &[
+    FeedTool { name: "list_projects", hidden: false, schema: Some(list_projects_schema), call: |s, a| s.list_projects(a) },
+    FeedTool { name: "get_feed", hidden: false, schema: Some(get_feed_schema), call: |s, a| s.get_feed(a) },
+    FeedTool { name: "search_updates", hidden: false, schema: Some(search_updates_schema), call: |s, a| s.search_updates(a) },
+    FeedTool { name: "post_update", hidden: false, schema: Some(post_update_schema), call: |s, a| s.post_update(a) },
+    FeedTool { name: "reply_to_update", hidden: false, schema: Some(reply_to_update_schema), call: |s, a| s.reply_to_update(a) },
+    FeedTool { name: "edit_update", hidden: false, schema: Some(edit_update_schema), call: |s, a| s.edit_update(a) },
+    FeedTool { name: "update_project", hidden: false, schema: Some(update_project_schema), call: |s, a| s.update_project(a) },
+    FeedTool { name: "delete_item", hidden: false, schema: Some(delete_item_schema), call: |s, a| s.delete_item(a) },
+    FeedTool { name: "get_recent_activity", hidden: true, schema: None, call: |s, a| s.get_recent_activity(a) },
+    FeedTool { name: "get_pending_decisions", hidden: true, schema: None, call: |s, a| s.legacy_get_pending_decisions(a) },
+    FeedTool { name: "dismiss_attention", hidden: true, schema: None, call: |s, a| s.legacy_dismiss_attention(a) },
+    FeedTool { name: "mark_replies_read", hidden: true, schema: None, call: |s, a| s.legacy_mark_replies_read(a) },
+    FeedTool { name: "set_project_brief", hidden: true, schema: None, call: |s, a| s.legacy_set_project_brief(a) },
+    FeedTool { name: "pulse", hidden: true, schema: None, call: |s, a| s.legacy_pulse(a) },
+    FeedTool { name: "list_todos", hidden: true, schema: None, call: |s, a| s.legacy_list_todos(a) },
+    FeedTool { name: "add_todo", hidden: true, schema: None, call: |s, a| s.legacy_add_todo(a) },
+    FeedTool { name: "toggle_todo", hidden: true, schema: None, call: |s, a| s.legacy_toggle_todo(a) },
+    FeedTool { name: "delete_todo", hidden: true, schema: None, call: |s, a| s.legacy_delete_todo(a) },
+    FeedTool { name: "delete_update", hidden: true, schema: None, call: |s, a| s.legacy_delete_update(a) },
+];
+
+pub(super) fn tools() -> Vec<Value> {
+    FEED_TOOLS
+        .iter()
+        .filter(|tool| !tool.hidden)
+        .filter_map(|tool| {
+            let schema = tool.schema?;
+            let mut value = schema();
+            value["name"] = json!(tool.name);
+            Some(value)
+        })
+        .collect()
+}
+
+pub(super) fn has_tool(name: &str) -> bool {
+    FEED_TOOLS.iter().any(|tool| tool.name == name)
 }

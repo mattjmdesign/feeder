@@ -3,6 +3,14 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.17
+
+- **A Skills tab.** See every skill your coding tools have installed in one place, grouped by the package it came from, like `emilkowalski/skills`. Open one to read it and its files.
+- **Agents find the right skill faster.** When an agent describes its task, Feeder suggests the best-matching skills, and leaves out the ones that tool already has so it doesn't see them twice.
+- **Skills → Activity** shows how your tools use skills: which tools connected, what they searched for, what came back, and which skills they loaded. Use **Clear Log** to start fresh.
+- Home is now part of the Feed, so there's one less tab to switch between.
+- The per-project Files view has been removed.
+
 ## 0.5.16
 
 - Feed now frames the stream with vertical side dividers, a live activity summary at the top, full-row hover highlights, and always-visible Copy, Reply, and menu actions.

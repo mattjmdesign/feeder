@@ -1,24 +1,28 @@
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
 
-pub(crate) fn start_in_new_session(cmd: &mut Command) {
+pub fn start_in_new_session(cmd: &mut Command) {
     unsafe {
         cmd.pre_exec(|| if libc::setsid() == -1 { Err(io::Error::last_os_error()) } else { Ok(()) });
     }
 }
 
-pub(crate) fn is_alive(pid: i64) -> bool {
+pub fn is_alive(pid: i64) -> bool {
     let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    if pid <= 0 {
+        return false;
+    }
     let rc = unsafe { libc::kill(pid, 0) };
     rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-pub(crate) fn wait_for_exit(id: u32) -> io::Result<()> {
+pub fn wait_for_exit(id: u32) -> io::Result<()> {
     wait_without_reaping(id, libc::WEXITED | libc::WNOWAIT).map(|_| ())
 }
 
-pub(crate) fn has_exited(id: u32) -> io::Result<bool> {
+pub fn has_exited(id: u32) -> io::Result<bool> {
     match wait_without_reaping(id, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) {
         Err(error) if error.kind() == io::ErrorKind::Interrupted => Ok(false),
         result => result,
@@ -33,7 +37,7 @@ fn wait_without_reaping(id: u32, flags: libc::c_int) -> io::Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
-pub(crate) fn terminate_group(child: &mut Child) -> io::Result<ExitStatus> {
+pub fn terminate_group(child: &mut Child) -> io::Result<ExitStatus> {
     if let Ok(group) = libc::pid_t::try_from(child.id())
         && group > 0
     {
@@ -41,6 +45,59 @@ pub(crate) fn terminate_group(child: &mut Child) -> io::Result<ExitStatus> {
     }
     let _ = child.kill();
     child.wait()
+}
+
+const CAPTURE_LIMIT: usize = 64 * 1024;
+
+pub fn output_with_timeout(cmd: &mut Command, timeout: Duration) -> io::Result<Output> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    start_in_new_session(cmd);
+    let mut child = cmd.spawn()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let drains = spawn_drain(child.stdout.take(), 0, tx.clone()).and_then(|()| spawn_drain(child.stderr.take(), 1, tx.clone()));
+    if let Err(error) = drains {
+        let _ = terminate_group(&mut child);
+        return Err(error);
+    }
+    drop(tx);
+    let started = Instant::now();
+    loop {
+        match has_exited(child.id()) {
+            Ok(true) => break,
+            Ok(false) if started.elapsed() < timeout => std::thread::sleep(Duration::from_millis(15)),
+            Ok(false) => {
+                let _ = terminate_group(&mut child);
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "the command did not finish in time"));
+            }
+            Err(error) => {
+                let _ = terminate_group(&mut child);
+                return Err(error);
+            }
+        }
+    }
+    let status = terminate_group(&mut child)?;
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_secs(1)) {
+            Ok((0, bytes)) => stdout = bytes,
+            Ok((_, bytes)) => stderr = bytes,
+            Err(_) => break,
+        }
+    }
+    Ok(Output { status, stdout, stderr })
+}
+
+fn spawn_drain<R: Read + Send + 'static>(pipe: Option<R>, tag: u8, tx: std::sync::mpsc::Sender<(u8, Vec<u8>)>) -> io::Result<()> {
+    std::thread::Builder::new().name("feeder-command-output".into()).spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = (&mut pipe).take(CAPTURE_LIMIT as u64).read_to_end(&mut buf);
+            let _ = io::copy(&mut pipe, &mut io::sink());
+        }
+        let _ = tx.send((tag, buf));
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -91,5 +148,7 @@ mod tests {
         child.wait().unwrap();
         assert!(!is_alive(pid), "pid {pid} was reaped but still reports alive");
         assert!(!is_alive(1_i64 << 40), "a pid outside pid_t's range is never alive");
+        assert!(!is_alive(0), "pid 0 means the caller's process group, not a process");
+        assert!(!is_alive(-1), "pid -1 means every process, not one process");
     }
 }

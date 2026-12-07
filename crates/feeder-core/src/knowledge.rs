@@ -5,8 +5,8 @@ use std::str::FromStr;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::gardener::{MAX_EDITS_PER_RUN, Run, Scope, SessionMode};
-use crate::{Error, Kind, Page, PageDraft, Result, Standing, Store, now_ms, secret_in};
+use crate::gardener::{CuratorRuns, MAX_EDITS_PER_RUN, Run, Scope, SessionMode};
+use crate::{Error, Kind, Page, PageDraft, Result, Standing, Store, now_ms, reject_control_chars, secret_in};
 
 pub const GARDENER: &str = "Gardener";
 
@@ -299,6 +299,44 @@ const FLAG_COLS: &str = "id, kind, page_id, project_id, agent, note, suggestion,
 const CHANGE_COLS: &str = "c.id, c.page_id, c.page_title, c.action, c.agent, c.reason, c.before, c.created_at, c.reverted_at, c.undoes, c.source_updates, c.gardener_run_id, c.source_flags";
 const PROPOSAL_COLS: &str = "id, run_id, action, page_id, project_id, kind, topic, title, tags, body, before_body, reason, source_flags, source_updates, status, change_id, created_at";
 
+pub fn normalize_flag_text(note: &str, suggestion: Option<&str>) -> Result<(String, Option<String>)> {
+    let note = note.trim().to_string();
+    let count = note.chars().count();
+    if !FLAG_NOTE_CHARS.contains(&count) {
+        return Err(Error::Invalid(format!(
+            "say what's missing or wrong in {}–{} characters (got {count})",
+            FLAG_NOTE_CHARS.start(),
+            FLAG_NOTE_CHARS.end()
+        )));
+    }
+    let suggestion = suggestion.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    if let Some(s) = &suggestion
+        && s.chars().count() > FLAG_SUGGESTION_MAX_CHARS
+    {
+        return Err(Error::Invalid(format!("keep the suggestion under {FLAG_SUGGESTION_MAX_CHARS} characters")));
+    }
+    reject_control_chars("flag note", &note)?;
+    if let Some(s) = &suggestion {
+        reject_control_chars("flag suggestion", s)?;
+    }
+    for text in std::iter::once(&note).chain(suggestion.as_ref()) {
+        if let Some(what) = secret_in(text) {
+            return Err(Error::Invalid(format!("this flag looks like it contains {what}; leave secrets out")));
+        }
+    }
+    Ok((note, suggestion))
+}
+
+fn check_curator_budget(run: &Run) -> Result<()> {
+    if run.mode == SessionMode::Ask {
+        return Err(Error::Invalid("this Curator session is read-only".into()));
+    }
+    if usize::try_from(run.edits).unwrap_or(usize::MAX) >= MAX_EDITS_PER_RUN {
+        return Err(Error::Invalid(format!("this session has made its {MAX_EDITS_PER_RUN} changes; leave the rest for the next session")));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn flag_knowledge(&self, flag: NewFlag, agent: &str) -> Result<Flag> {
         self.flag_knowledge_with_source(flag, agent, None)
@@ -324,43 +362,22 @@ impl Store {
         if let Some(flag) = existing {
             return Ok(flag);
         }
-        let flag = self.insert_flag(
-            NewFlag {
-                kind: FlagKind::Missing,
-                page_id: None,
-                project_id: Some(update.project_id),
-                note: "Look for a reusable lesson in this Feed update and its replies.".into(),
-                suggestion: None,
-            },
-            author,
-            Some(update_id),
-        )?;
+        let new_flag = NewFlag {
+            kind: FlagKind::Missing,
+            page_id: None,
+            project_id: Some(update.project_id),
+            note: "Look for a reusable lesson in this Feed update and its replies.".into(),
+            suggestion: None,
+        };
+        let flag = self.insert_flag(new_flag, author, Some(update_id))?;
         tx.commit()?;
         Ok(flag)
     }
 
     fn insert_flag(&self, flag: NewFlag, agent: &str, source_update_id: Option<i64>) -> Result<Flag> {
-        let note = flag.note.trim().to_string();
-        let count = note.chars().count();
-        if !FLAG_NOTE_CHARS.contains(&count) {
-            return Err(Error::Invalid(format!(
-                "say what's missing or wrong in {}–{} characters (got {count})",
-                FLAG_NOTE_CHARS.start(),
-                FLAG_NOTE_CHARS.end()
-            )));
-        }
-        let suggestion = flag.suggestion.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-        if let Some(s) = &suggestion
-            && s.chars().count() > FLAG_SUGGESTION_MAX_CHARS
-        {
-            return Err(Error::Invalid(format!("keep the suggestion under {FLAG_SUGGESTION_MAX_CHARS} characters")));
-        }
-        for text in std::iter::once(&note).chain(suggestion.as_ref()) {
-            if let Some(what) = secret_in(text) {
-                return Err(Error::Invalid(format!("this flag looks like it contains {what}; leave secrets out")));
-            }
-        }
-        if let Some(id) = flag.page_id
+        let NewFlag { kind, page_id, project_id, note: raw_note, suggestion: raw_suggestion } = flag;
+        let (note, suggestion) = normalize_flag_text(&raw_note, raw_suggestion.as_deref())?;
+        if let Some(id) = page_id
             && self.page(id)?.is_none()
         {
             return Err(Error::NotFound(format!("no Library note {id}")));
@@ -368,7 +385,7 @@ impl Store {
         self.conn.execute(
             "INSERT INTO knowledge_flags (kind, page_id, project_id, agent, note, suggestion, status, created_at, source_update_id)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'open', ?7, ?8)",
-            params![flag.kind.as_str(), flag.page_id, flag.project_id, agent.trim(), note, suggestion, now_ms(), source_update_id],
+            params![kind.as_str(), page_id, project_id, agent.trim(), note, suggestion, now_ms(), source_update_id],
         )?;
         let id = self.conn.last_insert_rowid();
         self.flag(id)?.ok_or_else(|| Error::NotFound(format!("flag {id} vanished")))
@@ -441,10 +458,17 @@ impl Store {
             return Err(Error::NotFound(format!("no Library change {change}")));
         }
         let note = note.trim().to_string();
-        self.conn.execute(
-            "UPDATE knowledge_flags SET status = ?1, resolution = ?2, resolved_by = ?3, change_id = ?4, resolved_at = ?5 WHERE id = ?6",
+        reject_control_chars("flag resolution", &note)?;
+        reject_control_chars("flag resolver", by)?;
+        let changed = self.conn.execute(
+            "UPDATE knowledge_flags SET status = ?1, resolution = ?2, resolved_by = ?3, change_id = ?4, resolved_at = ?5
+             WHERE id = ?6 AND status = 'open'",
             params![status.as_str(), (!note.is_empty()).then_some(note), by.trim(), change_id, now_ms(), id],
         )?;
+        if changed == 0 {
+            let current = self.flag(id)?.ok_or_else(|| Error::NotFound(format!("no flag {id}")))?;
+            return Err(Error::Invalid(format!("flag {id} is already {}", current.status.as_str())));
+        }
         self.flag(id)?.ok_or_else(|| Error::NotFound(format!("no flag {id}")))
     }
 
@@ -455,22 +479,30 @@ impl Store {
         Ok(result)
     }
 
-    pub fn is_curator_chat_run(&self, run_id: i64) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM curator_chats WHERE run_id = ?1)", [run_id], |r| r.get(0))?)
-    }
-
-    pub fn curate_gardener_run(&self, run_id: i64, curation: Curation, provenance: &Provenance) -> Result<Curated> {
+    pub fn curate_gardener_run(
+        &self,
+        runs: &impl CuratorRuns,
+        run_id: i64,
+        curation: Curation,
+        provenance: &Provenance,
+    ) -> Result<Curated> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let (curation, evidence) = self.prepare_gardener_curation(run_id, curation, provenance)?;
+        let (curation, evidence) = self.prepare_gardener_curation(runs, run_id, curation, provenance)?;
         let result = self.curate_inner(curation, GARDENER, &evidence, Some(run_id))?;
-        tx.execute("UPDATE gardener_runs SET edits = edits + 1 WHERE id = ?1", [run_id])?;
+        runs.bump_edits(run_id)?;
         tx.commit()?;
         Ok(result)
     }
 
-    pub fn propose_gardener_run(&self, run_id: i64, curation: Curation, provenance: &Provenance) -> Result<Proposal> {
+    pub fn propose_gardener_run(
+        &self,
+        runs: &impl CuratorRuns,
+        run_id: i64,
+        curation: Curation,
+        provenance: &Provenance,
+    ) -> Result<Proposal> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let (curation, evidence) = self.prepare_gardener_curation(run_id, curation, provenance)?;
+        let (curation, evidence) = self.prepare_gardener_curation(runs, run_id, curation, provenance)?;
         let reason = evidence.reason.trim().to_string();
         if reason.chars().count() > REASON_MAX_CHARS {
             return Err(Error::Invalid(format!("keep the reason under {REASON_MAX_CHARS} characters")));
@@ -495,7 +527,9 @@ impl Store {
                 }
                 (ChangeAction::Created, None, project_id, draft, None)
             }
-            Curation::CreateShared { .. } => unreachable!("resolved in prepare_gardener_curation"),
+            Curation::CreateShared { .. } => {
+                return Err(Error::Invalid("a shared draft must be resolved before it reaches the change log".into()));
+            }
             Curation::Revise { page_id, draft } => {
                 let old = self.page(page_id)?.ok_or_else(|| Error::NotFound(format!("no Library note {page_id}")))?;
                 let draft = draft.checked()?;
@@ -539,7 +573,7 @@ impl Store {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        tx.execute("UPDATE gardener_runs SET edits = edits + 1 WHERE id = ?1", [run_id])?;
+        runs.bump_edits(run_id)?;
         tx.commit()?;
         self.curator_proposal(id)?.ok_or_else(|| Error::NotFound(format!("proposal {id} vanished")))
     }
@@ -566,23 +600,23 @@ impl Store {
         rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().collect()
     }
 
-    pub fn curator_proposals_for_chat(&self, run_id: i64) -> Result<Vec<Proposal>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT {PROPOSAL_COLS} FROM curator_proposals
-             WHERE run_id = ?1 OR run_id IN (SELECT run_id FROM curator_chats WHERE archived_under = ?1)
-             ORDER BY id DESC"
-        ))?;
-        let rows = stmt.query_map([run_id], proposal_row)?;
+    pub fn curator_proposals_for_chat(&self, runs: &impl CuratorRuns, run_id: i64) -> Result<Vec<Proposal>> {
+        let roots = runs.chat_roots(run_id)?;
+        let placeholders = vec!["?"; roots.len()].join(",");
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT {PROPOSAL_COLS} FROM curator_proposals WHERE run_id IN ({placeholders}) ORDER BY id DESC"))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(roots), proposal_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().collect()
     }
 
-    pub fn curator_changes_for_chat(&self, run_id: i64) -> Result<Vec<Change>> {
+    pub fn curator_changes_for_chat(&self, runs: &impl CuratorRuns, run_id: i64) -> Result<Vec<Change>> {
+        let roots = runs.chat_roots(run_id)?;
+        let placeholders = vec!["?"; roots.len()].join(",");
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT {CHANGE_COLS} FROM notebook_changes c
-             WHERE c.gardener_run_id = ?1 OR c.gardener_run_id IN (SELECT run_id FROM curator_chats WHERE archived_under = ?1)
-             ORDER BY c.id DESC"
+            "SELECT {CHANGE_COLS} FROM notebook_changes c WHERE c.gardener_run_id IN ({placeholders}) ORDER BY c.id DESC"
         ))?;
-        let rows = stmt.query_map([run_id], change_row)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(roots), change_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?.into_iter().collect()
     }
 
@@ -642,8 +676,15 @@ impl Store {
         self.curator_proposal(id)?.ok_or_else(|| Error::NotFound(format!("no proposal {id}")))
     }
 
-    fn prepare_gardener_curation(&self, run_id: i64, curation: Curation, provenance: &Provenance) -> Result<(Curation, Provenance)> {
-        let run = self.curator_run_with_budget(run_id)?;
+    fn prepare_gardener_curation(
+        &self,
+        runs: &impl CuratorRuns,
+        run_id: i64,
+        curation: Curation,
+        provenance: &Provenance,
+    ) -> Result<(Curation, Provenance)> {
+        let run = runs.active_run(run_id)?;
+        check_curator_budget(&run)?;
         let mut evidence = provenance.clone();
         let mut evidence_projects: Vec<i64> = Vec::new();
         let mut push_project = |source: Option<i64>| {
@@ -714,42 +755,6 @@ impl Store {
         Ok((resolved, evidence))
     }
 
-    pub fn dismiss_gardener_flag(&self, run_id: i64, id: i64, reason: String) -> Result<Flag> {
-        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let run = self.curator_run_with_budget(run_id)?;
-        self.gardener_flag(run.scope, id)?;
-        let reason = reason.trim();
-        if reason.is_empty() || reason.chars().count() > REASON_MAX_CHARS || secret_in(reason).is_some() {
-            return Err(Error::Invalid(format!("give a reason of 1–{REASON_MAX_CHARS} characters without secrets")));
-        }
-        let flag = self.close_flag(id, FlagOutcome::Dismissed { note: reason.to_string() }, GARDENER)?;
-        tx.execute(
-            "INSERT INTO curator_flag_dismissals (run_id, flag_id, reason, dismissed_at) VALUES (?1, ?2, ?3, ?4)",
-            params![run_id, id, reason, now_ms()],
-        )?;
-        tx.execute("UPDATE gardener_runs SET edits = edits + 1 WHERE id = ?1", [run_id])?;
-        tx.commit()?;
-        Ok(flag)
-    }
-
-    pub fn curator_dismissed_flag_ids(&self, run_id: i64) -> Result<Vec<i64>> {
-        let mut statement = self.conn.prepare("SELECT flag_id FROM curator_flag_dismissals WHERE run_id = ?1 ORDER BY rowid")?;
-        Ok(statement.query_map([run_id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    fn curator_run_with_budget(&self, run_id: i64) -> Result<Run> {
-        let run = self.active_gardener_run(run_id)?;
-        if run.mode == SessionMode::Ask {
-            return Err(Error::Invalid("this Curator session is read-only".into()));
-        }
-        if usize::try_from(run.edits).unwrap_or(usize::MAX) >= MAX_EDITS_PER_RUN {
-            return Err(Error::Invalid(format!(
-                "this session has made its {MAX_EDITS_PER_RUN} changes; leave the rest for the next session"
-            )));
-        }
-        Ok(run)
-    }
-
     fn flag_project(&self, flag: &Flag) -> Result<Option<i64>> {
         match (flag.project_id, flag.page_id) {
             (None, Some(id)) => Ok(self.page(id)?.and_then(|p| p.project_id)),
@@ -777,6 +782,8 @@ impl Store {
         if reason.chars().count() > REASON_MAX_CHARS {
             return Err(Error::Invalid(format!("keep the reason under {REASON_MAX_CHARS} characters")));
         }
+        reject_control_chars("change reason", reason)?;
+        reject_control_chars("change author", author)?;
         if author == GARDENER {
             self.check_gardener_edit(&curation, provenance)?;
         }
@@ -1102,7 +1109,10 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             created_at INTEGER NOT NULL,
             reverted_at INTEGER,
             undoes INTEGER REFERENCES notebook_changes(id) ON DELETE SET NULL,
-            source_updates TEXT
+            source_updates TEXT,
+            gardener_run_id INTEGER,
+            source_flags TEXT,
+            after_state TEXT
         );
         CREATE INDEX IF NOT EXISTS notebook_changes_by_page ON notebook_changes(page_id, id DESC);
         CREATE INDEX IF NOT EXISTS notebook_changes_by_time ON notebook_changes(created_at DESC, id DESC);
@@ -1119,7 +1129,8 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             resolved_by TEXT,
             change_id INTEGER REFERENCES notebook_changes(id) ON DELETE SET NULL,
             created_at INTEGER NOT NULL,
-            resolved_at INTEGER
+            resolved_at INTEGER,
+            source_update_id INTEGER REFERENCES updates(id) ON DELETE SET NULL
         );
         CREATE INDEX IF NOT EXISTS knowledge_flags_by_status ON knowledge_flags(status, created_at DESC, id DESC);
         CREATE TABLE IF NOT EXISTS curator_proposals (
@@ -1376,74 +1387,6 @@ mod tests {
     }
 
     #[test]
-    fn curator_dismissals_are_logged_and_share_the_page_edit_budget() {
-        use crate::gardener::Backend;
-
-        let scratch = temp_store("dismissal-budget");
-        let store = &scratch.store;
-        let run = store.start_gardener_run(Backend::Codex).unwrap();
-        let mut dismissed = Vec::new();
-        for n in 0..MAX_EDITS_PER_RUN - 1 {
-            let flag = store.flag_knowledge(missing(&format!("Potential evidence gap {n}")), "Codex").unwrap();
-            assert!(store.dismiss_gardener_flag(run, flag.id, " ".into()).is_err());
-            store.dismiss_gardener_flag(run, flag.id, "The current internal guide already answers it.".into()).unwrap();
-            dismissed.push(flag.id);
-        }
-        let gap = store.flag_knowledge(missing("A new release step"), "Codex").unwrap();
-        store
-            .curate_gardener_run(
-                run,
-                Curation::Create { draft: draft("Release smoke test", "Run the smoke test before signing."), project_id: None },
-                &cites("Record the new step", &[gap.id]),
-            )
-            .unwrap();
-        let extra = store.flag_knowledge(missing("Something else to check"), "Codex").unwrap();
-        assert!(store.dismiss_gardener_flag(run, extra.id, "The release guide covers it.".into()).is_err());
-        assert_eq!(store.flag(extra.id).unwrap().unwrap().status, FlagStatus::Open);
-        assert_eq!(store.curator_dismissed_flag_ids(run).unwrap(), dismissed);
-        assert_eq!(store.gardener_run(run).unwrap().unwrap().edits, 5);
-    }
-
-    #[test]
-    fn curator_links_current_local_and_shared_notes_with_provenance() {
-        use crate::{HUMAN_AUTHOR, OnSimilar, gardener::Backend};
-
-        let scratch = temp_store("links");
-        let store = &scratch.store;
-        let alpha = store.project_named("Alpha", None).unwrap();
-        let beta = store.project_named("Beta", None).unwrap();
-        let page = |title, project_id| {
-            store.create_page(draft(title, "Use the signing checklist."), HUMAN_AUTHOR, project_id, OnSimilar::Allow).unwrap()
-        };
-        let local = page("Signing Alpha", Some(alpha.id));
-        let shared = page("Signing checklist", None);
-        let other = page("Signing Beta", Some(beta.id));
-        let archived = page("Signing old builds", Some(alpha.id));
-        store.set_page_standing(archived.id, Standing::Archived).unwrap();
-        let flag =
-            store.flag_knowledge(NewFlag { project_id: Some(alpha.id), ..missing("Missing the signing workflow") }, "Codex").unwrap();
-        let run = store.start_scoped_gardener_run(Backend::Codex, Scope::Project(alpha.id)).unwrap();
-        let provenance = cites("The flag shows a missing workflow.", &[flag.id]);
-        let link = |id| format!("[Signing checklist](feeder://notebook/{id})");
-        let write = |body: &str| {
-            store.curate_gardener_run(
-                run,
-                Curation::Create { draft: draft("Release signing workflow", body), project_id: None },
-                &provenance,
-            )
-        };
-        for id in [other.id, archived.id, i64::MAX] {
-            assert!(write(&link(id)).is_err());
-        }
-        assert_eq!(store.flag(flag.id).unwrap().unwrap().status, FlagStatus::Open);
-        let result = write(&format!("Read {} and {} before you sign.", link(local.id), link(shared.id))).unwrap();
-        assert_eq!(result.change.source_flags, [flag.id]);
-        assert!(result.page.body.contains(&link(shared.id)));
-        store.revert_change(result.change.id, HUMAN_AUTHOR).unwrap();
-        assert_eq!(store.flag(flag.id).unwrap().unwrap().status, FlagStatus::Open);
-    }
-
-    #[test]
     fn a_follow_up_edit_may_cite_the_flag_its_page_already_resolved() {
         let t = temp_store("follow-up");
         let s = &t.store;
@@ -1477,171 +1420,45 @@ mod tests {
     }
 
     #[test]
+    fn flag_text_is_trimmed_and_validated_once_for_every_caller() {
+        let (note, suggestion) =
+            normalize_flag_text("  Missing the site build step  ", Some("  Add it under Development.  ")).expect("valid flag text");
+        assert_eq!(note, "Missing the site build step");
+        assert_eq!(suggestion.as_deref(), Some("Add it under Development."));
+
+        let short = normalize_flag_text("no", None).expect_err("short notes are refused");
+        assert!(short.to_string().contains("4–2000"), "{short}");
+
+        let secret = normalize_flag_text("Use ghp_abcdefghijklmnopqrstuvwxyz0123456789", None).expect_err("secrets are refused");
+        assert!(secret.to_string().contains("API key or token"), "{secret}");
+
+        let blank = normalize_flag_text("A valid note", Some("   ")).expect("blank suggestions are dropped");
+        assert!(blank.1.is_none());
+    }
+
+    #[test]
+    fn flag_text_rejects_terminal_control_characters() {
+        let dir = std::env::temp_dir().join(format!("feeder-flag-control-{}-{}", std::process::id(), fastrand::u32(..)));
+        let store = Store::open(&dir).unwrap();
+        let escape = "\u{1b}[31mred";
+        assert!(store.flag_knowledge(missing(&format!("missing {escape}")), "Codex").is_err());
+        assert!(
+            store.flag_knowledge(NewFlag { suggestion: Some(format!("suggest {escape}")), ..missing("missing rule") }, "Codex").is_err()
+        );
+        let flag = store.flag_knowledge(missing("missing rule."), "Codex").unwrap();
+        assert!(store.close_flag(flag.id, FlagOutcome::Dismissed { note: format!("note {escape}") }, "Codex").is_err());
+        assert!(store.close_flag(flag.id, FlagOutcome::Dismissed { note: "fine".into() }, &format!("Codex{escape}")).is_err());
+        store.close_flag(flag.id, FlagOutcome::Dismissed { note: "fine".into() }, "Codex").unwrap();
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn flag_kinds_parse_from_their_names_and_synonyms() {
         for kind in FlagKind::ALL {
             assert_eq!(kind.as_str().parse::<FlagKind>().expect("round-trips"), kind);
         }
         assert_eq!("Stale".parse::<FlagKind>().expect("synonym"), FlagKind::Outdated);
         assert!("bogus".parse::<FlagKind>().is_err());
-    }
-
-    #[test]
-    fn stale_proposals_preserve_the_note_and_leave_flags_open() {
-        use crate::gardener::Backend;
-
-        let t = temp_store("stale-proposals");
-        let s = &t.store;
-        let title = "Review the release checklist";
-        let original = "Original checklist for a small release.";
-        let page = s.create_page(draft(title, original), "Codex", None, crate::OnSimilar::Refuse).unwrap();
-        let flag = s.flag_knowledge(missing("Missing signing verification"), "Codex").unwrap();
-        let run = s.start_gardener_run(Backend::OpenCode).unwrap();
-        let provenance = cites("Flag names a missing check", &[flag.id]);
-        let proposal = s
-            .propose_gardener_run(
-                run,
-                Curation::Revise { page_id: page.id, draft: draft(title, "Original checklist. Verify signing before publishing.") },
-                &provenance,
-            )
-            .unwrap();
-        let intervening = s.revise_page(page.id, draft("Updated release checklist", original), "Claude Code").unwrap();
-        assert!(s.apply_curator_proposal(proposal.id).is_err());
-        assert_eq!(s.page(page.id).unwrap(), Some(intervening));
-        assert_eq!(s.curator_proposal(proposal.id).unwrap().unwrap().status, ProposalStatus::Pending);
-        assert_eq!(s.flag(flag.id).unwrap().unwrap().status, FlagStatus::Open);
-    }
-
-    #[test]
-    fn upgrading_keeps_existing_revision_proposals_readable_and_requires_a_fresh_proposal_to_apply() {
-        use crate::gardener::Backend;
-
-        let t = temp_store("legacy-proposals");
-        let s = &t.store;
-        let title = "Review the release checklist";
-        let original = "Original checklist for a small release.";
-        let page = s.create_page(draft(title, original), "Codex", None, crate::OnSimilar::Refuse).unwrap();
-        let flag = s.flag_knowledge(missing("Missing signing verification"), "Codex").unwrap();
-        let run = s.start_gardener_run(Backend::OpenCode).unwrap();
-        let provenance = cites("Flag names a missing check", &[flag.id]);
-        let revised = "Verify signing before publishing.";
-        let revision = || Curation::Revise { page_id: page.id, draft: draft(title, revised) };
-        let legacy = s.propose_gardener_run(run, revision(), &provenance).unwrap();
-        s.conn.execute("ALTER TABLE curator_proposals DROP COLUMN before_state", []).unwrap();
-        s.conn.pragma_update(None, "user_version", 0).unwrap();
-
-        let upgraded = Store::open(&t.dir).unwrap();
-        assert_eq!(upgraded.curator_proposal(legacy.id).unwrap(), Some(legacy.clone()));
-        assert!(upgraded.apply_curator_proposal(legacy.id).is_err());
-        assert_eq!(upgraded.page(page.id).unwrap().unwrap().body, original);
-        assert_eq!(upgraded.dismiss_curator_proposal(legacy.id).unwrap().status, ProposalStatus::Dismissed);
-
-        let fresh = upgraded.propose_gardener_run(run, revision(), &provenance).unwrap();
-        assert_eq!(upgraded.apply_curator_proposal(fresh.id).unwrap().page.body, revised);
-    }
-
-    #[test]
-    fn proposals_wait_for_approval_and_apply_or_dismiss_cleanly() {
-        use crate::gardener::Backend;
-
-        let t = temp_store("proposals");
-        let s = &t.store;
-        let flag1 = s.flag_knowledge(missing("Missing changelog check"), "Codex").expect("flag 1");
-        let flag2 = s.flag_knowledge(missing("Missing Sparkle check"), "Codex").expect("flag 2");
-        let run = s.start_gardener_run(Backend::OpenCode).expect("start run");
-
-        let p1 = s
-            .propose_gardener_run(
-                run,
-                Curation::Create { draft: draft("Check the changelog", "Run `scripts/changelog.sh --check`."), project_id: None },
-                &cites("Flag 1 reported the missing check", &[flag1.id]),
-            )
-            .expect("propose create");
-        assert_eq!(p1.status, ProposalStatus::Pending);
-        assert_eq!(p1.action, ChangeAction::Created);
-        assert!(s.pages(&crate::PageFilter::default()).expect("list pages").is_empty(), "not written until applied");
-        assert_eq!(s.flag(flag1.id).expect("read flag").expect("exists").status, FlagStatus::Open);
-
-        let dup = s.propose_gardener_run(
-            run,
-            Curation::Create { draft: draft("Check the changelog", "Duplicate proposal in same run."), project_id: None },
-            &cites("Duplicate", &[flag1.id]),
-        );
-        assert!(dup.is_err(), "duplicate pending proposal in the same session is refused");
-
-        let p2 = s
-            .propose_gardener_run(
-                run,
-                Curation::Create { draft: draft("Fetch Sparkle before clippy", "Use `scripts/fetch-sparkle.sh`."), project_id: None },
-                &cites("Flag 2 reported Sparkle clippy command", &[flag2.id]),
-            )
-            .expect("propose second create");
-
-        let applied = s.apply_curator_proposal(p1.id).expect("apply p1");
-        assert_eq!(applied.page.title, "Check the changelog");
-        assert_eq!(s.flag(flag1.id).expect("read flag 1").expect("exists").status, FlagStatus::Resolved);
-        let p1_after = s.curator_proposal(p1.id).expect("read p1").expect("exists");
-        assert_eq!(p1_after.status, ProposalStatus::Applied);
-        assert_eq!(p1_after.page_id, Some(applied.page.id));
-        assert_eq!(p1_after.change_id, Some(applied.change.id));
-        assert!(s.apply_curator_proposal(p1.id).is_err(), "cannot apply twice");
-
-        let dismissed = s.dismiss_curator_proposal(p2.id).expect("dismiss p2");
-        assert_eq!(dismissed.status, ProposalStatus::Dismissed);
-        assert!(s.dismiss_curator_proposal(p2.id).is_err(), "cannot dismiss twice");
-        assert_eq!(s.flag(flag2.id).expect("read flag 2").expect("exists").status, FlagStatus::Open);
-    }
-
-    #[test]
-    fn global_curator_can_revise_and_create_shared_notes_from_project_evidence() {
-        use crate::gardener::Backend;
-
-        let t = temp_store("shared-curation");
-        let s = &t.store;
-        let alpha = s.project_named("Alpha", None).unwrap();
-        let beta = s.project_named("Beta", None).unwrap();
-        let shared =
-            s.create_page(draft("Shared SQLite rule", "Keep write locks brief."), "Codex", None, crate::OnSimilar::Refuse).unwrap();
-        let alpha_only =
-            s.create_page(draft("Alpha deploy steps", "Run alpha deploy."), "Codex", Some(alpha.id), crate::OnSimilar::Refuse).unwrap();
-        let alpha_flag = s
-            .flag_knowledge(
-                NewFlag { project_id: Some(alpha.id), page_id: Some(shared.id), ..missing("Add busy_timeout guidance") },
-                "Codex",
-            )
-            .unwrap();
-        let beta_update = s
-            .post(
-                beta.id,
-                crate::NewUpdate { agent: "Codex".into(), body: "Done: raised busy_timeout to 5s.".into(), ..Default::default() },
-            )
-            .unwrap();
-        let run = s.start_gardener_run(Backend::Codex).unwrap();
-
-        let revised = s
-            .propose_gardener_run(
-                run,
-                Curation::Revise { page_id: shared.id, draft: draft("Shared SQLite rule", "Keep write locks brief and set busy_timeout.") },
-                &Provenance { reason: "Observed across Alpha and Beta".into(), flags: vec![alpha_flag.id], updates: vec![beta_update.id] },
-            )
-            .expect("revise shared note with multi-project evidence");
-        assert_eq!(revised.project_id, None);
-        assert_eq!(s.apply_curator_proposal(revised.id).unwrap().page.project_id, None);
-
-        let created_shared = s
-            .propose_gardener_run(
-                run,
-                Curation::CreateShared { draft: draft("Cross-project lock rule", "Always copy media before SQLite transactions.") },
-                &Provenance { reason: "Applies everywhere".into(), flags: vec![], updates: vec![beta_update.id] },
-            )
-            .expect("create shared note from single project update");
-        assert_eq!(created_shared.project_id, None);
-
-        let cross_project = s.propose_gardener_run(
-            run,
-            Curation::Revise { page_id: alpha_only.id, draft: draft("Alpha deploy steps", "Wrong project edit.") },
-            &Provenance { reason: "Beta update".into(), flags: vec![], updates: vec![beta_update.id] },
-        );
-        assert!(cross_project.is_err(), "project-specific notes reject foreign project evidence");
     }
 
     #[test]

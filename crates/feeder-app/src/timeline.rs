@@ -3,138 +3,450 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use feeder_core::{FeedUpdate, ProjectSummary, ago, day_key, day_label};
-use rune::{Cursor, El, GrowthSpec, Key, KeyEvent, ScrollPos, ScrollSpec, Transition, Tx, col, el, memo, row, text, text_input};
-use rune_kit::{Button, ButtonVariant, ControlSize, Divider, Kit, MarkdownStyle, Menu, MenuItem, Placement, Spinner, scroll_bar};
+use rune::{Cursor, El, GrowthSpec, Icon, Key, KeyEvent, ScrollPos, ScrollSpec, Transition, Tx, col, el, memo, row, text};
+use rune_kit::shell::{SidebarPeek, SidebarToggle};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Divider, Kit, MarkdownStyle, MenuItem, SidebarHeader, SidebarRow, Spinner, SplitView, TextInput,
+    Toolbar, context_menu, scroll_bar,
+};
 
+use crate::notebook::CRUMB_PAD;
 use crate::style::{self, Palette};
 use crate::watch::TIMELINE_PAGE;
-use crate::{CopyTarget, State, agents, chrome, feed, orb};
+use crate::{HomeFilter, State, agents, feed, home, orb};
 
-const COLUMN: f32 = 660.0;
-const AVATAR: f32 = 32.0;
+const FEED_MAX_W: f32 = 720.0;
+const FEED_PAD: f32 = 32.0;
+const AVATAR: f32 = 28.0;
 const GUTTER: f32 = 12.0;
 const PRELOAD: f32 = 1200.0;
 
-pub fn view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
-    let total: i64 = s.projects.iter().filter(|p| !p.project.archived).map(|p| p.updates).sum();
-    let visible = s.filtered_timeline();
-    let query = s.feed_search.text.trim();
-    let unfiltered = s.branch_filter.is_none() && query.is_empty();
-    let more = unfiltered && (visible.len() as i64) < total;
+static ALL_ACTIVITY_ICON: Icon = Icon {
+    name: "feed-all-activity",
+    view: 16.0,
+    body: r#"<path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h7.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
+};
 
-    let anyone_working = s.projects.iter().any(|p| !p.project.archived && p.active_pulse.is_some());
+static NEEDS_YOU_ICON: Icon = Icon {
+    name: "feed-needs-you",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 5.1v3.3" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/><circle cx="8" cy="10.75" r="0.8" fill="currentColor"/>"#,
+};
+
+static WORKING_ICON: Icon = Icon {
+    name: "feed-working",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" fill="none" stroke-dasharray="6.5 3.5"/><circle cx="8" cy="8" r="1.75" fill="currentColor"/>"#,
+};
+
+pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let reading_project = s.nav.open.is_some();
+    let body = if let Some(id) = s.nav.open {
+        feed::project_content(s, id, p, k, reduced_motion, layer)
+    } else {
+        all_activity_view(s, p, k, layer)
+    };
+
+    let scroll_key = match s.nav.open {
+        Some(id) => format!("feed-scroll-project-{id}"),
+        None => format!("feed-scroll-all-{:?}", s.nav.home_filter),
+    };
+
+    let inner = col().w_full().items_center().px(FEED_PAD).pt(24.0).pb(80.0).child(body);
+    let mut viewport = col().w_full().grow(1.0).min_h(0.0).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0);
+
+    if s.nav.open.is_none() {
+        let total: i64 = s.projects.iter().filter(|sum| !sum.project.archived).map(|sum| sum.updates).sum();
+        let visible = s.filtered_timeline();
+        let query = s.search.feed.text.trim();
+        let unfiltered = s.nav.branch_filter.is_none() && query.is_empty() && s.nav.home_filter == HomeFilter::All;
+        let more = unfiltered && (visible.len() as i64) < total;
+        let watcher = s.watcher.clone();
+        let asked = s.timeline_asked.clone();
+        let next = s.timeline.len().max(s.timeline_limit) + TIMELINE_PAGE;
+        viewport = viewport.on_scroll_offset(move |at: ScrollPos| {
+            if more && at.offset[1] + PRELOAD >= at.max[1] {
+                request(&asked, next, watcher.as_ref());
+            }
+        });
+    }
+
+    let scroll_area = scroll_bar(k, "feed-scroll-area", &scroll_key, viewport).w_full().grow(1.0).min_h(0.0).transition(Transition::none());
+    let main_area = col().key("feed-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(scroll_area);
+    let toolbar = Toolbar::new()
+        .leading(toolbar_breadcrumb(s, p, k))
+        .trailing(crate::widgets::tabs(s, k))
+        .trailing(crate::widgets::curator_button(s, p));
+
+    SplitView::new(main_area)
+        .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k, reduced_motion, layer))
+        .toolbar(toolbar)
+        .titlebar_inset(inset)
+        .frame_inset(style::PANE_INSET)
+        .sidebar_toggle(SidebarToggle::new().in_header().past_lights(10.0))
+        .sidebar_peek(SidebarPeek::new())
+        .reduced_motion(reduced_motion)
+        .build(&if reading_project { style::pane_kit(k, p) } else { style::open_pane_kit(k, p) })
+}
+
+fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
+    let sep = || text("/").font(style::META).color(p.text_3).px(2.0);
+    let crumb_btn = |key: &str, label: &str| {
+        Button::new(label.to_string()).variant(ButtonVariant::GhostMuted).control_size(ControlSize::Small).build(k).key(key.to_string())
+    };
+    let row_el = row().key("feed-breadcrumb").gap(2.0).center_y().shrink().min_w(0.0).instant_changes();
+
+    if let Some(id) = s.nav.open {
+        let name = s.summary(id).map_or("Project", |sum| sum.project.name.as_str()).to_string();
+        return row_el
+            .child(crumb_btn("feed-crumb-root", "Feed").on_press(|s: &mut State| s.close_project()))
+            .child(sep())
+            .child(text(name).font(style::CONTROL).color(p.text).truncate().shrink().min_w(0.0).max_w(260.0).px(CRUMB_PAD));
+    }
+
+    match s.nav.home_filter {
+        HomeFilter::All => row_el.child(text("Feed").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+        HomeFilter::NeedsYou => row_el
+            .child(crumb_btn("feed-crumb-root", "Feed").on_press(|s: &mut State| s.nav.home_filter = HomeFilter::All))
+            .child(sep())
+            .child(text("Needs you").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+        HomeFilter::Working => row_el
+            .child(crumb_btn("feed-crumb-root", "Feed").on_press(|s: &mut State| s.nav.home_filter = HomeFilter::All))
+            .child(sep())
+            .child(text("Working").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+    }
+}
+
+fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let mut search_input = TextInput::new(&s.search.feed)
+        .placeholder("Search updates")
+        .label("Search updates")
+        .leading_icon(k.glyph.search)
+        .width(None)
+        .on_edit(|s: &mut State| &mut s.search.feed)
+        .on_change(|s: &mut State, _| s.sync_search())
+        .on_key(|s: &mut State, e: &KeyEvent, _| {
+            if matches!(e.key, Key::Escape) {
+                if !s.search.feed.text.is_empty() {
+                    s.search.feed.text.clear();
+                    s.sync_search();
+                    return true;
+                }
+                if s.search.feed.focused {
+                    s.search.feed.focused = false;
+                    return true;
+                }
+            }
+            false
+        });
+    if !s.search.feed.text.is_empty() {
+        search_input = search_input.clear_button();
+    }
+    let search = search_input.build(k).key("feed-search");
+
+    let unseen = s.unseen_count();
+    let needs_count = s.projects.iter().filter(|sum| !sum.project.archived && sum.needs_you).count();
+    let working_count = s.projects.iter().filter(|sum| !sum.project.archived && sum.active_pulse.is_some()).count();
+
+    let mut all_row = SidebarRow::new("All Activity")
+        .icon(&ALL_ACTIVITY_ICON)
+        .selected(s.nav.open.is_none() && s.nav.home_filter == HomeFilter::All)
+        .on_select(|s: &mut State, _| {
+            s.close_project();
+            s.nav.home_filter = HomeFilter::All;
+        });
+    if unseen > 0 {
+        all_row = all_row.badge(unseen.to_string());
+    }
+    let mut shelves = col().w_full().gap(2.0).role("list").label("Activity filters").child(all_row.build(k).key("feed-shelf-all"));
+
+    if needs_count > 0 || s.nav.home_filter == HomeFilter::NeedsYou {
+        let mut needs_row = SidebarRow::new("Needs You")
+            .icon(&NEEDS_YOU_ICON)
+            .selected(s.nav.open.is_none() && s.nav.home_filter == HomeFilter::NeedsYou)
+            .on_select(|s: &mut State, _| {
+                s.close_project();
+                s.nav.home_filter = HomeFilter::NeedsYou;
+            });
+        if needs_count > 0 {
+            needs_row = needs_row.badge(needs_count.to_string());
+        }
+        shelves = shelves.child(needs_row.build(k).key("feed-shelf-needs"));
+    }
+
+    if working_count > 0 || s.nav.home_filter == HomeFilter::Working {
+        let mut working_row = SidebarRow::new("Working")
+            .icon(&WORKING_ICON)
+            .selected(s.nav.open.is_none() && s.nav.home_filter == HomeFilter::Working)
+            .on_select(|s: &mut State, _| {
+                s.close_project();
+                s.nav.home_filter = HomeFilter::Working;
+            });
+        if working_count > 0 {
+            working_row = working_row.badge(working_count.to_string());
+        }
+        shelves = shelves.child(working_row.build(k).key("feed-shelf-working"));
+    }
+
+    let header = col().key("feed-sidebar-header").w_full().px(10.0).pt(4.0).pb(8.0).gap(8.0).child(search).child(shelves);
+
+    let active = home::ordered_all_active(s);
+    let archived: Vec<&ProjectSummary> = s.projects.iter().filter(|sum| sum.project.archived).collect();
+
+    let mut sb = col().key("feed-sidebar").w_full().h_full().gap(4.0).child(header);
+    let mut head = SidebarHeader::new("Projects");
+    if !active.is_empty() {
+        head = head.count(active.len());
+    }
+    sb = sb.child(head.build(k).key("feed-projects-head"));
+
+    if active.is_empty() {
+        sb = sb.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .px(16.0)
+                .py(12.0)
+                .child(text("Projects appear here once an agent posts an update.").font(style::META).color(p.text_3).wrap()),
+        );
+    } else {
+        let mut list = col().w_full().px(8.0).gap(2.0).role("list").label("Projects");
+        for sum in active {
+            list = list.child(project_sidebar_row(s, sum, p, k, reduced_motion, layer));
+        }
+        let viewport = col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(12.0);
+        sb = sb.child(scroll_bar(k, "feed-projects-scroll", "feed-projects-list", viewport).w_full().grow(1.0).min_h(0.0));
+    }
+
+    if !archived.is_empty() {
+        let mut footer = col().key("feed-sidebar-footer").w_full().px(8.0).py(8.0).gap(4.0).child(Divider::horizontal().build(k)).child(
+            SidebarRow::new("Archived")
+                .badge(archived.len().to_string())
+                .selected(s.nav.show_archived)
+                .on_select(|s: &mut State, _| s.nav.show_archived = !s.nav.show_archived)
+                .build(k)
+                .key("feed-shelf-archived"),
+        );
+        if s.nav.show_archived {
+            let mut arch_list = col().w_full().max_h(160.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(8.0);
+            for sum in archived {
+                arch_list = arch_list.child(project_sidebar_row(s, sum, p, k, reduced_motion, layer));
+            }
+            footer = footer.child(arch_list);
+        }
+        sb = sb.child(footer);
+    }
+
+    sb
+}
+
+fn project_sidebar_row(s: &State, summary: &ProjectSummary, p: &Palette, k: &Kit, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let id = summary.project.id;
+    let archived = summary.project.archived;
+    let pinned = summary.project.pinned;
+    let unseen = summary.unseen();
+    let selected = s.nav.open == Some(id);
+
+    let mut orb_el = orb::orb(&summary.project.orb, 18.0);
+    if archived {
+        orb_el = orb_el.opacity(0.62);
+    }
+    let mut orb_box = el().size(18.0, 18.0);
+    if summary.active_pulse.is_some() && !archived {
+        let phase = if reduced_motion { 0.65 } else { ((s.clock * 1.4).sin() as f32) * 0.5 + 0.5 };
+        orb_box = orb_box.child(orb::pulse_halo(&summary.project.orb, 18.0, phase));
+    }
+    orb_box = orb_box.child(orb_el);
+
+    let mut words = col().grow(1.0).min_w(0.0).gap(1.0).child(
+        text(summary.project.name.clone()).font(style::CONTROL).color(if selected || unseen { p.text } else { p.text_2 }).truncate(),
+    );
+    if s.settings.show_folders
+        && summary.project.renamed()
+        && let Some(folder) = summary.project.folder()
+    {
+        words = words.child(text(folder).font(style::META).color(p.text_3).truncate());
+    }
+
+    let mut row_el = row()
+        .key(format!("feed-proj-{id}"))
+        .role("button")
+        .label(summary.project.name.clone())
+        .focusable(true)
+        .focus_ring(2.0, 0.0, k.c.border_focus)
+        .w_full()
+        .min_h(32.0)
+        .px(8.0)
+        .py(4.0)
+        .gap(8.0)
+        .center_y()
+        .radius(7.0)
+        .fill(if selected { k.c.layer_02 } else { rune::Color::TRANSPARENT })
+        .hover(p.hover)
+        .press_scale(0.985)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.open_project(id))
+        .on_secondary_press(move |s: &mut State, ptr, _| s.nav.orb_menu = Some((id, ptr)))
+        .child(orb_box)
+        .child(words);
+
+    if pinned && !archived {
+        row_el = row_el.child(text("★").font(style::META).color(p.text_3));
+    }
+    if summary.needs_you && !archived {
+        row_el = row_el.child(el().size(6.0, 6.0).radius(3.0).fill(p.amber));
+    } else if summary.active_pulse.is_some() && !archived {
+        row_el = row_el.child(el().size(6.0, 6.0).radius(3.0).fill(p.live));
+    } else if unseen && !archived {
+        row_el = row_el.child(el().size(6.0, 6.0).radius(3.0).fill(p.text_3.alpha(0.6)));
+    }
+
+    let point = s.nav.orb_menu.and_then(|(mid, ptr)| (mid == id).then_some(ptr));
+    let mut ctx =
+        context_menu(format!("orb-ctx-{id}"), row_el, point).item(MenuItem::new("Open").on_select(move |s: &mut State| s.open_project(id)));
+    if unseen {
+        ctx = ctx.item(MenuItem::new("Mark as Read").on_select(move |s: &mut State| s.mark_seen(id)));
+    }
+    ctx = ctx.item(MenuItem::new(if pinned { "Unpin" } else { "Pin to Front" }).on_select(move |s: &mut State| s.set_pinned(id, !pinned)));
+    if let Some(path) = summary.project.path.clone() {
+        ctx = ctx.item(MenuItem::new("Show in Finder").on_select(move |s: &mut State| {
+            s.nav.orb_menu = None;
+            crate::widgets::reveal_path(&path);
+        }));
+    }
+    ctx.separator()
+        .item(MenuItem::new(if archived { "Unarchive" } else { "Archive" }).on_select(move |s: &mut State| s.set_archived(id, !archived)))
+        .on_close(|s: &mut State| s.nav.orb_menu = None)
+        .build(k, layer)
+}
+
+fn all_activity_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
+    let total: i64 = s.projects.iter().filter(|sum| !sum.project.archived).map(|sum| sum.updates).sum();
+    let visible = s.filtered_timeline();
+    let query = s.search.feed.text.trim();
+    let unfiltered = s.nav.branch_filter.is_none() && query.is_empty() && s.nav.home_filter == HomeFilter::All;
+    let more = unfiltered && (visible.len() as i64) < total;
+    let anyone_working = s.projects.iter().any(|sum| !sum.project.archived && sum.active_pulse.is_some());
+
     if s.loaded && total == 0 && unfiltered && !anyone_working {
         let tools_action = if s.tools_connected() {
             Button::new("Connected Tools…")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
-                .on_press_tx(chrome::open_agent_setup)
+                .on_press_tx(crate::widgets::open_agent_setup)
                 .build(k)
                 .key("timeline-empty-tools")
         } else {
             Button::new("Connect Your Tools")
                 .variant(ButtonVariant::Contrast)
                 .control_size(ControlSize::Regular)
-                .on_press_tx(chrome::open_agent_setup)
+                .on_press_tx(crate::widgets::open_agent_setup)
                 .build(k)
                 .key("timeline-empty-connect")
         };
-        let empty = col()
+        return col()
             .key("timeline-empty")
             .w_full()
-            .max_w(440.0)
+            .max_w(480.0)
+            .py(48.0)
             .items_center()
             .gap(14.0)
             .child(text("No updates yet").font(style::SECTION_TITLE).color(p.text))
             .child(
-                text("Updates from your coding agents across all projects will stream in here.")
+                text("Updates from your coding agents across all projects stream in here.")
                     .font(style::BODY)
                     .color(p.text_2)
                     .wrap()
                     .align(rune::Align::Center),
             )
-            .child(crate::home::starter_prompt(s, p, k, p.card, "timeline-empty-copy"))
+            .child(home::starter_prompt(s, p, k, p.card, "timeline-empty-copy"))
             .child(tools_action.mt(4.0));
-        return col()
-            .key("timeline")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .transition(Transition::none())
-            .child(col().w_full().grow(1.0).center().px(24.0).pb(48.0).child(empty));
     }
 
-    let filter_bar = filter_row(s, p);
-    let waiting = unfiltered.then(|| needs_you_now(s, p, k)).flatten();
-    let live = unfiltered.then(|| working_now(s, p, k)).flatten();
-    let watcher = s.watcher.clone();
-    let asked = s.timeline_asked.clone();
-    let next = s.timeline.len().max(s.timeline_limit) + TIMELINE_PAGE;
+    let heading_text = if !query.is_empty() {
+        "Search results"
+    } else {
+        match s.nav.home_filter {
+            HomeFilter::All => "Feed",
+            HomeFilter::NeedsYou => "Needs you",
+            HomeFilter::Working => "Working",
+        }
+    };
+    let mut top = row().key("feed-header").w_full().gap(10.0).center_y().child(text(heading_text).font(style::DISPLAY).color(p.text));
+    top = top.child(rune::spacer());
+    if let Some(branch) = &s.nav.branch_filter {
+        top = top.child(
+            Button::new(format!("Branch: {branch} ×"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.nav.branch_filter = None)
+                .build(k)
+                .key("f-branch"),
+        );
+    }
+    if s.unseen_count() > 0 {
+        top = top.child(
+            Button::new("Mark All Read")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.mark_all_seen())
+                .build(k)
+                .key("timeline-mark-read"),
+        );
+    }
+
+    let mut page = col().key("timeline").w_full().max_w(FEED_MAX_W).gap(20.0).child(top);
+
+    if query.is_empty() && s.nav.branch_filter.is_none() {
+        if matches!(s.nav.home_filter, HomeFilter::All | HomeFilter::NeedsYou)
+            && let Some(waiting) = needs_you_now(s, p, k)
+        {
+            page = page.child(waiting);
+        }
+        if matches!(s.nav.home_filter, HomeFilter::All | HomeFilter::Working)
+            && let Some(live) = working_now(s, p, k)
+        {
+            page = page.child(live);
+        }
+    }
+
+    if !visible.is_empty() {
+        page = page.child(posts(s, p, k, &visible, layer));
+    }
+
     let footer = if !s.loaded {
         el()
     } else if visible.is_empty() {
-        col().items_center().gap(10.0).py(12.0).child(text("No updates match these filters.").font(style::META).color(p.text_3)).child(
+        col().items_center().gap(10.0).py(24.0).child(text("No updates match these filters.").font(style::META).color(p.text_3)).child(
             Button::new("Clear Filters")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press(|s: &mut State| {
-                    s.feed_search.text.clear();
-                    s.branch_filter = None;
+                    s.search.feed.text.clear();
+                    s.nav.branch_filter = None;
+                    s.nav.home_filter = HomeFilter::All;
                     s.sync_search();
                 })
                 .build(k)
                 .key("timeline-clear-filters"),
         )
-    } else if !query.is_empty() && s.search_snapshot_query == query {
+    } else if !query.is_empty() && s.search.snapshot_query == query {
         let n = visible.len();
         text(format!("{n} match{} across full history", if n == 1 { "" } else { "es" })).font(style::META).color(p.text_3)
     } else if more {
-        let asked_click = asked.clone();
-        chrome::bar_button("timeline-load-more", "Load Earlier Updates", p).border(1.0, p.hairline).on_press(move |s: &mut State| {
-            request(&asked_click, next, s.watcher.as_ref());
-        })
+        let asked = s.timeline_asked.clone();
+        let next = s.timeline.len().max(s.timeline_limit) + TIMELINE_PAGE;
+        Button::new("Load Earlier Updates")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(move |s: &mut State| request(&asked, next, s.watcher.as_ref()))
+            .build(k)
+            .key("timeline-load-more")
     } else {
         text("All caught up").font(style::META).color(p.text_3)
     };
 
-    let near_end = move |at: ScrollPos| {
-        if more && at.offset[1] + PRELOAD >= at.max[1] {
-            request(&asked, next, watcher.as_ref());
-        }
-    };
-
-    let header = feed_header(s, p, total, filter_bar);
-    let mut content = col().w_full().grow(1.0).min_w(0.0).child(header).child(Divider::horizontal().build(k));
-    if let Some(waiting) = waiting {
-        content = content.child(col().w_full().px(16.0).py(12.0).child(waiting)).child(Divider::horizontal().build(k));
-    }
-    if let Some(live) = live {
-        content = content.child(col().w_full().px(16.0).py(12.0).child(live)).child(Divider::horizontal().build(k));
-    }
-    if !visible.is_empty() {
-        content = content.child(posts(s, p, k, &visible, layer));
-    }
-    content = content.child(Divider::horizontal().build(k)).child(col().w_full().items_center().py(20.0).pb(56.0).child(footer));
-
-    let column = row()
-        .key("timeline-column")
-        .w_full()
-        .max_w(COLUMN)
-        .child(el().w(1.0).fill(p.hairline))
-        .child(content)
-        .child(el().w(1.0).fill(p.hairline));
-
-    let viewport = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(col().w_full().items_center().px(16.0).child(column))
-        .scroll(ScrollSpec { stick_bottom: false })
-        .scroll_edge_fade(20.0)
-        .on_scroll_offset(near_end);
-    let scroller = scroll_bar(k, "timeline-scroll-area", "timeline-scroll", viewport).w_full().grow(1.0).min_h(0.0);
-
-    col().key("timeline").w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child(scroller)
+    page.child(row().w_full().justify_center().pt(8.0).child(footer))
 }
 
 struct PostRow {
@@ -153,12 +465,13 @@ fn posts(s: &State, p: &Palette, k: &Kit, visible: &[(&FeedUpdate, &ProjectSumma
         })
         .collect();
     let keys = rows.clone();
-    let menu = s.post_menu.filter(|id| rows.iter().any(|r| r.id == *id)).map(|id| (id, post_menu(s, id, p, k, layer)));
+    let menu = s.nav.post_menu.filter(|id| rows.iter().any(|r| r.id == *id)).map(|id| (id, feed::post_menu(id, p, k, layer)));
     let (p, k) = (*p, k.clone());
     let md = feed::markdown_style(&p, &k);
     col()
         .key("posts")
         .w_full()
+        .gap(10.0)
         .growth(GrowthSpec::default())
         .virtual_rows(
             rows.len(),
@@ -169,21 +482,12 @@ fn posts(s: &State, p: &Palette, k: &Kit, visible: &[(&FeedUpdate, &ProjectSumma
                 let (_, source) = s.timeline_source();
                 let Some(u) = source.iter().find(|u| u.id == id) else { return el() };
                 let Some(summary) = s.summary(u.project_id) else { return el() };
-                let divider = if starts_day {
-                    let mut section = col().w_full();
-                    if i > 0 {
-                        section = section.child(Divider::horizontal().build(&k));
-                    }
-                    section.child(col().w_full().px(16.0).pt(if i == 0 { 10.0 } else { 0.0 }).child(feed::day_divider(
-                        day_label(u.created_at, s.now),
-                        &p,
-                        i > 0,
-                    )))
-                } else {
-                    Divider::horizontal().build(&k)
-                };
                 let menu_trigger = menu.as_ref().filter(|(menu_id, _)| *menu_id == id).map(|(_, trigger)| trigger.clone());
-                col().w_full().child(divider).child(post(s, (&p, &k, &md), u, summary, menu_trigger))
+                let mut item = col().w_full().gap(10.0);
+                if starts_day {
+                    item = item.child(feed::day_divider(&day_label(u.created_at, s.now), &p, i > 0));
+                }
+                item.child(post(s, (&p, &k, &md), u, summary, menu_trigger))
             },
         )
         .on_visible_rows(|s: &mut State, range| {
@@ -193,117 +497,6 @@ fn posts(s: &State, p: &Palette, k: &Kit, visible: &[(&FeedUpdate, &ProjectSumma
             }
             false
         })
-}
-
-fn feed_summary(s: &State, total: i64) -> String {
-    let active = s.projects.iter().filter(|p| !p.project.archived);
-    let working = active.clone().filter(|p| p.active_pulse.is_some()).count();
-    let waiting = active.clone().filter(|p| p.needs_you).count();
-    let projects = active.filter(|p| p.updates > 0).count();
-    let mut parts = Vec::new();
-    if working > 0 {
-        parts.push(format!("{working} working"));
-    }
-    if waiting > 0 {
-        parts.push(format!("{waiting} needs you"));
-    }
-    let updates_label = if total == 1 { "1 update".to_string() } else { format!("{total} updates") };
-    if projects > 1 {
-        parts.push(format!("{updates_label} across {projects} projects"));
-    } else if total > 0 {
-        parts.push(updates_label);
-    }
-    parts.join(" · ")
-}
-
-fn feed_header(s: &State, p: &Palette, total: i64, filter_bar: El) -> El {
-    let summary = feed_summary(s, total);
-    let mut title_block = col().w_full().gap(2.0).child(text("What are your agents working on?").font(style::SECTION_TITLE).color(p.text));
-    if !summary.is_empty() {
-        title_block = title_block.child(text(summary).font(style::META).color(p.text_3));
-    }
-    col().key("feed-header").w_full().px(16.0).pt(16.0).pb(14.0).gap(12.0).child(title_block).child(filter_bar)
-}
-
-fn filter_row(s: &State, p: &Palette) -> El {
-    let search = text_input(&s.feed_search, style::META)
-        .key("feed-search")
-        .label("Search updates")
-        .single_line()
-        .grow(1.0)
-        .min_w(0.0)
-        .color(p.text)
-        .caret(p.text, p.selection)
-        .placeholder("Search updates", p.text_3)
-        .help("Search updates (Command-F)")
-        .on_edit(|s: &mut State| &mut s.feed_search)
-        .on_input_key(|s: &mut State, e: &KeyEvent, _tx: &mut Tx| {
-            if matches!(e.key, Key::Escape) {
-                if !s.feed_search.text.is_empty() {
-                    s.feed_search.text.clear();
-                    s.sync_search();
-                    return true;
-                }
-                if s.feed_search.focused {
-                    s.feed_search.focused = false;
-                    return true;
-                }
-            }
-            false
-        });
-
-    let mut search_box =
-        row().grow(1.0).min_w(140.0).h(28.0).px(10.0).gap(6.0).center_y().radius(8.0).fill(p.card).border(1.0, p.hairline).child(search);
-    if !s.feed_search.text.is_empty() {
-        search_box = search_box.child(
-            row()
-                .key("clear-feed-search")
-                .role("button")
-                .label("Clear search")
-                .size(18.0, 18.0)
-                .center()
-                .radius(5.0)
-                .hover(p.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut State| {
-                    s.feed_search.text.clear();
-                    s.sync_search();
-                })
-                .child(text("×").font(style::META).color(p.text_3)),
-        );
-    }
-
-    let chip = |key: &str, label: String, active: bool| {
-        row()
-            .key(key.to_string())
-            .role("button")
-            .label(label.clone())
-            .focusable(true)
-            .h(28.0)
-            .px(10.0)
-            .center_y()
-            .radius(8.0)
-            .fill(if active { p.hover } else { p.card.alpha(0.0) })
-            .border(1.0, if active { p.text_3.alpha(0.45) } else { p.hairline })
-            .hover(p.hover)
-            .cursor(Cursor::Pointer)
-            .child(text(label).font(style::META).color(if active { p.text } else { p.text_3 }))
-    };
-
-    let mut row_el = row().key("feed-filters").w_full().flex_wrap().gap(6.0).center_y().child(search_box);
-
-    let unseen = s.unseen_count();
-    if let Some(branch) = &s.branch_filter {
-        row_el = row_el.child(chip("f-branch", format!("Branch: {branch} ×"), true).on_press(|s: &mut State| s.branch_filter = None));
-    }
-    if unseen > 0 {
-        row_el = row_el.child(
-            chrome::bar_button("timeline-mark-read", "Mark All Read", p)
-                .border(1.0, p.hairline)
-                .on_press(|s: &mut State| s.mark_all_seen()),
-        );
-    }
-    row_el
 }
 
 fn request(asked: &Arc<AtomicUsize>, n: usize, watcher: Option<&crate::watch::Watcher>) {
@@ -319,17 +512,17 @@ fn strip_label(label: &str, p: &Palette) -> El {
 }
 
 fn needs_you_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
-    let waiting: Vec<&ProjectSummary> = s.projects.iter().filter(|p| !p.project.archived && p.needs_you).collect();
+    let waiting: Vec<&ProjectSummary> = s.projects.iter().filter(|sum| !sum.project.archived && sum.needs_you).collect();
     if waiting.is_empty() {
         return None;
     }
-    let mut rows = col().key("needs-you-now").w_full().gap(6.0).pb(4.0).child(strip_label("Needs you", p));
+    let mut rows = col().key("needs-you-now").w_full().gap(6.0).child(strip_label("Needs you", p));
     for summary in waiting {
         let id = summary.project.id;
         let name = summary.project.name.clone();
-        let question = crate::home::needs_you_question(summary).unwrap_or_else(|| "Waiting for your reply".into());
+        let question = home::needs_you_question(summary).unwrap_or_else(|| "Waiting for your reply".into());
         let mut actions = row().gap(4.0).center_y();
-        let update_id = summary.last_update_id;
+        let update_id = summary.pending.as_ref().map(|pending| pending.update_id);
         if let Some(uid) = update_id {
             actions = actions
                 .child(
@@ -369,12 +562,12 @@ fn needs_you_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                 .w_full()
                 .gap(10.0)
                 .center_y()
-                .px(12.0)
-                .py(8.0)
+                .px(14.0)
+                .py(10.0)
                 .radius(10.0)
                 .fill(p.amber.alpha(0.08))
                 .border(1.0, p.amber.alpha(0.35))
-                .child(el().size(6.0, 6.0).radius(3.0).fill(p.amber))
+                .child(orb::orb(&summary.project.orb, 20.0))
                 .child(
                     col()
                         .grow(1.0)
@@ -390,11 +583,11 @@ fn needs_you_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
 }
 
 fn working_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
-    let live: Vec<&ProjectSummary> = s.projects.iter().filter(|p| !p.project.archived && p.active_pulse.is_some()).collect();
+    let live: Vec<&ProjectSummary> = s.projects.iter().filter(|sum| !sum.project.archived && sum.active_pulse.is_some()).collect();
     if live.is_empty() {
         return None;
     }
-    let mut rows = col().key("working-now").w_full().gap(6.0).pb(12.0).child(strip_label("Working now", p));
+    let mut rows = col().key("working-now").w_full().gap(6.0).child(strip_label("Working now", p));
     for summary in live {
         let Some(pulse) = &summary.active_pulse else { continue };
         let id = summary.project.id;
@@ -404,8 +597,8 @@ fn working_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .px(12.0)
-                .py(8.0)
+                .px(14.0)
+                .py(9.0)
                 .radius(10.0)
                 .fill(p.card)
                 .border(1.0, p.hairline)
@@ -415,7 +608,8 @@ fn working_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                 .hover(p.hover)
                 .cursor(Cursor::Pointer)
                 .on_press(move |s: &mut State| s.open_project(id))
-                .child(Spinner::new().size(14.0).color(p.live).build(k))
+                .child(Spinner::new().size(13.0).color(p.live).build(k))
+                .child(orb::orb(&summary.project.orb, 16.0))
                 .child(text(format!("{} · {}", pulse.agent, summary.project.name)).font(style::AGENT).color(p.text).truncate())
                 .child(text(pulse.status.clone()).font(style::META).color(p.text_2).truncate().shrink().min_w(0.0)),
         );
@@ -426,7 +620,8 @@ fn working_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
 fn post(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate, summary: &ProjectSummary, menu_trigger: Option<El>) -> El {
     let id = summary.project.id;
     let uid = u.id;
-    let selected = s.timeline_selected == Some(uid);
+    let selected = s.nav.timeline_selected == Some(uid);
+    let accent = orb::accent(&summary.project.orb);
     let open_project = |key: &str, child: El| {
         row()
             .key(key.to_string())
@@ -448,9 +643,9 @@ fn post(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate,
         .child(open_project("project", text(summary.project.name.clone()).font(style::NAME).color(p.text).truncate()).shrink())
         .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 14.0))
         .child(text(u.agent.clone()).font(style::META).color(p.text_2).truncate().shrink())
-        .child(action_dot(p))
+        .child(feed::action_dot(p))
         .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3));
-    header = header.child(rune::spacer()).child(post_actions(s, p, u, menu_trigger));
+    header = header.child(rune::spacer()).child(feed::update_actions(s, p, u, true, menu_trigger));
 
     let mut words = col().grow(1.0).min_w(0.0).gap(8.0).child(header);
     let mut attention = feed::card_attention_tags(s, p, u);
@@ -462,12 +657,12 @@ fn post(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate,
         }
         words = words.child(tags);
     }
-    words = words.child(if s.editing_update == Some(uid) {
+    words = words.child(if s.editors.editing_update == Some(uid) {
         feed::edit_or_body(s, p, k, md, u, true)
     } else {
         memo(format!("t-body-{uid}"), (p.dark, &u.body), || post_body(p, md, u))
     });
-    if let Some(media) = feed::media_view(s, p, u, COLUMN - 34.0 - AVATAR - GUTTER) {
+    if let Some(media) = feed::media_view(s, p, u, FEED_MAX_W - 36.0 - AVATAR - GUTTER) {
         words = words.child(media);
     }
     if let Some(footer) = post_footer(s, p, u) {
@@ -478,9 +673,11 @@ fn post(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate,
         .w_full()
         .gap(GUTTER)
         .items_start()
-        .px(16.0)
-        .py(14.0)
-        .fill(if selected { p.hover } else { p.hover.alpha(0.0) })
+        .px(18.0)
+        .py(16.0)
+        .radius(12.0)
+        .fill(p.card)
+        .border(if selected { 1.5 } else { 1.0 }, if selected { accent.alpha(0.75) } else { p.hairline })
         .hover(p.hover)
         .child(avatar)
         .child(words)
@@ -501,89 +698,11 @@ fn post_body(p: &Palette, md: &MarkdownStyle, u: &FeedUpdate) -> El {
         if let Some(label) = section.label
             && !(i == 0 && label.eq_ignore_ascii_case("done"))
         {
-            block = block.child(text(sentence_case(&label)).font(style::META).color(p.text_3));
+            block = block.child(text(crate::prose::sentence_case(&label)).font(style::META).color(p.text_3));
         }
         body = body.child(block.child(rendered));
     }
     body
-}
-
-fn sentence_case(label: &str) -> String {
-    let lower = label.to_lowercase();
-    let mut chars = lower.chars();
-    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
-}
-
-fn post_action(p: &Palette, key: String, a11y: &str, content: El) -> El {
-    row()
-        .key(key)
-        .role("button")
-        .label(a11y.to_string())
-        .focusable(true)
-        .h(22.0)
-        .px(7.0)
-        .center_y()
-        .radius(6.0)
-        .hover(p.hover)
-        .cursor(Cursor::Pointer)
-        .child(content)
-}
-
-fn action_dot(p: &Palette) -> El {
-    el().size(2.0, 2.0).radius(1.0).fill(p.text_3)
-}
-
-fn more_action(uid: i64, p: &Palette) -> El {
-    let dots = row().gap(2.0).center_y().children((0..3).map(|_| action_dot(p))).a11y_hidden();
-    post_action(p, format!("more-u-{uid}"), "More actions", dots)
-        .on_press(move |s: &mut State| s.post_menu = if s.post_menu == Some(uid) { None } else { Some(uid) })
-}
-
-fn post_actions(s: &State, p: &Palette, u: &FeedUpdate, menu_trigger: Option<El>) -> El {
-    let uid = u.id;
-    let project_id = u.project_id;
-    let body = u.body.clone();
-    let copied = s.is_copied(CopyTarget::Update(uid));
-    let copy_label = if copied { "Copied" } else { "Copy" };
-    let copy = post_action(p, format!("copy-u-{uid}"), "Copy update", text(copy_label).font(style::META).color(p.text_3)).on_press_tx(
-        move |s: &mut State, tx: &mut Tx| {
-            tx.copy(body.clone());
-            s.mark_copied(CopyTarget::Update(uid));
-        },
-    );
-    let reply = post_action(p, format!("reply-u-{uid}"), "Reply to update", text("Reply").font(style::META).color(p.text_3)).on_press_tx(
-        move |s: &mut State, tx: &mut Tx| {
-            s.open_project_at(project_id, Some(uid));
-            s.start_reply(uid, tx);
-        },
-    );
-    let more = menu_trigger.unwrap_or_else(|| more_action(uid, p));
-    row().gap(2.0).center_y().child(copy).child(reply).child(more)
-}
-
-fn post_menu(s: &State, uid: i64, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
-    let mut menu = Menu::new(format!("post-menu-{uid}"))
-        .trigger(more_action(uid, p))
-        .open(true)
-        .placement(Placement::BottomEnd)
-        .min_width(176.0)
-        .on_close(|s: &mut State| s.post_menu = None);
-    if !s.update_is_flagged_or_reviewed(uid) {
-        menu = menu.item(MenuItem::new("Flag for Library").on_select(move |s: &mut State| {
-            s.post_menu = None;
-            s.flag_update_for_notebook(uid);
-        }));
-    }
-    menu.item(MenuItem::new("Edit").on_select_tx(move |s: &mut State, tx: &mut Tx| {
-        s.post_menu = None;
-        s.start_edit_update(uid, tx);
-    }))
-    .separator()
-    .item(MenuItem::new("Delete…").danger(true).on_select(move |s: &mut State| {
-        s.post_menu = None;
-        s.delete_confirm = Some(uid);
-    }))
-    .build(k, layer)
 }
 
 fn post_footer(s: &State, p: &Palette, u: &FeedUpdate) -> Option<El> {
@@ -617,14 +736,14 @@ fn post_footer(s: &State, p: &Palette, u: &FeedUpdate) -> Option<El> {
     }
     if let Some(diff) = diff {
         if has_item {
-            r = r.child(action_dot(p));
+            r = r.child(feed::action_dot(p));
         }
         r = r.child(text(diff.to_string()).font(style::META).color(p.text_3).truncate().max_w(220.0));
         has_item = true;
     }
     if let Some(link) = link {
         if has_item {
-            r = r.child(action_dot(p));
+            r = r.child(feed::action_dot(p));
         }
         r = r.child(link);
     }

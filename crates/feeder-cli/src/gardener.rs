@@ -4,12 +4,15 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use clap::Subcommand;
-use feeder_core::gardener::{
-    Backend, ChatOpening, ChatSummary, CuratorPrefs, Event, OPENING, Run, RunStatus, Scope, Session, SessionEnv, SessionMode, StoredEvent,
-    effort_label,
+use feeder_core::gardener::OPENING;
+use feeder_core::{Change, Flag, FlagOutcome, FlagStatus, HUMAN_AUTHOR, NewFlag, Proposal, Store, ago, now_ms, terminal_text};
+use feeder_gardener::{
+    Backend, ChatOpening, ChatSummary, CuratorPrefs, Event, GardenerStoreExt, Run, RunStatus, Scope, Session, SessionEnv, SessionMode,
+    StoredEvent, effort_label,
 };
-use feeder_core::{Change, Flag, FlagOutcome, FlagStatus, HUMAN_AUTHOR, NewFlag, Proposal, Store, ago, now_ms};
 use serde_json::{Value, json};
+
+use crate::error::{CliError, CliResult};
 
 #[derive(Subcommand)]
 pub enum GardenerCmd {
@@ -91,8 +94,8 @@ pub enum GardenerCmd {
     },
 }
 
-pub fn flag(store: &Store, flag: NewFlag, author: &str, json: bool) -> Result<(), String> {
-    let flag = store.flag_knowledge(flag, author).map_err(|e| e.to_string())?;
+pub fn flag(store: &Store, flag: NewFlag, author: &str, json: bool) -> CliResult<()> {
+    let flag = store.flag_knowledge(flag, author)?;
     print_flag(&flag, json);
     Ok(())
 }
@@ -105,15 +108,15 @@ pub(crate) fn print_flag(flag: &Flag, json: bool) {
     }
 }
 
-pub fn flags(store: &Store, all: bool, dismiss: Option<i64>, reason: Option<String>, json: bool) -> Result<(), String> {
+pub fn flags(store: &Store, all: bool, dismiss: Option<i64>, reason: Option<String>, json: bool) -> CliResult<()> {
     if let Some(id) = dismiss {
         let note = reason.unwrap_or_default();
-        let flag = store.close_flag(id, FlagOutcome::Dismissed { note }, HUMAN_AUTHOR).map_err(|e| e.to_string())?;
+        let flag = store.close_flag(id, FlagOutcome::Dismissed { note }, HUMAN_AUTHOR)?;
         println!("Dismissed flag #{}.", flag.id);
         return Ok(());
     }
     let status = if all { None } else { Some(FlagStatus::Open) };
-    let list = store.flags(status, 200).map_err(|e| e.to_string())?;
+    let list = store.flags(status, 200)?;
     if json {
         println!("{}", Value::Array(list.iter().map(flag_json).collect()));
     } else if list.is_empty() {
@@ -121,21 +124,28 @@ pub fn flags(store: &Store, all: bool, dismiss: Option<i64>, reason: Option<Stri
     } else {
         let now = now_ms();
         for f in &list {
-            let page = f.page_id.map(|id| format!(" page #{id}")).unwrap_or_default();
+            let page = f.page_id.map_or_default(|id| format!(" page #{id}"));
             let state = if f.status == FlagStatus::Open { String::new() } else { format!(" ({})", f.status.as_str()) };
-            println!("#{:<4} {:<8} {}{page} · {} · {}{state}", f.id, f.kind.as_str(), f.note, f.agent, ago(f.created_at, now));
+            println!(
+                "#{:<4} {:<8} {}{page} · {} · {}{state}",
+                f.id,
+                f.kind.as_str(),
+                terminal_text(&f.note),
+                terminal_text(&f.agent),
+                ago(f.created_at, now)
+            );
         }
     }
     Ok(())
 }
 
-pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
+pub fn run(store: &Store, cmd: GardenerCmd) -> CliResult<()> {
     match cmd {
         GardenerCmd::Run { backend, model, effort, project, ask, message } => {
             let prefs = CuratorPrefs::load(store.dir());
             let installed = Backend::installed();
             let backend = match backend {
-                Some(name) => name.parse::<Backend>().map_err(|e| e.to_string())?,
+                Some(name) => name.parse::<Backend>()?,
                 None => prefs
                     .default_backend()
                     .filter(|b| installed.contains(b))
@@ -165,14 +175,14 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
             chat(backend, env, &prefs.name(backend), scope, mode, opening)?;
         }
         GardenerCmd::Connect { backend } => {
-            backend.parse::<Backend>().and_then(|backend| backend.connect(store.dir())).map_err(|e| e.to_string())?;
+            backend.parse::<Backend>().and_then(|backend| feeder_gardener::connect(backend, store.dir()))?;
         }
         GardenerCmd::Status { json } => {
             let installed = Backend::installed();
             let prefs = CuratorPrefs::load(store.dir());
-            let runs = store.gardener_runs(5).map_err(|e| e.to_string())?;
-            let open = store.open_flag_count().map_err(|e| e.to_string())?;
-            let pending_proposals = store.pending_curator_proposals(100).map_err(|e| e.to_string())?.len();
+            let runs = store.gardener_runs(5)?;
+            let open = store.open_flag_count()?;
+            let pending_proposals = store.pending_curator_proposals(100)?.len();
             if json {
                 let runs = runs
                     .iter()
@@ -181,8 +191,7 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
                         value["dismissed_flag_ids"] = json!(store.curator_dismissed_flag_ids(run.id)?);
                         Ok(value)
                     })
-                    .collect::<feeder_core::Result<Vec<_>>>()
-                    .map_err(|e| e.to_string())?;
+                    .collect::<feeder_core::Result<Vec<_>>>()?;
                 let subscriptions: Vec<Value> = installed
                     .iter()
                     .map(|&b| {
@@ -243,7 +252,7 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
             }
         }
         GardenerCmd::Chats { limit, json } => {
-            let chats = store.curator_chats(limit).map_err(|e| e.to_string())?;
+            let chats = store.curator_chats(limit)?;
             if json {
                 println!("{}", Value::Array(chats.iter().map(chat_json).collect()));
             } else if chats.is_empty() {
@@ -255,21 +264,21 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
             }
         }
         GardenerCmd::Chat { id, json } => {
-            let events = store.curator_chat_events(id).map_err(|e| e.to_string())?;
+            let events = store.curator_chat_events(id)?;
             if json {
-                let data = serde_json::to_string(&events).map_err(|e| e.to_string())?;
+                let data = serde_json::to_string(&events)?;
                 println!("{data}");
             } else {
                 print_saved_chat(events);
             }
         }
         GardenerCmd::DeleteChat { id } => {
-            store.delete_curator_chat(id).map_err(|e| e.to_string())?;
+            store.delete_curator_chat(id)?;
             println!("Deleted Curator chat #{id}.");
         }
         GardenerCmd::Changes { limit, mine, json } => {
             let agent = mine.then_some(feeder_core::GARDENER);
-            let changes = store.changes(agent, None, limit).map_err(|e| e.to_string())?;
+            let changes = store.changes(agent, None, limit)?;
             if json {
                 println!("{}", Value::Array(changes.iter().map(change_json).collect()));
             } else if changes.is_empty() {
@@ -278,30 +287,30 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
                 let now = now_ms();
                 for c in &changes {
                     let reverted = if c.is_reverted() { "  (reverted)" } else { "" };
-                    let reason = c.reason.as_deref().map(|r| format!(" — {r}")).unwrap_or_default();
+                    let reason = c.reason.as_deref().map_or_default(|r| format!(" — {}", terminal_text(r)));
                     println!(
                         "#{:<4} {} #{} \"{}\" · {} · {}{reason}{reverted}",
                         c.id,
                         c.action.label(),
                         c.page_id,
-                        c.page_title,
-                        c.agent,
+                        terminal_text(&c.page_title),
+                        terminal_text(&c.agent),
                         ago(c.created_at, now)
                     );
                 }
             }
         }
         GardenerCmd::Revert { id } => {
-            let done = store.revert_change(id, HUMAN_AUTHOR).map_err(|e| e.to_string())?;
+            let done = store.revert_change(id, HUMAN_AUTHOR)?;
             let state = match done.change.action {
                 feeder_core::ChangeAction::Archived => "archived",
                 feeder_core::ChangeAction::Restored => "back in the Library",
                 feeder_core::ChangeAction::Created | feeder_core::ChangeAction::Revised => "back to its earlier text",
             };
-            println!("Reverted change #{id}: note #{} \"{}\" is {state}.", done.page.id, done.page.title);
+            println!("Reverted change #{id}: note #{} \"{}\" is {state}.", done.page.id, terminal_text(&done.page.title));
         }
         GardenerCmd::Proposals { json } => {
-            let proposals = store.pending_curator_proposals(50).map_err(|e| e.to_string())?;
+            let proposals = store.pending_curator_proposals(50)?;
             if json {
                 println!("{}", Value::Array(proposals.iter().map(proposal_json).collect()));
             } else if proposals.is_empty() {
@@ -309,7 +318,7 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
             } else {
                 let now = now_ms();
                 for p in &proposals {
-                    let target = p.page_id.map(|id| format!("note #{id}")).unwrap_or_else(|| "new note".into());
+                    let target = p.page_id.map_or_else(|| "new note".into(), |id| format!("note #{id}"));
                     println!(
                         "#{:<4} {} \"{}\" ({target}) · chat #{} · {} — {}",
                         p.id,
@@ -323,7 +332,7 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
             }
         }
         GardenerCmd::Apply { id, json } => {
-            let done = store.apply_curator_proposal(id).map_err(|e| e.to_string())?;
+            let done = store.apply_curator_proposal(id)?;
             if json {
                 println!(
                     "{}",
@@ -334,15 +343,20 @@ pub fn run(store: &Store, cmd: GardenerCmd) -> Result<(), String> {
                     })
                 );
             } else {
-                println!("Applied proposal #{id}: note #{} \"{}\" (change #{}).", done.page.id, done.page.title, done.change.id);
+                println!(
+                    "Applied proposal #{id}: note #{} \"{}\" (change #{}).",
+                    done.page.id,
+                    terminal_text(&done.page.title),
+                    done.change.id
+                );
             }
         }
         GardenerCmd::Dismiss { id, json } => {
-            let proposal = store.dismiss_curator_proposal(id).map_err(|e| e.to_string())?;
+            let proposal = store.dismiss_curator_proposal(id)?;
             if json {
                 println!("{}", proposal_json(&proposal));
             } else {
-                println!("Dismissed proposal #{}: \"{}\".", proposal.id, proposal.title);
+                println!("Dismissed proposal #{}: \"{}\".", proposal.id, terminal_text(&proposal.title));
             }
         }
     }
@@ -395,6 +409,7 @@ fn print_saved_chat(events: Vec<StoredEvent>) {
                 let first = output.lines().next().unwrap_or("");
                 println!("  {} {}", if failed { "✗" } else { "✓" }, terminal_text(first));
             }
+            StoredEvent::Event(Event::Notice(text)) => println!("Note: {}", terminal_text(&text)),
             StoredEvent::Event(Event::NeedsSignIn) => println!("Sign-in required."),
             StoredEvent::Event(Event::Failed(text)) => println!("Curator: {}", terminal_text(&text)),
             StoredEvent::Event(Event::Started | Event::Thinking(_) | Event::TurnFinished | Event::Ended) => {}
@@ -402,26 +417,22 @@ fn print_saved_chat(events: Vec<StoredEvent>) {
     }
 }
 
-fn terminal_text(text: &str) -> String {
-    text.chars().filter(|ch| !ch.is_control() || *ch == '\n' || *ch == '\t').collect()
-}
-
 fn print_run(r: &Run) {
     let when = ago(r.started_at, now_ms());
     match (r.status, &r.error) {
-        (RunStatus::Failed, Some(e)) => println!("Session #{} with {} failed ({when}): {e}", r.id, r.backend),
+        (RunStatus::Failed, Some(e)) => println!("Session #{} with {} failed ({when}): {}", r.id, r.backend, terminal_text(e)),
         (RunStatus::Running, _) => println!("Session #{} with {} is running (started {when}).", r.id, r.backend),
         _ => {
             println!("Session #{} with {} ({when}): {} change(s).", r.id, r.backend, r.edits);
             if let Some(s) = &r.summary {
-                println!("{s}");
+                println!("{}", terminal_text(s));
             }
         }
     }
 }
 
-fn chat(backend: Backend, env: SessionEnv, label: &str, scope: Scope, mode: SessionMode, opening: ChatOpening<'_>) -> Result<(), String> {
-    let _signals = StopSignals::install().map_err(|e| e.to_string())?;
+fn chat(backend: Backend, env: SessionEnv, label: &str, scope: Scope, mode: SessionMode, opening: ChatOpening<'_>) -> CliResult<()> {
+    let _signals = StopSignals::install()?;
     let (tx, rx) = mpsc::channel();
     let mut header = vec![label.to_string()];
     if let Some(model) = &env.run.model {
@@ -432,8 +443,7 @@ fn chat(backend: Backend, env: SessionEnv, label: &str, scope: Scope, mode: Sess
     }
     let session = Session::start_curator_chat(backend, env, scope, mode, opening, move |e| {
         let _ = tx.send(e);
-    })
-    .map_err(|e| e.to_string())?;
+    })?;
     let task = match mode {
         SessionMode::Ask => "Ask the Notebook",
         SessionMode::Review => "Review and update notes",
@@ -444,24 +454,25 @@ fn chat(backend: Backend, env: SessionEnv, label: &str, scope: Scope, mode: Sess
     while let Some(event) = receive(&rx)? {
         match event {
             Event::Started => {}
-            Event::Thinking(t) => write!(out, "\x1b[2m{}\x1b[0m", terminal_text(&t)).map_err(|e| e.to_string())?,
-            Event::Text(t) => write!(out, "{}", terminal_text(&t)).map_err(|e| e.to_string())?,
+            Event::Thinking(t) => write!(out, "\x1b[2m{}\x1b[0m", terminal_text(&t))?,
+            Event::Notice(t) => writeln!(out, "\n  Note: {}", terminal_text(&t))?,
+            Event::Text(t) => write!(out, "{}", terminal_text(&t))?,
             Event::ToolStarted(call) => {
                 let input = call.input.to_string();
-                writeln!(out, "\n  → {} {}", terminal_text(&call.name), terminal_text(&input)).map_err(|e| e.to_string())?;
+                writeln!(out, "\n  → {} {}", terminal_text(&call.name), terminal_text(&input))?;
             }
             Event::ToolFinished { output, failed, .. } => {
                 let first = output.lines().next().unwrap_or("");
-                writeln!(out, "  {} {}", if failed { "✗" } else { "✓" }, terminal_text(first)).map_err(|e| e.to_string())?;
+                writeln!(out, "  {} {}", if failed { "✗" } else { "✓" }, terminal_text(first))?;
             }
             Event::TurnFinished => {
-                writeln!(out).map_err(|e| e.to_string())?;
-                out.flush().map_err(|e| e.to_string())?;
+                writeln!(out)?;
+                out.flush()?;
                 let next = if interactive { prompt()? } else { String::new() };
                 if next.trim().is_empty() {
                     session.stop();
                 } else {
-                    session.send(next.trim()).map_err(|e| e.to_string())?;
+                    session.send(next.trim())?;
                 }
             }
             Event::NeedsSignIn => {
@@ -469,27 +480,25 @@ fn chat(backend: Backend, env: SessionEnv, label: &str, scope: Scope, mode: Sess
                     "{} isn't signed in. Run `{}` in Terminal to sign in, then try again.",
                     backend.label(),
                     backend.sign_in_command()
-                ));
+                )
+                .into());
             }
-            Event::Failed(why) => return Err(terminal_text(&why)),
+            Event::Failed(why) => return Err(terminal_text(&why).into()),
             Event::Ended => break,
         }
-        out.flush().map_err(|e| e.to_string())?;
+        out.flush()?;
     }
     Ok(())
 }
 
-fn prompt() -> Result<String, String> {
+fn prompt() -> CliResult<String> {
     eprint!("\nyou (Enter to finish) › ");
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("feeder-curator-input".into())
-        .spawn(move || {
-            let mut line = String::new();
-            let result = std::io::stdin().lock().read_line(&mut line).map(|_| line).map_err(|e| e.to_string());
-            let _ = tx.send(result);
-        })
-        .map_err(|e| e.to_string())?;
+    std::thread::Builder::new().name("feeder-curator-input".into()).spawn(move || {
+        let mut line = String::new();
+        let result = std::io::stdin().lock().read_line(&mut line).map(|_| line).map_err(CliError::from);
+        let _ = tx.send(result);
+    })?;
     receive(&rx)?.unwrap_or_else(|| Err("Curator input closed".into()))
 }
 
@@ -499,7 +508,7 @@ extern "C" fn stop_signal(_: libc::c_int) {
     INTERRUPTED.store(true, Ordering::Relaxed);
 }
 
-fn receive<T>(rx: &mpsc::Receiver<T>) -> Result<Option<T>, String> {
+fn receive<T>(rx: &mpsc::Receiver<T>) -> CliResult<Option<T>> {
     loop {
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err("Curator stopped".into());
@@ -591,11 +600,36 @@ fn run_json(r: &Run) -> Value {
         "id": r.id,
         "backend": r.backend,
         "project_id": r.scope.project_id(),
-        "status": format!("{:?}", r.status).to_lowercase(),
+        "status": r.status.as_str(),
         "started_at": r.started_at,
         "finished_at": r.finished_at,
         "summary": r.summary,
         "edits": r.edits,
         "error": r.error,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feeder_core::gardener::{Backend, RunStatus, Scope, SessionMode};
+
+    #[test]
+    fn run_json_uses_the_canonical_status_string() {
+        let run = Run {
+            id: 7,
+            backend: Backend::Codex.as_str().into(),
+            status: RunStatus::Done,
+            started_at: 1,
+            finished_at: Some(2),
+            summary: None,
+            edits: 3,
+            error: None,
+            scope: Scope::Notebook,
+            mode: SessionMode::Review,
+        };
+        let value = run_json(&run);
+        assert_eq!(value["status"], "done");
+        assert_eq!(value["backend"], "codex");
+    }
 }

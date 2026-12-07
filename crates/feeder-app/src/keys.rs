@@ -1,6 +1,6 @@
 use rune::{Key, KeyEvent, Tx};
 
-use crate::{State, Tab, chrome, feed, home};
+use crate::{State, Tab, chrome, feed};
 
 pub fn step_selection(ids: &[i64], current: Option<i64>, delta: isize) -> Option<i64> {
     if ids.is_empty() {
@@ -15,119 +15,152 @@ pub fn step_selection(ids: &[i64], current: Option<i64>, delta: isize) -> Option
     Some(ids[next])
 }
 
-pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
-    let nb_editing = s.tab == Tab::Notebook && s.open.is_none() && s.notebook.editor.is_some();
-    if nb_editing && !s.palette_open && !s.settings_open {
+fn early_shortcuts(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
+    let nb_editing = s.nav.tab == Tab::Notebook && s.nav.open.is_none() && s.notebook.editor.is_some();
+    if nb_editing && !s.search.palette_open && !s.nav.settings_open {
         if e.is_command('s') {
             s.notebook_save();
-            return true;
+            return Some(true);
         }
         if e.mods.cmd && e.mods.shift && matches!(&e.key, Key::Text(t) if t.eq_ignore_ascii_case("p")) {
             if let Some(ed) = s.notebook.editor.as_mut() {
                 ed.preview = !ed.preview;
             }
-            return true;
+            return Some(true);
         }
         if e.is_command('k') && s.notebook.editor.as_ref().is_some_and(|ed| ed.body.focused) {
-            return false;
+            return Some(false);
         }
     }
     if e.is_command('k') {
-        if s.palette_open {
+        if s.search.palette_open {
             s.close_palette();
         } else {
             s.open_palette(tx);
         }
-        return true;
+        return Some(true);
     }
-    if e.is_command('f') && s.open.is_none() {
-        if s.tab == Tab::Notebook {
-            s.palette_open = false;
+    if e.is_command('f') && s.nav.open.is_none() {
+        if s.nav.tab == Tab::Notebook {
+            s.search.palette_open = false;
             s.dismiss_menus();
             s.close_settings();
             s.notebook.pane.set_open(true);
             s.notebook.query.focused = true;
             tx.focus_when_shown("nb-search", false);
-            return true;
+            return Some(true);
         }
-        if s.tab == Tab::Curator {
-            s.palette_open = false;
+        if s.nav.tab == Tab::Curator {
+            s.search.palette_open = false;
             s.dismiss_menus();
             s.close_settings();
             s.curator_pane.set_open(true);
-            s.curator_search.focused = true;
+            s.search.curator.focused = true;
             tx.focus_when_shown("curator-search", false);
-            return true;
+            return Some(true);
+        }
+        if s.nav.tab == Tab::Skills {
+            s.search.palette_open = false;
+            s.dismiss_menus();
+            s.close_settings();
+            s.skills.pane.set_open(true);
+            s.skills.query.focused = true;
+            tx.focus_when_shown("skills-search", false);
+            return Some(true);
         }
     }
-    if s.open.is_none() && !s.palette_open && !s.settings_open && rune_kit::shell::is_sidebar_toggle(e) {
-        if s.tab == Tab::Notebook {
-            s.notebook.pane.toggle();
-            return true;
+    if !s.search.palette_open && !s.nav.settings_open && rune_kit::shell::is_sidebar_toggle(e) {
+        if s.nav.tab == Tab::Feed {
+            s.feed_pane.toggle();
+            return Some(true);
         }
-        if s.tab == Tab::Curator {
-            s.curator_pane.toggle();
-            return true;
+        if s.nav.open.is_none() {
+            if s.nav.tab == Tab::Notebook {
+                s.notebook.pane.toggle();
+                return Some(true);
+            }
+            if s.nav.tab == Tab::Curator {
+                s.curator_pane.toggle();
+                return Some(true);
+            }
+            if s.nav.tab == Tab::Skills {
+                s.skills.pane.toggle();
+                return Some(true);
+            }
         }
     }
     if e.is_command('f') {
-        s.palette_open = false;
+        s.search.palette_open = false;
         s.dismiss_menus();
         s.close_lightbox();
         s.close_settings();
-        if s.open.is_some() {
-            if s.files.view == crate::files::ProjectView::Files {
-                s.files.view = crate::files::ProjectView::Updates;
-                s.ask();
-            }
-            s.project_search_open = true;
-            s.project_search.focused = true;
+        if s.nav.open.is_some() {
+            s.search.project_open = true;
+            s.search.project.focused = true;
             tx.focus_when_shown("project-search", false);
-            return true;
+            return Some(true);
         }
         s.select_tab(Tab::Feed, tx);
-        s.feed_search.focused = true;
+        s.feed_pane.set_open(true);
+        s.search.feed.focused = true;
         tx.focus_when_shown("feed-search", false);
-        return true;
+        return Some(true);
     }
-    if s.editing.is_none()
+    if s.editors.editing.is_none()
         && !nb_editing
-        && !s.palette_open
-        && !s.settings_open
-        && s.lightbox.is_none()
-        && s.delete_confirm.is_none()
+        && !s.search.palette_open
+        && !s.nav.settings_open
+        && s.lightbox.open.is_none()
+        && s.nav.delete_confirm.is_none()
         && let Some(tab) = ['1', '2', '3', '4'].iter().position(|c| e.is_command(*c)).map(|i| Tab::ALL[i])
     {
         if tab == Tab::Curator {
-            if s.open.is_some() {
+            if s.nav.open.is_some() {
                 s.close_project();
             }
             s.open_curator(tx);
         } else {
             s.select_tab(tab, tx);
         }
-        return true;
+        return Some(true);
+    }
+    None
+}
+
+fn handle_settings_escape(s: &mut State) {
+    if s.curator.open_select.is_some() {
+        s.curator.close_select();
+    } else if s.agents.is_editing_nickname() {
+        s.agents.cancel_nickname_edit();
+    } else {
+        s.close_settings();
+    }
+}
+
+pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(handled) = early_shortcuts(s, e, tx) {
+        return handled;
     }
     if e.is_command(',') {
         s.dismiss_menus();
         s.close_lightbox();
-        s.palette_open = false;
-        s.delete_confirm = None;
-        if s.settings_open {
+        s.search.palette_open = false;
+        s.nav.delete_confirm = None;
+        if s.nav.settings_open {
             s.close_settings();
         } else {
-            s.settings_open = true;
+            s.nav.settings_open = true;
         }
         s.sync_search();
         return true;
     }
-    if let Some(id) = s.lightbox {
+    if let Some(id) = s.lightbox.open {
         match &e.key {
             Key::Escape => {
-                if s.lightbox_compare.is_some() {
-                    s.lightbox_compare = None;
-                } else if s.lightbox_zoom.owns_escape() {
-                    s.lightbox_zoom.fit(tx);
+                if s.lightbox.compare.is_some() {
+                    s.lightbox.compare = None;
+                } else if s.lightbox.zoom.owns_escape() {
+                    s.lightbox.zoom.fit(tx);
                 } else {
                     s.close_lightbox();
                 }
@@ -141,14 +174,14 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                 s.step_lightbox(1);
                 return true;
             }
-            Key::Text(t) if t == " " && !e.mods.cmd && !e.mods.ctrl && !e.mods.alt && s.videos.contains_key(&id) => {
+            Key::Text(t) if t == " " && !e.mods.cmd && !e.mods.ctrl && !e.mods.alt && s.lightbox.videos.contains_key(&id) => {
                 s.toggle_video(id);
                 return true;
             }
             _ => {}
         }
     }
-    if s.palette_open {
+    if s.search.palette_open {
         match e.key {
             Key::Escape => {
                 s.close_palette();
@@ -169,28 +202,28 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if matches!(e.key, Key::Escape) && s.delete_confirm.is_some() {
-        s.delete_confirm = None;
+    if matches!(e.key, Key::Escape) && s.nav.delete_confirm.is_some() {
+        s.nav.delete_confirm = None;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.menu_open {
-        s.menu_open = false;
+    if matches!(e.key, Key::Escape) && s.nav.menu_open {
+        s.nav.menu_open = false;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.post_menu.is_some() {
-        s.post_menu = None;
+    if matches!(e.key, Key::Escape) && s.nav.project_menu_open {
+        s.nav.project_menu_open = false;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.orb_menu.is_some() {
-        s.orb_menu = None;
+    if matches!(e.key, Key::Escape) && s.nav.post_menu.is_some() {
+        s.nav.post_menu = None;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.settings_open {
-        if s.curator.open_select.is_some() {
-            s.curator.close_select();
-        } else {
-            s.close_settings();
-        }
+    if matches!(e.key, Key::Escape) && s.nav.orb_menu.is_some() {
+        s.nav.orb_menu = None;
+        return true;
+    }
+    if matches!(e.key, Key::Escape) && s.nav.settings_open {
+        handle_settings_escape(s);
         return true;
     }
     if matches!(e.key, Key::Escape) && s.curator.picker_open {
@@ -208,83 +241,78 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus_when_shown("feeder-update-button", false);
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.tab == Tab::Curator && s.open.is_none() {
-        if s.notebook.chat.phase == crate::gardener::Phase::Working {
+    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Curator && s.nav.open.is_none() {
+        if s.notebook.chat.phase == crate::curator_chat::Phase::Working {
             s.gardener_stop();
             return true;
         }
-        if !s.curator_search.text.is_empty() {
-            s.curator_search = rune::TextEdit::new("");
+        if !s.search.curator.text.is_empty() {
+            s.search.curator = rune::TextEdit::new("");
             return true;
         }
     }
-    if s.open.is_some()
-        && !s.palette_open
-        && !s.settings_open
-        && s.lightbox.is_none()
-        && s.delete_confirm.is_none()
-        && !s.menu_open
-        && s.post_menu.is_none()
-        && s.orb_menu.is_none()
-        && !s.curator.picker_open
-        && crate::files::on_key(s, e)
-    {
+    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Notebook && s.nav.open.is_none() && s.notebook_escape() {
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.tab == Tab::Notebook && s.open.is_none() && s.notebook_escape() {
+    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Skills && s.nav.open.is_none() && s.skills_escape() {
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.editing_update.is_some() {
-        s.editing_update = None;
+    if matches!(e.key, Key::Escape) && s.editors.editing_update.is_some() {
+        s.editors.editing_update = None;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.replying_to.is_some() {
-        s.replying_to = None;
+    if matches!(e.key, Key::Escape) && s.editors.replying_to.is_some() {
+        s.editors.replying_to = None;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.brief_editing.is_some() {
-        s.brief_editing = None;
+    if matches!(e.key, Key::Escape) && s.editors.brief_editing.is_some() {
+        s.editors.brief_editing = None;
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.editing.is_some() {
+    if matches!(e.key, Key::Escape) && s.editors.editing.is_some() {
         s.cancel_rename();
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.open.is_none() && s.tab == Tab::Feed && (!s.feed_search.text.is_empty() || s.feed_search.focused) {
-        if !s.feed_search.text.is_empty() {
-            s.feed_search.text.clear();
+    if matches!(e.key, Key::Escape)
+        && s.nav.open.is_none()
+        && s.nav.tab == Tab::Feed
+        && (!s.search.feed.text.is_empty()
+            || s.search.feed.focused
+            || s.nav.branch_filter.is_some()
+            || s.nav.home_filter != crate::HomeFilter::All)
+    {
+        if !s.search.feed.text.is_empty() {
+            s.search.feed.text.clear();
             s.sync_search();
-        } else {
-            s.feed_search.focused = false;
+        } else if s.search.feed.focused {
+            s.search.feed.focused = false;
+        } else if s.nav.branch_filter.take().is_none() {
+            s.nav.home_filter = crate::HomeFilter::All;
         }
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.open.is_some() && (s.project_search_open || !s.project_search.text.is_empty()) {
-        if !s.project_search.text.is_empty() {
-            s.project_search.text.clear();
+    if matches!(e.key, Key::Escape) && s.nav.open.is_some() && (s.search.project_open || !s.search.project.text.is_empty()) {
+        if !s.search.project.text.is_empty() {
+            s.search.project.text.clear();
         } else {
-            s.project_search_open = false;
-            s.project_search.focused = false;
+            s.search.project_open = false;
+            s.search.project.focused = false;
         }
         return true;
     }
-    if matches!(e.key, Key::Escape) && s.open.is_some() && s.files.view == crate::files::ProjectView::Files && s.files.close_preview() {
-        tx.focus_when_shown("files-list", false);
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.open.is_some() {
+    if matches!(e.key, Key::Escape) && s.nav.open.is_some() {
         s.close_project();
         return true;
     }
 
     if !s.is_typing()
-        && s.lightbox.is_none()
-        && !s.settings_open
-        && s.delete_confirm.is_none()
-        && !s.menu_open
+        && s.lightbox.open.is_none()
+        && !s.nav.settings_open
+        && s.nav.delete_confirm.is_none()
+        && !s.nav.menu_open
         && !s.curator.picker_open
-        && s.orb_menu.is_none()
-        && s.post_menu.is_none()
+        && s.nav.orb_menu.is_none()
+        && s.nav.post_menu.is_none()
         && !s.notebook.action_menu_open
         && !e.mods.cmd
         && !e.mods.ctrl
@@ -294,21 +322,21 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             Key::Text(t) => t.chars().next(),
             _ => None,
         };
-        if let Some(pid) = s.open {
-            if s.files.view == crate::files::ProjectView::Updates && s.feed_for == Some(pid) {
+        if let Some(pid) = s.nav.open {
+            if s.nav.feed_for == Some(pid) {
                 let ids: Vec<i64> = feed::visible_feed(s).into_iter().map(|u| u.id).collect();
-                let current = s.feed_selected.filter(|id| ids.contains(id));
+                let current = s.nav.feed_selected.filter(|id| ids.contains(id));
                 match (&e.key, key_ch) {
                     (Key::Down, _) | (_, Some('j')) => {
-                        s.feed_selected = step_selection(&ids, current, 1);
-                        if let Some(uid) = s.feed_selected {
+                        s.nav.feed_selected = step_selection(&ids, current, 1);
+                        if let Some(uid) = s.nav.feed_selected {
                             tx.scroll_into_view(format!("u-{uid}"));
                         }
                         return true;
                     }
                     (Key::Up, _) | (_, Some('k')) => {
-                        s.feed_selected = step_selection(&ids, current, -1);
-                        if let Some(uid) = s.feed_selected {
+                        s.nav.feed_selected = step_selection(&ids, current, -1);
+                        if let Some(uid) = s.nav.feed_selected {
                             tx.scroll_into_view(format!("u-{uid}"));
                         }
                         return true;
@@ -328,53 +356,21 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
                     _ => {}
                 }
             }
-        } else if s.tab == Tab::Home {
-            let ids: Vec<i64> = home::ordered_active(s).into_iter().map(|p| p.project.id).collect();
-            let current = s.home_selected.filter(|id| ids.contains(id));
-            match (&e.key, key_ch) {
-                (Key::Right, _) | (Key::Down, _) | (_, Some('j')) => {
-                    s.home_selected = step_selection(&ids, current, 1);
-                    if let Some(id) = s.home_selected {
-                        tx.scroll_into_view(format!("tile-{id}"));
-                    }
-                    return true;
-                }
-                (Key::Left, _) | (Key::Up, _) | (_, Some('k')) => {
-                    s.home_selected = step_selection(&ids, current, -1);
-                    if let Some(id) = s.home_selected {
-                        tx.scroll_into_view(format!("tile-{id}"));
-                    }
-                    return true;
-                }
-                (Key::Enter, _) => {
-                    if let Some(id) = current {
-                        s.open_project(id);
-                        return true;
-                    }
-                }
-                (_, Some('m')) => {
-                    if let Some(id) = current {
-                        s.mark_seen(id);
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        } else if s.tab == Tab::Feed {
+        } else if s.nav.tab == Tab::Feed {
             let visible = s.filtered_timeline();
             let ids: Vec<i64> = visible.iter().map(|(u, _)| u.id).collect();
-            let current = s.timeline_selected.filter(|id| ids.contains(id));
+            let current = s.nav.timeline_selected.filter(|id| ids.contains(id));
             match (&e.key, key_ch) {
                 (Key::Down, _) | (_, Some('j')) => {
-                    s.timeline_selected = step_selection(&ids, current, 1);
-                    if let Some(uid) = s.timeline_selected {
+                    s.nav.timeline_selected = step_selection(&ids, current, 1);
+                    if let Some(uid) = s.nav.timeline_selected {
                         tx.scroll_into_view(format!("t-{uid}"));
                     }
                     return true;
                 }
                 (Key::Up, _) | (_, Some('k')) => {
-                    s.timeline_selected = step_selection(&ids, current, -1);
-                    if let Some(uid) = s.timeline_selected {
+                    s.nav.timeline_selected = step_selection(&ids, current, -1);
+                    if let Some(uid) = s.nav.timeline_selected {
                         tx.scroll_into_view(format!("t-{uid}"));
                     }
                     return true;

@@ -8,59 +8,58 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use super::{Backend, profile};
-use crate::{Error, Result};
+use crate::profile;
+use feeder_core::gardener::Backend;
+use feeder_core::{Error, Result};
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
 const CHECK_INTERVAL: Duration = Duration::from_millis(100);
 
-impl Backend {
-    pub fn connect_in_browser(self, data_dir: &Path, cancel: &AtomicBool, open: impl FnOnce(&str) -> io::Result<()>) -> Result<()> {
-        let bin = self.binary().ok_or_else(|| Error::NotFound(format!("{} isn't installed", self.label())))?;
-        let mut cmd = profile::command(self, &bin, data_dir)?;
-        let deadline = Instant::now() + LOGIN_TIMEOUT;
+pub fn connect_in_browser(backend: Backend, data_dir: &Path, cancel: &AtomicBool, open: impl FnOnce(&str) -> io::Result<()>) -> Result<()> {
+    let bin = backend.binary().ok_or_else(|| Error::NotFound(format!("{} isn't installed", backend.label())))?;
+    let mut cmd = profile::command(backend, &bin, data_dir)?;
+    let deadline = Instant::now() + LOGIN_TIMEOUT;
 
-        match self {
-            Self::Codex => {
-                cmd.args(["app-server", "--listen", "stdio://"]);
-                codex_login(cmd, cancel, deadline, open)
-            }
-            Self::ClaudeCode => {
-                cmd.args(["auth", "login", "--claudeai"]);
-                let mut child =
-                    LoginChild::new(cmd.process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?);
-                let _stdin = child.child.stdin.take();
-                let stderr = child.child.stderr.take().map(|mut pipe| {
-                    std::thread::spawn(move || {
-                        let mut buf = Vec::new();
-                        let _ = pipe.by_ref().take(8 * 1024).read_to_end(&mut buf);
-                        let _ = io::copy(&mut pipe, &mut io::sink());
-                        String::from_utf8_lossy(&buf).trim().to_string()
-                    })
-                });
-                loop {
-                    check_login(cancel, deadline)?;
-                    if crate::process::has_exited(child.child.id())? {
-                        let status = child.finish()?;
-                        let detail = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
-                        return if status.success() {
-                            Ok(())
-                        } else if !detail.is_empty() {
-                            let line = detail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&detail);
-                            Err(Error::Invalid(format!("Claude Code sign-in failed: {}", super::clip(line.trim(), 200))))
-                        } else {
-                            Err(Error::Invalid("Claude Code couldn’t finish browser sign-in.".into()))
-                        };
-                    }
-                    std::thread::sleep(CHECK_INTERVAL);
-                }
-            }
-            Self::Antigravity => {
-                cmd.args(["acp", "--stdio", "--include-default-customizations=false", "--gemini-dir"]).arg(profile::gemini_dir(data_dir)?);
-                antigravity_login(cmd, cancel, deadline)
-            }
-            Self::OpenCode => Err(Error::Invalid("OpenCode uses an interactive sign-in in Terminal.".into())),
+    match backend {
+        Backend::Codex => {
+            cmd.args(["app-server", "--listen", "stdio://"]);
+            codex_login(cmd, cancel, deadline, open)
         }
+        Backend::ClaudeCode => {
+            cmd.args(["auth", "login", "--claudeai"]);
+            let mut child =
+                LoginChild::new(cmd.process_group(0).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?);
+            let _stdin = child.child.stdin.take();
+            let stderr = child.child.stderr.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = pipe.by_ref().take(8 * 1024).read_to_end(&mut buf);
+                    let _ = io::copy(&mut pipe, &mut io::sink());
+                    String::from_utf8_lossy(&buf).trim().to_string()
+                })
+            });
+            loop {
+                check_login(cancel, deadline)?;
+                if feeder_core::process::has_exited(child.child.id())? {
+                    let status = child.finish()?;
+                    let detail = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+                    return if status.success() {
+                        Ok(())
+                    } else if !detail.is_empty() {
+                        let line = detail.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or(&detail);
+                        Err(Error::Invalid(format!("Claude Code sign-in failed: {}", feeder_core::gardener::clip(line.trim(), 200))))
+                    } else {
+                        Err(Error::Invalid("Claude Code couldn’t finish browser sign-in.".into()))
+                    };
+                }
+                std::thread::sleep(CHECK_INTERVAL);
+            }
+        }
+        Backend::Antigravity => {
+            cmd.args(["acp", "--stdio", "--include-default-customizations=false", "--gemini-dir"]).arg(profile::gemini_dir(data_dir)?);
+            antigravity_login(cmd, cancel, deadline)
+        }
+        Backend::OpenCode => Err(Error::Invalid("OpenCode uses an interactive sign-in in Terminal.".into())),
     }
 }
 
@@ -76,7 +75,7 @@ impl LoginChild {
 
     fn finish(&mut self) -> io::Result<std::process::ExitStatus> {
         self.reaped = true;
-        crate::process::terminate_group(&mut self.child)
+        feeder_core::process::terminate_group(&mut self.child)
     }
 }
 
@@ -233,7 +232,7 @@ fn antigravity_login(mut cmd: Command, cancel: &AtomicBool, deadline: Instant) -
             Some(1 | 2) => {
                 let detail = message["error"]["message"].as_str().map(str::trim).filter(|s| !s.is_empty());
                 return Err(Error::Invalid(match detail {
-                    Some(msg) => format!("Antigravity sign-in failed: {}", super::clip(msg, 200)),
+                    Some(msg) => format!("Antigravity sign-in failed: {}", feeder_core::gardener::clip(msg, 200)),
                     None => "Antigravity couldn’t finish Google sign-in.".into(),
                 }));
             }

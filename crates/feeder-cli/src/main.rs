@@ -1,6 +1,11 @@
+mod commands;
+mod error;
 mod gardener;
 mod mcp;
 mod notebook;
+mod skills;
+#[cfg(test)]
+mod test_support;
 mod web;
 
 use std::io::{IsTerminal, Read};
@@ -8,11 +13,10 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
-use feeder_core::{
-    FeedUpdate, GUIDE, NewUpdate, Project, Store, TodoItem, agent_display_name, agent_from_env, ago, detect_git_meta, detect_project,
-    install_post_commit_hook, latest_commit_summary, now_ms, remove_post_commit_hook, setup,
-};
+use feeder_core::{FeedUpdate, GUIDE, Project, Store, TodoItem, agent_from_env, detect_project};
 use serde_json::json;
+
+use error::{CliError, CliResult};
 
 #[derive(Parser)]
 #[command(name = "feeder", version, about = "Leave and read short project updates for Feeder")]
@@ -113,6 +117,11 @@ enum Command {
         clear: bool,
         #[arg(long)]
         json: bool,
+    },
+    #[command(about = "Gather agent skills into one shared hub served over MCP.")]
+    Skills {
+        #[command(subcommand)]
+        action: Option<skills::SkillsCmd>,
     },
     #[command(about = "The shared library of lessons: fixes, pitfalls, patterns and decisions across projects.")]
     #[command(visible_aliases = ["library", "lib", "nb", "kb"])]
@@ -318,6 +327,9 @@ enum Command {
         #[arg(help = "Disconnect the named tools (or, with `--all`, every tool) instead of connecting them.")]
         #[arg(long, conflicts_with = "print")]
         remove: bool,
+        #[arg(help = "Set a custom nickname for one named tool (pass \"\" to clear it).")]
+        #[arg(long, conflicts_with_all = ["all", "print", "remove"])]
+        nickname: Option<String>,
     },
     #[command(about = "How to write a good update (the same guide agents get).")]
     Guide,
@@ -326,7 +338,7 @@ enum Command {
 }
 
 #[derive(Subcommand)]
-enum TodoCmd {
+pub(crate) enum TodoCmd {
     #[command(about = "List to-dos for a project (default when no subcommand is given).")]
     List {
         #[arg(short, long)]
@@ -387,14 +399,17 @@ enum TodoCmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let result = match cli.command {
-        Command::Mcp { gardener_run, .. } => mcp::serve(gardener_run.map_or(mcp::Role::Agent, mcp::Role::Gardener)),
-        Command::Serve { bind, token } => web::serve(&bind, token.as_deref()),
+    let result: CliResult<()> = match cli.command {
+        Command::Mcp { gardener_run, .. } => mcp::serve(gardener_run.map_or(mcp::Role::Agent, mcp::Role::Gardener)).map_err(CliError::from),
+        Command::Serve { bind, token } => web::serve(&bind, token.as_deref()).map_err(CliError::from),
         Command::Guide => {
             print!("{GUIDE}");
             Ok(())
         }
-        Command::Setup { tools, all, print, remove } => run_setup(tools, all, print, remove),
+        Command::Setup { tools, all, print, remove, nickname } => {
+            let mut out = std::io::stdout().lock();
+            commands::setup_tools(&commands::SetupArgs { tools, all, print, remove, nickname }, &mut out)
+        }
         Command::Where => {
             println!("{}", feeder_core::data_dir().display());
             Ok(())
@@ -410,665 +425,109 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: Command) -> Result<(), String> {
-    let store = Store::open_default().map_err(|e| e.to_string())?;
+fn run(command: Command) -> CliResult<()> {
+    let store = Store::open_default()?;
+    feeder_gardener::migrate(&store)?;
     match command {
         Command::Post { message, project, agent, screenshot, branch, diff_stat, dir, json } => {
-            let body = read_body(message)?;
-            let dir_explicit = dir.is_some();
-            let dir = match dir {
-                Some(d) => d,
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
-            };
-            let explicit_project = project.is_some();
-            let project = match project {
-                Some(name) => store.project_named(&name, None),
-                None => store.project_at(&detect_project(&dir)),
-            }
-            .map_err(|e| e.to_string())?;
-            let agent = agent_display_name(&agent.unwrap_or_else(default_agent));
-            let screenshots: Vec<PathBuf> = screenshot.into_iter().map(|p| absolute(&p)).collect();
-            let git_dir = if dir_explicit || !explicit_project {
-                Some(dir)
-            } else {
-                project.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
-            };
-            let meta = git_dir.as_deref().map(detect_git_meta).unwrap_or_default();
-            let branch = branch
-                .and_then(|b| {
-                    let t = b.trim().to_string();
-                    (!t.is_empty()).then_some(t)
-                })
-                .or(meta.branch);
-            let diff_stat = diff_stat.or(meta.diff_stat);
-            let commit_sha = meta.commit_sha;
-            let posted = store
-                .post(project.id, NewUpdate { agent, body, screenshot: None, screenshots, branch, diff_stat, commit_sha })
-                .map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", json!({ "project": project_json(&project), "update": update_json(&posted) }));
-            } else {
-                println!("Posted to {} as {}.", project.name, posted.agent);
-            }
-            Ok(())
+            let mut out = std::io::stdout().lock();
+            commands::post(&store, commands::PostArgs { message, project, agent, screenshot, branch, diff_stat, dir, json }, &mut out)
         }
         Command::Edit { id, message, json } => {
-            let body = read_body(message)?;
-            let updated = store.edit_update(id, &body).map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", update_json(&updated));
-            } else {
-                println!("Updated #{id}.");
-            }
-            Ok(())
+            commands::edit(&store, &commands::EditArgs { id, message, json }, &mut std::io::stdout().lock())
         }
-        Command::DeleteUpdate { id, yes } => {
-            if !yes {
-                return Err(format!("this deletes update #{id}; run again with --yes"));
-            }
-            store.delete_update(id).map_err(|e| e.to_string())?;
-            println!("Deleted update #{id}.");
-            Ok(())
-        }
+        Command::DeleteUpdate { id, yes } => commands::delete_update(&store, id, yes, &mut std::io::stdout().lock()),
         Command::Feed { project, limit, json } => {
-            let project = resolve_existing(&store, project.as_deref())?;
-            let feed = store.feed(project.id, limit, None).map_err(|e| e.to_string())?;
-            let ids: Vec<i64> = feed.iter().map(|u| u.id).collect();
-            let replies = store.replies_for_updates(&ids).map_err(|e| e.to_string())?;
-            let todos = store.todos(project.id).map_err(|e| e.to_string())?;
-            if json {
-                let updates: Vec<_> = feed
-                    .iter()
-                    .map(|u| {
-                        let mut v = update_json(u);
-                        let rs: Vec<_> = replies
-                            .iter()
-                            .filter(|r| r.update_id == u.id)
-                            .map(|r| json!({ "id": r.id, "author": r.author, "from_human": r.from_human, "body": r.body, "created_at": r.created_at, "read_at": r.read_at }))
-                            .collect();
-                        v["replies"] = json!(rs);
-                        v
-                    })
-                    .collect();
-                let todos_json: Vec<_> = todos.iter().map(todo_json).collect();
-                println!("{}", json!({ "project": project_json(&project), "todos": todos_json, "updates": updates }));
-                return Ok(());
-            }
-            if let Some(brief) = &project.brief {
-                println!("Brief:\n{brief}\n");
-            }
-            if !todos.is_empty() {
-                let open_count = todos.iter().filter(|t| !t.done).count();
-                println!("To-dos ({open_count} open / {} total):", todos.len());
-                for t in &todos {
-                    let mark = if t.done { "x" } else { " " };
-                    println!("  [{mark}] {} (#{})", t.title, t.id);
-                }
-                println!();
-            }
-            if feed.is_empty() {
-                println!("{} has no updates yet.", project.name);
-            }
-            let now = now_ms();
-            for (i, u) in feed.iter().enumerate() {
-                if i > 0 {
-                    println!();
-                }
-                let branch = u.branch.as_deref().map(|b| format!(" · {b}")).unwrap_or_default();
-                let diff = u.diff_stat.as_deref().map(|d| format!(" · {d}")).unwrap_or_default();
-                println!("── {} · {}{branch}{diff} (#{})", u.agent, ago(u.created_at, now), u.id);
-                println!("{}", u.body);
-                if !u.media.is_empty() {
-                    for m in &u.media {
-                        println!("[media] {}", m.path.display());
-                    }
-                } else if let Some(shot) = &u.screenshot {
-                    println!("[media] {}", shot.display());
-                }
-                for r in replies.iter().filter(|r| r.update_id == u.id) {
-                    println!("  ↳ {} ({}): {}", r.author, ago(r.created_at, now), r.body);
-                }
-            }
-            Ok(())
+            let mut out = std::io::stdout().lock();
+            commands::feed(&store, &commands::FeedArgs { project, limit, json }, &mut out)
         }
         Command::Reply { id, message, agent, from_agent, json } => {
-            let body = read_body(message)?;
-            let from_human = !from_agent;
-            let author = match agent {
-                Some(a) => agent_display_name(&a),
-                None if from_human => "You".to_string(),
-                None => agent_display_name(&default_agent()),
-            };
-            let reply = store.add_reply(id, &author, from_human, &body).map_err(|e| e.to_string())?;
-            if json {
-                println!(
-                    "{}",
-                    json!({
-                        "id": reply.id,
-                        "update_id": reply.update_id,
-                        "project_id": reply.project_id,
-                        "author": reply.author,
-                        "from_human": reply.from_human,
-                        "body": reply.body,
-                        "created_at": reply.created_at,
-                        "read_at": reply.read_at,
-                    })
-                );
-            } else {
-                println!("Replied to update #{id} as {}.", reply.author);
-            }
-            Ok(())
+            commands::reply(&store, commands::ReplyArgs { id, message, agent, from_agent, json }, &mut std::io::stdout().lock())
         }
         Command::Replies { project, unread, mark_read, json } => {
-            let target_project = match project.as_deref() {
-                Some(name) => Some(find(&store, name)?),
-                None if !unread => resolve_existing(&store, None).ok(),
-                None => None,
-            };
-            let mut replies = if unread {
-                store.unread_human_replies(target_project.as_ref().map(|p| p.id)).map_err(|e| e.to_string())?
-            } else if let Some(p) = &target_project {
-                let feed = store.feed(p.id, 30, None).map_err(|e| e.to_string())?;
-                let ids: Vec<i64> = feed.iter().map(|u| u.id).collect();
-                store.replies_for_updates(&ids).map_err(|e| e.to_string())?
-            } else {
-                store.unread_human_replies(None).map_err(|e| e.to_string())?
-            };
-            let names = store.project_names().map_err(|e| e.to_string())?;
-            if mark_read && !replies.is_empty() {
-                let ids: Vec<i64> = replies.iter().filter(|r| r.from_human && r.read_at.is_none()).map(|r| r.id).collect();
-                if !ids.is_empty() {
-                    store.mark_replies_read(&ids).map_err(|e| e.to_string())?;
-                    let read_at = now_ms();
-                    for r in &mut replies {
-                        if r.from_human && r.read_at.is_none() {
-                            r.read_at = Some(read_at);
-                        }
-                    }
-                }
-            }
-            if json {
-                let list: Vec<_> = replies
-                    .iter()
-                    .map(|r| {
-                        json!({
-                            "id": r.id,
-                            "update_id": r.update_id,
-                            "project_id": r.project_id,
-                            "project": names.get(&r.project_id).cloned().unwrap_or_default(),
-                            "author": r.author,
-                            "from_human": r.from_human,
-                            "body": r.body,
-                            "created_at": r.created_at,
-                            "read_at": r.read_at,
-                        })
-                    })
-                    .collect();
-                println!("{}", serde_json::Value::Array(list));
-                return Ok(());
-            }
-            if replies.is_empty() {
-                println!("{}", if unread { "No unread replies." } else { "No replies yet." });
-                return Ok(());
-            }
-            let now = now_ms();
-            for r in &replies {
-                let pname = names.get(&r.project_id).map(String::as_str).unwrap_or("Unknown");
-                let badge = if r.from_human && r.read_at.is_none() { " [unread]" } else { "" };
-                println!(
-                    "#{0} ({pname} · update #{1}){badge} — {2} ({3}): {4}",
-                    r.id,
-                    r.update_id,
-                    r.author,
-                    ago(r.created_at, now),
-                    r.body
-                );
-            }
-            Ok(())
+            commands::replies(&store, &commands::RepliesArgs { project, unread, mark_read, json }, &mut std::io::stdout().lock())
         }
         Command::Brief { text, project, clear, json } => {
-            let p = resolve_existing(&store, project.as_deref())?;
-            if clear {
-                store.set_project_brief(p.id, None).map_err(|e| e.to_string())?;
-            } else if !text.is_empty() {
-                let body = read_body(text)?;
-                store.set_project_brief(p.id, Some(&body)).map_err(|e| e.to_string())?;
-            }
-            let updated = store.project(p.id).map_err(|e| e.to_string())?.ok_or("project vanished")?;
-            if json {
-                println!("{}", json!({ "project": project_json(&updated) }));
-            } else if let Some(brief) = &updated.brief {
-                println!("{brief}");
-            } else {
-                println!("{} has no pinned brief.", updated.name);
-            }
-            Ok(())
+            commands::brief(&store, &commands::BriefArgs { text, project, clear, json }, &mut std::io::stdout().lock())
         }
-        Command::Todo { action, project, open, json } => run_todo(&store, action, project, open, json),
+        Command::Todo { action, project, open, json } => {
+            let mut out = std::io::stdout().lock();
+            commands::todo(&store, action, project, open, json, &mut out)
+        }
         Command::Notebook { action } => {
             let author = agent_from_env().unwrap_or_else(|| feeder_core::HUMAN_AUTHOR.to_string());
             notebook::run(&store, action, &author)
         }
-        Command::Flag { update: Some(id), agent, json, .. } => {
-            let author = agent.as_deref().map_or_else(|| feeder_core::HUMAN_AUTHOR.to_string(), agent_display_name);
-            let flag = store.flag_update_for_notebook(id, &author).map_err(|e| e.to_string())?;
-            gardener::print_flag(&flag, json);
-            Ok(())
-        }
-        Command::Flag { note, kind, page, suggest, suggest_file, project, shared, agent, json, .. } => {
-            let kind = kind.as_deref().unwrap_or("missing").parse().map_err(|e: feeder_core::Error| e.to_string())?;
-            let project_id = if shared {
-                None
-            } else {
-                match project {
-                    Some(name) => {
-                        Some(store.find_project(&name).map_err(|e| e.to_string())?.ok_or(format!("no project called {name}"))?.id)
-                    }
-                    None => std::env::current_dir()
-                        .ok()
-                        .and_then(|here| store.find_detected(&detect_project(&here)).ok().flatten())
-                        .map(|p| p.id),
-                }
-            };
-            let suggestion = match suggest_file {
-                Some(path) => Some(std::fs::read_to_string(&path).map_err(|e| format!("can't read {}: {e}", path.display()))?),
-                None => suggest,
-            };
-            let author = agent
-                .as_deref()
-                .map_or_else(|| agent_from_env().unwrap_or_else(|| feeder_core::HUMAN_AUTHOR.to_string()), agent_display_name);
-            let flag = feeder_core::NewFlag { kind, page_id: page, project_id, note: note.join(" "), suggestion };
-            gardener::flag(&store, flag, &author, json)
+        Command::Skills { action } => skills::run(&store, action),
+        Command::Flag { note, update, kind, page, suggest, suggest_file, project, shared, agent, json } => {
+            commands::flag(&store, commands::FlagArgs { note, update, kind, page, suggest, suggest_file, project, shared, agent, json })
         }
         Command::Flags { all, dismiss, reason, json } => gardener::flags(&store, all, dismiss, reason, json),
         Command::Gardener { action } => gardener::run(&store, action),
         Command::Pulse { status, project, agent, branch, ttl, clear, json } => {
-            let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-            let explicit_project = project.is_some();
-            let project = match project {
-                Some(name) => store.project_named(&name, None),
-                None => store.project_at(&detect_project(&dir)),
-            }
-            .map_err(|e| e.to_string())?;
-            let agent = agent_display_name(&agent.unwrap_or_else(default_agent));
-            if clear {
-                store.clear_pulse(project.id, &agent).map_err(|e| e.to_string())?;
-                if json {
-                    println!("{}", json!({ "cleared": true, "project": project.name, "agent": agent }));
-                } else {
-                    println!("Cleared pulse for {} ({agent}).", project.name);
-                }
-                return Ok(());
-            }
-            let status_text = if status.is_empty() { "Working".to_string() } else { status.join(" ") };
-            let git_dir = if !explicit_project { Some(dir) } else { project.path.as_deref().map(PathBuf::from).filter(|p| p.exists()) };
-            let branch = branch.or_else(|| git_dir.as_deref().and_then(|d| detect_git_meta(d).branch));
-            let ttl_ms = i64::try_from(ttl.saturating_mul(1000)).unwrap_or(120_000);
-            let pulse = store.set_pulse(project.id, &agent, branch.as_deref(), &status_text, ttl_ms).map_err(|e| e.to_string())?;
-            if json {
-                println!(
-                    "{}",
-                    json!({
-                        "project": project.name,
-                        "agent": pulse.agent,
-                        "branch": pulse.branch,
-                        "status": pulse.status,
-                        "updated_at": pulse.updated_at,
-                        "expires_at": pulse.expires_at,
-                    })
-                );
-            } else {
-                println!("Pulse set on {} ({}): {}", project.name, pulse.agent, pulse.status);
-            }
-            Ok(())
+            commands::pulse(&store, commands::PulseArgs { status, project, agent, branch, ttl, clear, json }, &mut std::io::stdout().lock())
         }
-        Command::InstallHook { dir, remove } => {
-            let dir = match dir {
-                Some(d) => absolute(&d),
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
-            };
-            if remove {
-                if remove_post_commit_hook(&dir).map_err(|e| e.to_string())? {
-                    println!("Removed Feeder post-commit hook.");
-                } else {
-                    println!("No Feeder post-commit hook found.");
-                }
-            } else {
-                let bin = setup::feeder_binary();
-                let hook = install_post_commit_hook(&dir, &bin).map_err(|e| e.to_string())?;
-                let _ = store.project_at(&detect_project(&dir)).map_err(|e| e.to_string())?;
-                println!("Installed post-commit hook at {}", hook.display());
-            }
-            Ok(())
-        }
-        Command::HookPostCommit { dir } => {
-            let dir = match dir {
-                Some(d) => absolute(&d),
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
-            };
-            let detected = detect_project(&dir);
-            let Some(project) = store.find_detected(&detected).map_err(|e| e.to_string())? else {
-                return Ok(());
-            };
-            let Some((subject, meta)) = latest_commit_summary(&dir) else {
-                return Ok(());
-            };
-            if let Some(sha) = meta.commit_sha.as_deref()
-                && store.has_commit(project.id, sha).map_err(|e| e.to_string())?
-            {
-                return Ok(());
-            }
-            let sha_tag = meta.commit_sha.as_deref().map(|s| format!(" `{s}`")).unwrap_or_default();
-            let body = format!("Committed{sha_tag}: {subject}");
-            let agent = agent_from_env().unwrap_or_else(|| "Git".to_string());
-            let _ = store.post(
-                project.id,
-                NewUpdate {
-                    agent,
-                    body,
-                    screenshot: None,
-                    screenshots: Vec::new(),
-                    branch: meta.branch,
-                    diff_stat: meta.diff_stat,
-                    commit_sha: meta.commit_sha,
-                },
-            );
-            Ok(())
-        }
+        Command::InstallHook { dir, remove } => commands::install_hook(&store, dir, remove, &mut std::io::stdout().lock()),
+        Command::HookPostCommit { dir } => commands::hook_post_commit(&store, dir),
         Command::Projects { archived, all, json } => {
-            let projects: Vec<_> = store
-                .projects()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .filter(|p| all || if archived { p.project.archived } else { !p.project.archived })
-                .collect();
-            if json {
-                let list: Vec<_> = projects
-                    .iter()
-                    .map(|p| {
-                        let mut v = project_json(&p.project);
-                        v["updates"] = json!(p.updates);
-                        v["last_at"] = json!(p.last_at);
-                        v["last_agent"] = json!(p.last_agent);
-                        v["needs_you"] = json!(p.needs_you);
-                        v["unread_replies"] = json!(p.unread_replies);
-                        v["open_todos"] = json!(p.open_todos);
-                        v["active_pulse"] = p
-                            .active_pulse
-                            .as_ref()
-                            .map(|pulse| {
-                                json!({
-                                    "agent": pulse.agent,
-                                    "branch": pulse.branch,
-                                    "status": pulse.status,
-                                    "updated_at": pulse.updated_at,
-                                    "expires_at": pulse.expires_at,
-                                })
-                            })
-                            .unwrap_or(serde_json::Value::Null);
-                        v
-                    })
-                    .collect();
-                println!("{}", serde_json::Value::Array(list));
-                return Ok(());
-            }
-            if projects.is_empty() {
-                if archived {
-                    println!("No archived projects.");
-                } else {
-                    println!("No projects yet. Post one with: feeder post \"what changed\"");
-                }
-            }
-            let now = now_ms();
-            for p in projects {
-                let last = match (p.last_at, &p.last_agent) {
-                    (Some(at), Some(agent)) => format!("{} · {agent}", ago(at, now)),
-                    _ => "no updates".into(),
-                };
-                let folder = p.project.folder().filter(|_| p.project.renamed()).map(|f| format!(" ({f})")).unwrap_or_default();
-                let pin = if p.project.pinned { " [pinned]" } else { "" };
-                let needs = if p.needs_you { " [needs you]" } else { "" };
-                let pulse = p.active_pulse.as_ref().map(|_| " [working]").unwrap_or("");
-                let todos_tag = if p.open_todos > 0 {
-                    format!(" [{} to-do{}]", p.open_todos, if p.open_todos == 1 { "" } else { "s" })
-                } else {
-                    String::new()
-                };
-                let tag = if all && p.project.archived { " [archived]" } else { "" };
-                let count = if p.updates == 1 { "1 update ".to_string() } else { format!("{} updates", p.updates) };
-                println!("{:<36} {count:>11}   {last}", format!("{}{folder}{pin}{needs}{pulse}{todos_tag}{tag}", p.project.name));
-            }
-            Ok(())
+            commands::projects(&store, &commands::ProjectsArgs { archived, all, json }, &mut std::io::stdout().lock())
         }
-        Command::Add { dir, name } => {
-            let dir = match dir {
-                Some(d) => absolute(&d),
-                None => std::env::current_dir().map_err(|e| e.to_string())?,
-            };
-            if !dir.is_dir() {
-                return Err(format!("{} is not a folder", dir.display()));
-            }
-            let p = store.project_at(&detect_project(&dir)).map_err(|e| e.to_string())?;
-            if let Some(name) = name {
-                store.rename_project(p.id, &name).map_err(|e| e.to_string())?;
-            }
-            let p = store.project(p.id).map_err(|e| e.to_string())?.ok_or("project vanished")?;
-            println!("{} → {}", p.name, p.path.as_deref().map(|p| p.display().to_string()).unwrap_or_default());
-            Ok(())
-        }
-        Command::Rename { project, name } => {
-            let p = find(&store, &project)?;
-            store.rename_project(p.id, &name).map_err(|e| e.to_string())?;
-            let renamed = store.project(p.id).map_err(|e| e.to_string())?.ok_or("project vanished")?;
-            match renamed.folder() {
-                Some(folder) => println!("Renamed {} to {} (folder: {folder}).", p.name, renamed.name),
-                None => println!("Renamed {} to {}.", p.name, renamed.name),
-            }
-            Ok(())
-        }
-        Command::Archive { project } => {
-            let p = resolve_existing(&store, project.as_deref())?;
-            store.set_archived(p.id, true).map_err(|e| e.to_string())?;
-            println!("Archived {}.", p.name);
-            Ok(())
-        }
-        Command::Unarchive { project } => {
-            let p = resolve_existing(&store, project.as_deref())?;
-            store.set_archived(p.id, false).map_err(|e| e.to_string())?;
-            println!("Unarchived {}.", p.name);
-            Ok(())
-        }
-        Command::Pin { project } => {
-            let p = resolve_existing(&store, project.as_deref())?;
-            store.set_pinned(p.id, true).map_err(|e| e.to_string())?;
-            println!("Pinned {}.", p.name);
-            Ok(())
-        }
-        Command::Unpin { project } => {
-            let p = resolve_existing(&store, project.as_deref())?;
-            store.set_pinned(p.id, false).map_err(|e| e.to_string())?;
-            println!("Unpinned {}.", p.name);
-            Ok(())
-        }
+        Command::Add { dir, name } => commands::add_project(&store, commands::AddArgs { dir, name }, &mut std::io::stdout().lock()),
+        Command::Rename { project, name } => commands::rename_project(&store, &project, &name, &mut std::io::stdout().lock()),
+        Command::Archive { project } => commands::set_archived(&store, project.as_deref(), true, &mut std::io::stdout().lock()),
+        Command::Unarchive { project } => commands::set_archived(&store, project.as_deref(), false, &mut std::io::stdout().lock()),
+        Command::Pin { project } => commands::set_pinned(&store, project.as_deref(), true, &mut std::io::stdout().lock()),
+        Command::Unpin { project } => commands::set_pinned(&store, project.as_deref(), false, &mut std::io::stdout().lock()),
         Command::Search { query, project, archived, limit, json } => {
-            let pid = match project.as_deref() {
-                Some(name) => Some(find(&store, name)?.id),
-                None => None,
-            };
-            let hits = store.search_updates(&query, pid, archived || pid.is_some(), limit).map_err(|e| e.to_string())?;
-            let names: std::collections::HashMap<i64, String> =
-                store.projects().map_err(|e| e.to_string())?.into_iter().map(|s| (s.project.id, s.project.name)).collect();
-            if json {
-                let list: Vec<_> = hits
-                    .iter()
-                    .map(|u| {
-                        let mut v = update_json(u);
-                        v["project"] = json!(names.get(&u.project_id).cloned().unwrap_or_default());
-                        v
-                    })
-                    .collect();
-                println!("{}", serde_json::Value::Array(list));
-                return Ok(());
-            }
-            if hits.is_empty() {
-                println!("No matches for \"{query}\".");
-                return Ok(());
-            }
-            let now = now_ms();
-            for (i, u) in hits.iter().enumerate() {
-                if i > 0 {
-                    println!();
-                }
-                let proj = names.get(&u.project_id).map(String::as_str).unwrap_or("Unknown");
-                let branch = u.branch.as_deref().map(|b| format!(" · {b}")).unwrap_or_default();
-                println!("── {proj} · {} · {}{branch} (#{})", u.agent, ago(u.created_at, now), u.id);
-                println!("{}", u.body);
-                if !u.media.is_empty() {
-                    for m in &u.media {
-                        println!("[media] {}", m.path.display());
-                    }
-                } else if let Some(shot) = &u.screenshot {
-                    println!("[media] {}", shot.display());
-                }
-            }
-            Ok(())
+            commands::search(&store, &commands::SearchArgs { query, project, archived, limit, json }, &mut std::io::stdout().lock())
         }
-        Command::Seen { project, all } => {
-            if all {
-                store.mark_all_seen().map_err(|e| e.to_string())?;
-                println!("Marked all active projects as read.");
-            } else {
-                let p = resolve_existing(&store, project.as_deref())?;
-                store.mark_seen(p.id).map_err(|e| e.to_string())?;
-                println!("Marked {} as read.", p.name);
-            }
-            Ok(())
-        }
-        Command::Dismiss { project, id } => {
-            if let Some(update_id) = id {
-                store.dismiss_attention(update_id).map_err(|e| e.to_string())?;
-                println!("Dismissed update #{update_id}.");
-            } else {
-                let p = resolve_existing(&store, project.as_deref())?;
-                if store.dismiss_project_attention(p.id).map_err(|e| e.to_string())? {
-                    println!("Dismissed {}'s latest update.", p.name);
-                } else {
-                    println!("{} has no updates to dismiss.", p.name);
-                }
-            }
-            Ok(())
-        }
-        Command::Remove { project, yes } => {
-            let p = find(&store, &project)?;
-            if !yes {
-                return Err(format!("this deletes {} and its whole feed; run again with --yes", p.name));
-            }
-            store.remove_project(p.id).map_err(|e| e.to_string())?;
-            println!("Removed {}.", p.name);
-            Ok(())
-        }
+        Command::Seen { project, all } => commands::seen(&store, project.as_deref(), all, &mut std::io::stdout().lock()),
+        Command::Dismiss { project, id } => commands::dismiss(&store, project.as_deref(), id, &mut std::io::stdout().lock()),
+        Command::Remove { project, yes } => commands::remove(&store, &project, yes, &mut std::io::stdout().lock()),
         Command::Mcp { .. } | Command::Serve { .. } | Command::Where | Command::Guide | Command::Setup { .. } => {
-            unreachable!("handled in main")
+            Err("this command runs before the store opens".into())
         }
     }
 }
 
-fn read_body(message: Vec<String>) -> Result<String, String> {
-    if message.is_empty() || message == ["-"] {
+pub(crate) fn read_body(message: &[String]) -> CliResult<String> {
+    if message.is_empty() || (message.len() == 1 && message[0] == "-") {
         if std::io::stdin().is_terminal() {
             return Err("give the update as an argument or on stdin".into());
         }
         let mut s = String::new();
-        std::io::stdin().read_to_string(&mut s).map_err(|e| e.to_string())?;
+        std::io::stdin().read_to_string(&mut s)?;
         Ok(s)
     } else {
         Ok(message.join(" "))
     }
 }
 
-fn default_agent() -> String {
+pub(crate) fn default_agent() -> String {
     agent_from_env().unwrap_or_else(|| "Unknown agent".into())
 }
 
-fn run_setup(names: Vec<String>, all: bool, print: bool, remove: bool) -> Result<(), String> {
-    use setup::{Outcome, Tool};
-    let bin = setup::feeder_binary();
-    let mut tools = Vec::new();
-    for n in &names {
-        tools.push(Tool::parse(n).ok_or_else(|| format!("unknown tool `{n}`; run `feeder setup` to list them"))?);
-    }
-    if all {
-        tools.extend(Tool::ALL.into_iter().filter(|t| remove || setup::detected(*t)));
-    }
-    tools.dedup();
-    if tools.is_empty() {
-        println!("Feeder's MCP server is local: each tool runs `{} mcp` on this Mac.\n", bin.display());
-        for t in Tool::ALL {
-            let found = if setup::detected(t) { "found" } else { "not found" };
-            println!("  {:<16} {:<22} {found}", t.id(), t.name());
-        }
-        println!(
-            "\nConnect some:  feeder setup codex cursor\nConnect all:   feeder setup --all\nJust show it:  feeder setup --print opencode\nUndo all:      feeder setup --remove --all"
-        );
-        return Ok(());
-    }
-    if print {
-        for t in tools {
-            println!("── {}\n{}", t.name(), setup::snippet(t, &bin));
-        }
-        return Ok(());
-    }
-    for t in tools {
-        println!("{}", t.name());
-        let results = if remove { setup::disconnect(t) } else { setup::connect(t, &bin) };
-        for (place, outcome) in results {
-            let what = match outcome {
-                Outcome::Added => "connected".to_string(),
-                Outcome::Updated => "updated".to_string(),
-                Outcome::Removed => "disconnected".to_string(),
-                Outcome::Already if remove => "not connected".to_string(),
-                Outcome::Already => "already connected".to_string(),
-                Outcome::Skipped(why) => format!("skipped: {why}"),
-            };
-            println!("  {what:<20} {place}");
-        }
-    }
-    if remove {
-        if all {
-            for s in setup::remove_skills() {
-                println!("  removed skill        {}", s.display());
-            }
-        }
-        println!("\nRestart the tools to stop them starting Feeder.");
-        return Ok(());
-    }
-    let skills = setup::install_skills();
-    if !skills.is_empty() {
-        println!("Skills (feeder-update, feeder-notebook)");
-        for s in skills {
-            println!("  installed            {}", s.display());
-        }
-    }
-    println!("\nRestart the tools (or start a new session) to pick it up.");
-    Ok(())
-}
-
-fn absolute(p: &std::path::Path) -> PathBuf {
+pub(crate) fn absolute(p: &std::path::Path) -> PathBuf {
     if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map(|d| d.join(p)).unwrap_or(p.to_path_buf()) }
 }
 
-fn find(store: &Store, name: &str) -> Result<Project, String> {
-    store.find_project(name).map_err(|e| e.to_string())?.ok_or_else(|| format!("no project called {name}"))
+fn find(store: &Store, name: &str) -> CliResult<Project> {
+    store.find_project(name)?.ok_or_else(|| CliError::new(format!("no project called {name}")))
 }
 
-fn resolve_existing(store: &Store, name: Option<&str>) -> Result<Project, String> {
+pub(crate) fn resolve_existing(store: &Store, name: Option<&str>) -> CliResult<Project> {
     match name {
         Some(n) => find(store, n),
         None => {
-            let here = detect_project(&std::env::current_dir().map_err(|e| e.to_string())?);
-            store.find_detected(&here).map_err(|e| e.to_string())?.ok_or_else(|| format!("{} has no feed yet; post to it first", here.name))
+            let here = detect_project(&std::env::current_dir()?);
+            store.find_detected(&here)?.ok_or_else(|| CliError::new(format!("{} has no feed yet; post to it first", here.name)))
         }
     }
+}
+
+fn current_project(store: &Store) -> CliResult<Option<Project>> {
+    let here = detect_project(&std::env::current_dir()?);
+    Ok(store.find_detected(&here)?)
 }
 
 pub(crate) fn project_json(p: &Project) -> serde_json::Value {
@@ -1135,103 +594,4 @@ pub(crate) fn todo_json(t: &TodoItem) -> serde_json::Value {
         "created_at": t.created_at,
         "completed_at": t.completed_at,
     })
-}
-
-fn run_todo(store: &Store, action: Option<TodoCmd>, project: Option<String>, open: bool, json: bool) -> Result<(), String> {
-    let cmd = action.unwrap_or(TodoCmd::List { project, open, json });
-    match cmd {
-        TodoCmd::List { project, open, json } => {
-            let p = resolve_existing(store, project.as_deref())?;
-            let mut items = store.todos(p.id).map_err(|e| e.to_string())?;
-            if open {
-                items.retain(|t| !t.done);
-            }
-            if json {
-                let list: Vec<_> = items.iter().map(todo_json).collect();
-                println!("{}", json!({ "project": project_json(&p), "todos": list }));
-                return Ok(());
-            }
-            if items.is_empty() {
-                println!("{} has no{} to-dos.", p.name, if open { " open" } else { "" });
-                return Ok(());
-            }
-            for t in &items {
-                let mark = if t.done { "x" } else { " " };
-                println!("[{mark}] {} (#{})", t.title, t.id);
-            }
-            Ok(())
-        }
-        TodoCmd::Add { title, project, json } => {
-            let title = if title.is_empty() || title == ["-"] {
-                read_body(title).map_err(|_| "give the to-do title as an argument or on stdin".to_string())?
-            } else {
-                title.join(" ")
-            };
-            let dir = std::env::current_dir().map_err(|e| e.to_string())?;
-            let p = match project {
-                Some(name) => store.project_named(&name, None),
-                None => store.project_at(&detect_project(&dir)),
-            }
-            .map_err(|e| e.to_string())?;
-            let item = store.add_todo(p.id, &title).map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", json!({ "project": project_json(&p), "todo": todo_json(&item) }));
-            } else {
-                println!("Added to-do #{} to {}: {}", item.id, p.name, item.title);
-            }
-            Ok(())
-        }
-        TodoCmd::Done { id, reopen, json } => {
-            let item = store.set_todo_done(id, !reopen).map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", todo_json(&item));
-            } else {
-                let state = if item.done { "Done" } else { "Reopened" };
-                println!("{state} #{}: {}", item.id, item.title);
-            }
-            Ok(())
-        }
-        TodoCmd::Edit { id, title, json } => {
-            let title = if title.is_empty() || title == ["-"] {
-                read_body(title).map_err(|_| "give the new to-do title as an argument or on stdin".to_string())?
-            } else {
-                title.join(" ")
-            };
-            let item = store.rename_todo(id, &title).map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", todo_json(&item));
-            } else {
-                println!("Updated to-do #{}: {}", item.id, item.title);
-            }
-            Ok(())
-        }
-        TodoCmd::Rm { id, json } => {
-            store.delete_todo(id).map_err(|e| e.to_string())?;
-            if json {
-                println!("{}", json!({ "deleted": id }));
-            } else {
-                println!("Deleted to-do #{id}.");
-            }
-            Ok(())
-        }
-        TodoCmd::Clear { project, all, json } => {
-            let p = resolve_existing(store, project.as_deref())?;
-            let removed = if all {
-                store.clear_project_todos(p.id).map_err(|e| e.to_string())?
-            } else {
-                store.clear_completed_todos(p.id).map_err(|e| e.to_string())?
-            };
-            if json {
-                println!("{}", json!({ "project": project_json(&p), "removed": removed, "all": all }));
-            } else {
-                println!(
-                    "Cleared {removed} {} to-do{} in {}.",
-                    if all { "total" } else { "completed" },
-                    if removed == 1 { "" } else { "s" },
-                    p.name
-                );
-            }
-            Ok(())
-        }
-    }
 }

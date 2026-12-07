@@ -1,30 +1,33 @@
 mod agent;
+pub mod atomic;
 mod detect;
-mod file_preview;
 pub mod gardener;
 mod guide;
+pub mod jsonc;
 mod knowledge;
 mod notebook;
 mod orb;
-mod process;
+pub mod path;
+pub mod process;
 mod settings;
 pub mod setup;
+pub mod skills;
 mod store;
+#[cfg(test)]
+mod test_support;
 mod time;
 mod update;
-mod worktree;
 
 pub use agent::{agent_display_name, agent_from_env};
 pub use detect::{
     DetectedProject, GitMeta, detect_branch, detect_git_meta, detect_project, format_shortstat, install_post_commit_hook,
     latest_commit_summary, remove_post_commit_hook, slugify,
 };
-pub use file_preview::{FilePreview, read_file_preview};
 pub use guide::{GUIDE, NOTEBOOK_GUIDE, notebook_skill_markdown, skill_markdown};
 pub use knowledge::FeedReviewStatus;
 pub use knowledge::{
     Change, ChangeAction, Curated, Curation, FLAG_NOTE_CHARS, FLAG_SUGGESTION_MAX_CHARS, Flag, FlagKind, FlagOutcome, FlagStatus, GARDENER,
-    NewFlag, PageSnapshot, Proposal, ProposalStatus, Provenance, REASON_MAX_CHARS,
+    NewFlag, PageSnapshot, Proposal, ProposalStatus, Provenance, REASON_MAX_CHARS, normalize_flag_text,
 };
 pub use notebook::{
     BODY_CHARS, CANONICAL_TOPICS, HUMAN_AUTHOR, Kind, OnSimilar, Page, PageDraft, PageFilter, Standing, TAG_COUNT, TITLE_CHARS,
@@ -33,13 +36,20 @@ pub use notebook::{
 };
 pub use orb::{Orb, Pattern};
 pub use settings::{OrbSize, Order, Settings, Theme};
+pub use skills::{
+    ImportReport, Skill, SkillAttachment, SkillCheck, SkillContent, SkillDirEntry, SkillDraft, SkillFile, SkillManifest, SkillRoot,
+    SkillState, SyncOutcome, SyncReport, UpdateState, default_skill_roots,
+};
 pub use store::{
-    FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, MAX_TODO_CHARS, MediaAttachment, MediaKind, NewUpdate, Project, ProjectSummary,
-    Pulse, Reply, Store, TodoItem, data_dir, image_dimensions, media_kind_for_path,
+    FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, MAX_TODO_CHARS, MediaAttachment, MediaKind, NewUpdate, NotebookStamp,
+    PendingAttention, Project, ProjectSummary, Pulse, Reply, Store, TodoItem, data_dir, image_dimensions, media_kind_for_path,
+    normalize_todo_title,
 };
 pub use time::{ago, day_key, day_label, now_ms, relative_time};
-pub use update::{AttentionKind, MAX_CHARS, MAX_PARAGRAPHS, UpdateError, extract_block, parse_attention, update_blocks, validate_body};
-pub use worktree::{ChangeKind, Commit, FileChange, TreeStatus, WorkingTree, read_working_tree};
+pub use update::{
+    AttentionKind, MAX_CHARS, MAX_PARAGRAPHS, UpdateError, extract_block, parse_attention, reject_control_chars, terminal_text,
+    update_blocks, validate_body,
+};
 
 pub type Result<T> = std::result::Result<T, Error>;
 

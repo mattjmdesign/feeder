@@ -1,6 +1,6 @@
 use serde_json::Value;
 
-use super::session::{Event, ToolCall};
+use feeder_core::gardener::{Event, ToolCall};
 
 const CLAUDE_TOOL_PREFIX: &str = "mcp__feeder__";
 

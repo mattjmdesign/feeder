@@ -1,0 +1,17 @@
+[package]
+name = "feeder-gardener"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+feeder-core.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+dirs.workspace = true
+libc = "0.2"
+fastrand.workspace = true
+
+[lints]
+workspace = true

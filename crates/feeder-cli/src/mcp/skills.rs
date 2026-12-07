@@ -1,0 +1,821 @@
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use std::time::Instant;
+
+use feeder_core::skills::{
+    NewSkillEvent, SKILL_FILE, Skill, SkillEventKind, SkillPackage, native_skill_dirs, package_rank, parse_skill_uri, rank_skills,
+    skill_names_in, skill_package, skill_uri, summary,
+};
+use feeder_core::{SkillDraft, SkillManifest, Store, UpdateState};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::protocol::{ann_local_destructive, ann_read_only, decode_args};
+use super::{Server, ToolOutput, feed};
+
+pub(super) const SKILL_TOOLS: [&str; 5] = ["list_skills", "read_skill", "read_skill_file", "skills_status", "manage_skills"];
+
+const PAGE: usize = 50;
+const TTL_MS: u32 = 5_000;
+const DEFAULT_MATCHES: usize = 8;
+const MAX_LISTED: usize = 200;
+const OVERVIEW_NAMES: usize = 10;
+pub(super) const TASK_SKILLS: usize = 3;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListArgs {
+    query: Option<String>,
+    package: Option<String>,
+    limit: Option<u64>,
+}
+
+pub(super) struct VisibleSkills {
+    pub skills: Vec<Skill>,
+    pub hidden: usize,
+    pub host: Option<&'static str>,
+}
+
+impl VisibleSkills {
+    fn hidden_note(&self) -> Option<String> {
+        let host = self.host?;
+        (self.hidden > 0).then(|| {
+            let noun = if self.hidden == 1 { "skill" } else { "skills" };
+            format!("Left out {} {noun} {host} already loads itself.", self.hidden)
+        })
+    }
+}
+
+struct PackageGroup<'a> {
+    package: SkillPackage,
+    skills: Vec<&'a Skill>,
+}
+
+fn group_by_package(skills: &[Skill]) -> Vec<PackageGroup<'_>> {
+    let mut groups: Vec<PackageGroup<'_>> = Vec::new();
+    for skill in skills {
+        let package = skill_package(skill);
+        match groups.iter_mut().find(|group| group.package.id == package.id) {
+            Some(group) => group.skills.push(skill),
+            None => groups.push(PackageGroup { package, skills: vec![skill] }),
+        }
+    }
+    groups.sort_by(|a, b| {
+        package_rank(a.package.kind)
+            .cmp(&package_rank(b.package.kind))
+            .then_with(|| b.skills.len().cmp(&a.skills.len()))
+            .then_with(|| a.package.label.cmp(&b.package.label))
+    });
+    groups
+}
+
+fn skill_line(skill: &Skill) -> String {
+    let manual = if skill.source.is_some() { "" } else { " [manual]" };
+    format!("- {}{manual} ({}): {}", skill.name, skill_package(skill).label, summary(&skill.description))
+}
+
+fn skill_json(skill: &Skill) -> Value {
+    json!({
+        "name": skill.name,
+        "summary": summary(&skill.description),
+        "package": skill_package(skill).label,
+        "files": skill.files,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameArgs {
+    name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadFileArgs {
+    name: String,
+    path: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusArgs {
+    names: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManageArgs {
+    action: String,
+    name: Option<String>,
+    path: Option<String>,
+    force: Option<bool>,
+    description: Option<String>,
+    body: Option<String>,
+    files: Option<BTreeMap<String, String>>,
+    skip: Option<Vec<String>>,
+}
+
+pub(super) fn has_tool(name: &str) -> bool {
+    SKILL_TOOLS.contains(&name)
+}
+
+pub(super) fn tools() -> Vec<Value> {
+    let annotations = ann_read_only();
+    vec![
+        json!({
+            "name": "list_skills",
+            "title": "List skills",
+            "description": "Find skills: `query` ranks matches for a task, `package` lists a package, neither gives an overview.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "query": { "type": "string", "description": "Task words." },
+                    "package": { "type": "string", "description": "From the overview." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Default 8." }
+                }
+            },
+            "annotations": annotations
+        }),
+        json!({
+            "name": "read_skill",
+            "title": "Read a skill",
+            "description": "Load one skill's SKILL.md and its file manifest. Open supporting files with read_skill_file.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": { "name": { "type": "string" } },
+                "required": ["name"]
+            },
+            "annotations": annotations
+        }),
+        json!({
+            "name": "read_skill_file",
+            "title": "Read a skill file",
+            "description": "Read one supporting file inside a skill, using a path from read_skill's manifest.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "name": { "type": "string" },
+                    "path": { "type": "string", "description": "Relative path, e.g. references/checklist.md." }
+                },
+                "required": ["name", "path"]
+            },
+            "annotations": annotations
+        }),
+        json!({
+            "name": "skills_status",
+            "title": "Skills status",
+            "description": "Check installed skills against their upstream folders: current, update available, locally edited, missing, or manual.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "names": { "type": "array", "items": { "type": "string" }, "description": "Check only these skills (default: all)." }
+                }
+            },
+            "annotations": annotations
+        }),
+        json!({
+            "name": "manage_skills",
+            "title": "Manage skills",
+            "description": "Install skills from a folder (or every detected agent folder), update from upstream, remove one, or create a hand-written skill.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "action": { "type": "string", "enum": ["install", "update", "remove", "create"] },
+                    "name": { "type": "string", "description": "Skill name for remove or create." },
+                    "path": { "type": "string", "description": "Skill or package folder for install. Defaults to every detected agent folder." },
+                    "force": { "type": "boolean", "description": "Replace conflicts or local edits." },
+                    "description": { "type": "string", "description": "For create." },
+                    "body": { "type": "string", "description": "For create: Markdown instructions." },
+                    "files": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "For create: supporting text files by relative path."
+                    },
+                    "skip": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "For install: skip source folders whose path contains this text."
+                    }
+                },
+                "required": ["action"]
+            },
+            "annotations": ann_local_destructive()
+        }),
+    ]
+}
+
+impl Server {
+    pub(super) fn skills_call(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
+        match name {
+            "list_skills" => self.list_skills(args),
+            "read_skill" => self.read_skill(args),
+            "read_skill_file" => self.read_skill_file(args),
+            "skills_status" => self.skills_status(args),
+            "manage_skills" => self.manage_skills(args),
+            _ => Err(format!("unknown tool: {name}")),
+        }
+    }
+
+    pub(super) fn visible_skills(&self, store: &Store) -> Result<VisibleSkills, String> {
+        let all = store.skills().map_err(|e| e.to_string())?;
+        let native = self
+            .client
+            .as_deref()
+            .zip(self.home.as_deref())
+            .and_then(|(client, home)| native_skill_dirs(client, home, self.claude_config_dir.as_deref()));
+        let Some(native) = native else {
+            return Ok(VisibleSkills { skills: all, hidden: 0, host: None });
+        };
+        let owned = skill_names_in(&native.dirs);
+        let total = all.len();
+        let skills: Vec<Skill> = all.into_iter().filter(|skill| !owned.contains(&skill.name)).collect();
+        Ok(VisibleSkills { hidden: total - skills.len(), skills, host: Some(native.tool) })
+    }
+
+    pub(super) fn skills_for_task(&self, store: &Store, task: &str) -> Result<Vec<Skill>, String> {
+        let started = Instant::now();
+        let visible = self.visible_skills(store)?;
+        let found: Vec<Skill> = rank_skills(&visible.skills, task).into_iter().take(TASK_SKILLS).cloned().collect();
+        let mut event = self.skill_event(SkillEventKind::Suggest);
+        event.query = Some(task.to_string());
+        event.results = found.iter().map(|skill| skill.name.clone()).collect();
+        event.left_out = visible.hidden;
+        self.log_skill_event(store, event, started);
+        Ok(found)
+    }
+
+    pub(super) fn skill_event(&self, kind: SkillEventKind) -> NewSkillEvent {
+        NewSkillEvent::new(self.client.as_deref(), kind)
+    }
+
+    pub(super) fn log_skill_event(&self, store: &Store, mut event: NewSkillEvent, started: Instant) {
+        event.micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let _ = store.record_skill_event(&event);
+    }
+
+    pub(super) fn log_connection(&self) {
+        let started = Instant::now();
+        let Ok(store) = self.open_store() else { return };
+        let Ok(visible) = self.visible_skills(&store) else { return };
+        let mut event = self.skill_event(SkillEventKind::Connect);
+        event.detail = visible.host.map(str::to_string);
+        event.left_out = visible.hidden;
+        self.log_skill_event(&store, event, started);
+    }
+
+    fn list_skills(&self, args: &Value) -> Result<ToolOutput, String> {
+        let started = Instant::now();
+        let parsed: ListArgs = decode_args("list_skills", args)?;
+        let store = self.open_store()?;
+        let visible = self.visible_skills(&store)?;
+        let limit = parsed.limit.map(|n| usize::try_from(n.clamp(1, MAX_LISTED as u64)).unwrap_or(MAX_LISTED));
+        let query = parsed.query.unwrap_or_default();
+        let package = parsed.package.unwrap_or_default();
+        let (kind, asked) = if !package.trim().is_empty() {
+            (SkillEventKind::Package, Some(package.trim().to_string()))
+        } else if !query.trim().is_empty() {
+            (SkillEventKind::Search, Some(query.trim().to_string()))
+        } else {
+            (SkillEventKind::Overview, None)
+        };
+        let listing = match (kind, asked.as_deref()) {
+            (SkillEventKind::Package, Some(package)) => list_package(&visible.skills, package, limit.unwrap_or(MAX_LISTED)),
+            (SkillEventKind::Search, Some(query)) => list_matches(&visible.skills, query, limit.unwrap_or(DEFAULT_MATCHES)),
+            _ => list_overview(&visible.skills),
+        };
+        let Listing { mut text, data, results } = listing;
+        if let Some(note) = visible.hidden_note() {
+            let _ = write!(text, "\n\n{note}");
+        }
+        let mut data = data;
+        data["left_out"] = json!(visible.hidden);
+        let mut event = self.skill_event(kind);
+        event.query = asked;
+        event.results = results;
+        event.left_out = visible.hidden;
+        self.log_skill_event(&store, event, started);
+        Ok(ToolOutput::text(text, data))
+    }
+
+    fn read_skill(&self, args: &Value) -> Result<ToolOutput, String> {
+        let started = Instant::now();
+        let parsed: NameArgs = decode_args("read_skill", args)?;
+        let store = self.open_store()?;
+        let manifest = store.skill_manifest(&parsed.name).map_err(|e| e.to_string())?;
+        let content = store.read_skill_file(&parsed.name, SKILL_FILE).map_err(|e| e.to_string())?;
+        let instructions = String::from_utf8(content.bytes).map_err(|_| format!("{} is not valid UTF-8", SKILL_FILE))?;
+        let supporting: Vec<&str> = manifest.files.iter().map(|file| file.path.as_str()).filter(|path| *path != SKILL_FILE).collect();
+        let text =
+            if supporting.is_empty() { instructions } else { format!("{instructions}\n\nFiles in this skill: {}", supporting.join(", ")) };
+        let mut event = self.skill_event(SkillEventKind::Read);
+        event.skill = Some(parsed.name.clone());
+        self.log_skill_event(&store, event, started);
+        Ok(ToolOutput::text(text, entry_json(&manifest)))
+    }
+
+    fn read_skill_file(&self, args: &Value) -> Result<ToolOutput, String> {
+        let started = Instant::now();
+        let parsed: ReadFileArgs = decode_args("read_skill_file", args)?;
+        let store = self.open_store()?;
+        let content = store.read_skill_file(&parsed.name, &parsed.path).map_err(|e| e.to_string())?;
+        let mut event = self.skill_event(SkillEventKind::ReadFile);
+        event.skill = Some(parsed.name.clone());
+        event.detail = Some(parsed.path.clone());
+        self.log_skill_event(&store, event, started);
+        let size = content.bytes.len();
+        let (text, data) = match String::from_utf8(content.bytes) {
+            Ok(text) => (text, json!({ "name": parsed.name, "path": parsed.path, "mimeType": content.mime_type, "size": size })),
+            Err(bytes) => {
+                let encoded = feed::base64_encode(bytes.as_bytes());
+                (
+                    format!("[{} · {size} bytes, binary]\n{encoded}", content.mime_type),
+                    json!({ "name": parsed.name, "path": parsed.path, "mimeType": content.mime_type, "size": size, "blob": encoded }),
+                )
+            }
+        };
+        Ok(ToolOutput::text(text, data))
+    }
+
+    fn skills_status(&self, args: &Value) -> Result<ToolOutput, String> {
+        let parsed: StatusArgs = decode_args("skills_status", args)?;
+        let store = self.open_store()?;
+        let checks = store.check_skills(parsed.names.as_deref()).map_err(|e| e.to_string())?;
+        let mut lines = Vec::new();
+        for (state, label) in [
+            (UpdateState::Available, "Update available"),
+            (UpdateState::Diverged, "Update available, but edited locally"),
+            (UpdateState::Missing, "Upstream folder missing"),
+        ] {
+            let hits: Vec<&str> = checks.iter().filter(|check| check.state == state).map(|check| check.name.as_str()).collect();
+            if !hits.is_empty() {
+                lines.push(format!("{label} ({}): {}", hits.len(), hits.join(", ")));
+            }
+        }
+        let current = checks.iter().filter(|check| check.state == UpdateState::Current).count();
+        let manual = checks.iter().filter(|check| check.state == UpdateState::Manual).count();
+        lines.push(format!("Current: {current} · Manual: {manual}"));
+        let data = json!({
+            "skills": checks.iter().map(|check| json!({
+                "name": check.name,
+                "state": update_state_name(check.state),
+                "upstream": check.upstream,
+            })).collect::<Vec<_>>()
+        });
+        Ok(ToolOutput::text(lines.join("\n"), data))
+    }
+
+    fn manage_skills(&self, args: &Value) -> Result<ToolOutput, String> {
+        let parsed: ManageArgs = decode_args("manage_skills", args)?;
+        let store = self.open_store()?;
+        let force = parsed.force.unwrap_or(false);
+        match parsed.action.as_str() {
+            "install" => {
+                let skip = parsed.skip.unwrap_or_default();
+                let report = match parsed.path.as_deref() {
+                    Some(path) => store.import_skills_excluding(&self.base(Some(path)), force, &skip),
+                    None => store.import_default_skills_excluding(force, &skip),
+                }
+                .map_err(|e| e.to_string())?;
+                let text = format!(
+                    "Imported {} · updated {} · unchanged {} · conflicts {} · skipped {}",
+                    report.imported.len(),
+                    report.updated.len(),
+                    report.unchanged.len(),
+                    report.conflicts.len(),
+                    report.skipped.len()
+                );
+                let data = json!({
+                    "action": "install",
+                    "imported": report.imported,
+                    "updated": report.updated,
+                    "unchanged": report.unchanged.len(),
+                    "conflicts": report.conflicts.iter().map(|c| json!({"name": c.name, "existing": c.existing, "incoming": c.incoming})).collect::<Vec<_>>(),
+                    "skipped": report.skipped.iter().map(|s| json!({"name": s.name, "reason": s.reason})).collect::<Vec<_>>(),
+                });
+                Ok(ToolOutput::text(text, data))
+            }
+            "update" => {
+                let names: Option<Vec<String>> = parsed.name.map(|name| vec![name]);
+                let reports = store.sync_skills(names.as_deref(), force).map_err(|e| e.to_string())?;
+                let updated: Vec<&str> =
+                    reports.iter().filter(|r| r.outcome == feeder_core::SyncOutcome::Updated).map(|r| r.name.as_str()).collect();
+                let text = format!(
+                    "Updated {} · current {} · manual {}",
+                    updated.len(),
+                    reports.iter().filter(|r| r.outcome == feeder_core::SyncOutcome::UpToDate).count(),
+                    reports.iter().filter(|r| r.outcome == feeder_core::SyncOutcome::Manual).count()
+                );
+                let data = json!({
+                    "action": "update",
+                    "updated": updated,
+                    "skills": reports.iter().map(|r| json!({
+                        "name": r.name,
+                        "outcome": match &r.outcome {
+                            feeder_core::SyncOutcome::Manual => "manual",
+                            feeder_core::SyncOutcome::UpToDate => "current",
+                            feeder_core::SyncOutcome::Updated => "updated",
+                            feeder_core::SyncOutcome::Diverged => "diverged",
+                            feeder_core::SyncOutcome::MissingUpstream(_) => "missing",
+                        }
+                    })).collect::<Vec<_>>(),
+                });
+                Ok(ToolOutput::text(text, data))
+            }
+            "remove" => {
+                let name = parsed.name.ok_or("`name` is required to remove a skill")?;
+                store.remove_skill(&name).map_err(|e| e.to_string())?;
+                Ok(ToolOutput::text(format!("Removed skill {name}."), json!({ "action": "remove", "name": name })))
+            }
+            "create" => {
+                let name = parsed.name.ok_or("`name` is required to create a skill")?;
+                let description = parsed.description.ok_or("`description` is required to create a skill")?;
+                let mut draft = SkillDraft::new(name, description, parsed.body.unwrap_or_default());
+                for (path, text) in parsed.files.unwrap_or_default() {
+                    draft = draft.with_file(path, text);
+                }
+                let skill = store.create_skill(&draft).map_err(|e| e.to_string())?;
+                Ok(ToolOutput::text(
+                    format!("Created skill {}: {}", skill.name, skill.description),
+                    json!({ "action": "create", "name": skill.name, "description": skill.description, "files": skill.files }),
+                ))
+            }
+            other => Err(format!("unknown action `{other}`; use install, update, remove or create")),
+        }
+    }
+
+    pub(super) fn skills_list(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let started = Instant::now();
+        let store = self.open_store().map_err(|e| (-32603, e))?;
+        let visible = self.visible_skills(&store).map_err(|e| (-32603, e))?;
+        let mut event = self.skill_event(SkillEventKind::Listing);
+        event.detail = Some(format!("{} skills listed", visible.skills.len()));
+        event.left_out = visible.hidden;
+        let all = visible.skills;
+        let offset: usize = params.get("cursor").and_then(Value::as_str).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let mut skills = Vec::new();
+        for skill in all.iter().skip(offset).take(PAGE) {
+            let manifest = store.skill_manifest(&skill.name).map_err(|e| (-32603, e.to_string()))?;
+            skills.push(entry_json(&manifest));
+        }
+        let mut result = json!({
+            "resultType": "complete",
+            "skills": skills,
+            "ttlMs": TTL_MS,
+            "cacheScope": "private",
+        });
+        if offset + PAGE < all.len() {
+            result["nextCursor"] = json!((offset + PAGE).to_string());
+        }
+        if offset == 0 {
+            self.log_skill_event(&store, event, started);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn skills_get(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let uri = params.get("uri").and_then(Value::as_str).ok_or((-32602, "`uri` is required".to_string()))?;
+        let (name, _) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
+        let store = self.open_store().map_err(|e| (-32603, e))?;
+        let manifest = store.skill_manifest(name).map_err(|e| (-32602, e.to_string()))?;
+        Ok(json!({
+            "resultType": "complete",
+            "skill": entry_json(&manifest),
+            "ttlMs": TTL_MS,
+            "cacheScope": "private",
+        }))
+    }
+
+    pub(super) fn skills_resource_read(&self, uri: &str) -> Result<Value, (i64, String)> {
+        let started = Instant::now();
+        let (name, path) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
+        let store = self.open_store().map_err(|e| (-32603, e))?;
+        let content = store.read_skill_file(name, &path).map_err(|e| (-32602, e.to_string()))?;
+        let kind = if path == SKILL_FILE { SkillEventKind::Read } else { SkillEventKind::ReadFile };
+        let mut event = self.skill_event(kind);
+        event.skill = Some(name.to_string());
+        event.detail = (kind == SkillEventKind::ReadFile).then(|| path.clone());
+        self.log_skill_event(&store, event, started);
+        let mut block = json!({ "uri": uri, "mimeType": content.mime_type });
+        match String::from_utf8(content.bytes) {
+            Ok(text) => block["text"] = json!(text),
+            Err(bytes) => block["blob"] = json!(feed::base64_encode(bytes.as_bytes())),
+        }
+        Ok(json!({
+            "resultType": "complete",
+            "contents": [block],
+            "ttlMs": TTL_MS,
+            "cacheScope": "private",
+        }))
+    }
+
+    pub(super) fn skills_directory_read(&self, params: &Value) -> Result<Value, (i64, String)> {
+        let uri = params.get("uri").and_then(Value::as_str).ok_or((-32602, "`uri` is required".to_string()))?;
+        let (name, path) = parse_skill_uri(uri).ok_or((-32602, format!("not a skill URI: {uri}")))?;
+        let store = self.open_store().map_err(|e| (-32603, e))?;
+        let entries = store.skill_directory(name, (!path.is_empty()).then_some(path.as_str())).map_err(|e| (-32602, e.to_string()))?;
+        Ok(json!({
+            "resultType": "complete",
+            "resources": entries.iter().map(|entry| json!({
+                "uri": skill_uri(name, &entry.path),
+                "name": entry.name,
+                "mimeType": entry.mime_type,
+            })).collect::<Vec<_>>(),
+            "ttlMs": TTL_MS,
+            "cacheScope": "private",
+        }))
+    }
+
+    pub(super) fn skills_index_markdown(&self) -> Result<String, String> {
+        let store = self.open_store()?;
+        let visible = self.visible_skills(&store)?;
+        let mut out = String::from("# Feeder Skills\n\nShared skills, grouped by the package they came from. Load one with read_skill.\n");
+        if visible.skills.is_empty() {
+            out.push_str("\nNo skills yet.\n");
+        }
+        for group in group_by_package(&visible.skills) {
+            let _ = writeln!(out, "\n## {}\n", group.package.label);
+            for skill in group.skills {
+                let _ = writeln!(out, "- {}: {}", skill.name, summary(&skill.description));
+            }
+        }
+        if let Some(note) = visible.hidden_note() {
+            let _ = writeln!(out, "\n{note}");
+        }
+        Ok(out)
+    }
+}
+
+struct Listing {
+    text: String,
+    data: Value,
+    results: Vec<String>,
+}
+
+fn names(skills: &[&Skill]) -> Vec<String> {
+    skills.iter().map(|skill| skill.name.clone()).collect()
+}
+
+fn list_matches(skills: &[Skill], query: &str, limit: usize) -> Listing {
+    let ranked: Vec<&Skill> = rank_skills(skills, query).into_iter().take(limit).collect();
+    let text = if ranked.is_empty() {
+        "No skills match. Try other words, or call list_skills with no arguments to see every package.".to_string()
+    } else {
+        let lines: Vec<String> = ranked.iter().map(|skill| skill_line(skill)).collect();
+        format!("Best matches, best first (load one with read_skill):\n{}", lines.join("\n"))
+    };
+    Listing { text, data: json!({ "skills": ranked.iter().map(|skill| skill_json(skill)).collect::<Vec<_>>() }), results: names(&ranked) }
+}
+
+fn list_package(skills: &[Skill], package: &str, limit: usize) -> Listing {
+    let groups = group_by_package(skills);
+    let Some(group) = groups.iter().find(|group| group.package.label.eq_ignore_ascii_case(package)) else {
+        let known: Vec<&str> = groups.iter().map(|group| group.package.label.as_str()).collect();
+        let text = format!("No package named {package}. Packages: {}.", known.join(", "));
+        return Listing { text, data: json!({ "skills": [] }), results: Vec::new() };
+    };
+    let shown: Vec<&Skill> = group.skills.iter().copied().take(limit).collect();
+    let lines: Vec<String> = shown.iter().map(|skill| skill_line(skill)).collect();
+    let text = format!("{} ({} skills):\n{}", group.package.label, group.skills.len(), lines.join("\n"));
+    let data = json!({ "package": group.package.label, "skills": shown.iter().map(|skill| skill_json(skill)).collect::<Vec<_>>() });
+    Listing { text, data, results: names(&shown) }
+}
+
+fn list_overview(skills: &[Skill]) -> Listing {
+    if skills.is_empty() {
+        let text = "No skills yet. The user can add them from the Skills tab in Feeder.".to_string();
+        return Listing { text, data: json!({ "packages": [] }), results: Vec::new() };
+    }
+    let groups = group_by_package(skills);
+    let mut text = format!(
+        "{} skills in {} packages. Pass `query` with task words for the best matches, or `package` to list one package.\n",
+        skills.len(),
+        groups.len()
+    );
+    for group in &groups {
+        let names: Vec<&str> = group.skills.iter().take(OVERVIEW_NAMES).map(|skill| skill.name.as_str()).collect();
+        let more = group.skills.len().saturating_sub(OVERVIEW_NAMES);
+        let tail = if more > 0 { format!(", +{more} more") } else { String::new() };
+        let _ = write!(text, "\n- {} ({}): {}{tail}", group.package.label, group.skills.len(), names.join(", "));
+    }
+    let packages: Vec<Value> = groups
+        .iter()
+        .map(|group| {
+            json!({
+                "package": group.package.label,
+                "count": group.skills.len(),
+                "skills": group.skills.iter().map(|skill| skill.name.as_str()).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    Listing { text, data: json!({ "packages": packages }), results: Vec::new() }
+}
+
+fn update_state_name(state: UpdateState) -> &'static str {
+    match state {
+        UpdateState::Manual => "manual",
+        UpdateState::Current => "current",
+        UpdateState::Available => "available",
+        UpdateState::Diverged => "diverged",
+        UpdateState::Missing => "missing",
+    }
+}
+
+fn entry_json(manifest: &SkillManifest) -> Value {
+    json!({
+        "uri": skill_uri(&manifest.name, SKILL_FILE),
+        "frontmatter": manifest.frontmatter,
+        "resources": manifest.files.iter().map(|file| json!({
+            "uri": skill_uri(&manifest.name, &file.path),
+            "digest": file.digest,
+            "size": file.size,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+    use std::path::{Path, PathBuf};
+
+    #[expect(clippy::needless_pass_by_value, reason = "test helper takes JSON literals by value")]
+    fn call(server: &mut Server, name: &str, args: Value) -> Value {
+        server.handle(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": args } })).unwrap()
+    }
+
+    fn text(response: &Value) -> &str {
+        response.pointer("/result/content/0/text").and_then(Value::as_str).unwrap()
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "test helper takes JSON literals by value")]
+    fn rpc(server: &mut Server, id: i64, method: &str, params: Value) -> Value {
+        server.handle(&json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })).unwrap()
+    }
+
+    fn upstream(dir: &Path) -> PathBuf {
+        let root = dir.join("upstream").join("my-skill");
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::write(
+            root.join(SKILL_FILE),
+            "---\nname: my-skill\ndescription: Use when sharing skills.\n---\n\n# My skill\n\nRead `references/check.md`.\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("references/check.md"), "check one\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn skills_round_trip_through_tools_and_the_official_extension() {
+        let store_dir = TempDir::new("mcp-skills-store");
+        let work_dir = TempDir::new("mcp-skills-work");
+        let source = upstream(work_dir.path());
+        let mut server = Server::new(None, work_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+
+        let init = rpc(&mut server, 1, "initialize", json!({ "protocolVersion": "2025-11-25" }));
+        assert_eq!(init.pointer("/result/capabilities/extensions/io.modelcontextprotocol~1skills/directoryRead"), Some(&json!(true)));
+
+        let installed = call(&mut server, "manage_skills", json!({ "action": "install", "path": source }));
+        assert_eq!(installed.pointer("/result/isError"), Some(&json!(false)), "{installed}");
+        assert!(text(&installed).contains("Imported 1"));
+
+        let listed = call(&mut server, "list_skills", json!({}));
+        assert!(text(&listed).contains("1 skills in 1 packages"), "{}", text(&listed));
+        assert!(text(&listed).contains(": my-skill"));
+        assert!(!text(&listed).contains("Read `references"), "listing must not leak the body");
+        let matched = call(&mut server, "list_skills", json!({ "query": "sharing skills" }));
+        assert!(text(&matched).contains("my-skill"));
+        assert!(text(&matched).contains("- my-skill (") && text(&matched).contains("): Use when sharing skills."));
+        let missed = call(&mut server, "list_skills", json!({ "query": "kubernetes" }));
+        assert!(text(&missed).contains("No skills match"));
+
+        let read = call(&mut server, "read_skill", json!({ "name": "my-skill" }));
+        assert!(text(&read).contains("# My skill"));
+        assert!(text(&read).contains("Files in this skill: references/check.md"));
+        assert_eq!(read.pointer("/result/structuredContent/resources/1/size"), Some(&json!(10)));
+
+        let file = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "references/check.md" }));
+        assert_eq!(text(&file), "check one\n");
+        let escape = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "../../feeder.db" }));
+        assert_eq!(escape.pointer("/result/isError"), Some(&json!(true)));
+
+        let status = call(&mut server, "skills_status", json!({}));
+        assert!(text(&status).contains("Current: 1"));
+
+        let extension = rpc(&mut server, 2, "skills/list", json!({}));
+        assert_eq!(extension.pointer("/result/resultType"), Some(&json!("complete")));
+        assert_eq!(extension.pointer("/result/cacheScope"), Some(&json!("private")));
+        let skill = &extension["result"]["skills"][0];
+        assert_eq!(skill["uri"], "skill://my-skill/SKILL.md");
+        assert_eq!(skill["frontmatter"]["description"], "Use when sharing skills.");
+        let resources = skill["resources"].as_array().unwrap();
+        assert_eq!(resources.len(), 2);
+        assert!(resources.iter().all(|resource| resource["digest"].as_str().unwrap().starts_with("sha256:")));
+        assert_eq!(resources[1]["uri"], "skill://my-skill/references/check.md");
+
+        let fetched = rpc(&mut server, 3, "skills/get", json!({ "uri": "skill://my-skill/SKILL.md" }));
+        assert_eq!(fetched.pointer("/result/skill/uri"), Some(&json!("skill://my-skill/SKILL.md")));
+        let unknown = rpc(&mut server, 4, "skills/get", json!({ "uri": "skill://missing/SKILL.md" }));
+        assert_eq!(unknown.pointer("/error/code"), Some(&json!(-32602)));
+
+        let content = rpc(&mut server, 5, "resources/read", json!({ "uri": "skill://my-skill/SKILL.md" }));
+        assert!(
+            content.pointer("/result/contents/0/text").and_then(Value::as_str).unwrap().contains("description: Use when sharing skills.")
+        );
+        let directory = rpc(&mut server, 6, "resources/directory/read", json!({ "uri": "skill://my-skill/references" }));
+        assert_eq!(directory.pointer("/result/resources/0/uri"), Some(&json!("skill://my-skill/references/check.md")));
+        assert_eq!(directory.pointer("/result/resources/0/mimeType"), Some(&json!("text/markdown")));
+
+        std::fs::write(source.join("references/check.md"), "check two\n").unwrap();
+        let changed = call(&mut server, "skills_status", json!({}));
+        assert!(text(&changed).contains("Update available (1): my-skill"));
+        let updated = call(&mut server, "manage_skills", json!({ "action": "update", "name": "my-skill" }));
+        assert!(text(&updated).contains("Updated 1"));
+
+        let removed = call(&mut server, "manage_skills", json!({ "action": "remove", "name": "my-skill" }));
+        assert!(text(&removed).contains("Removed skill my-skill"));
+        assert!(call(&mut server, "list_skills", json!({})).pointer("/result/structuredContent/skills/0").is_none());
+    }
+
+    #[test]
+    fn the_skills_index_resource_lists_the_hub() {
+        let store_dir = TempDir::new("mcp-skills-index");
+        let mut server = Server::new(None, store_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        let created = call(
+            &mut server,
+            "manage_skills",
+            json!({
+                "action": "create",
+                "name": "manual-skill",
+                "description": "Hand written.",
+                "body": "# Manual",
+                "files": { "references/note.md": "note\n" }
+            }),
+        );
+        assert_eq!(created.pointer("/result/isError"), Some(&json!(false)), "{created}");
+        let index = rpc(&mut server, 1, "resources/read", json!({ "uri": "feeder://skills" }));
+        let markdown = index.pointer("/result/contents/0/text").and_then(Value::as_str).unwrap();
+        assert!(markdown.contains("## Manual\n\n- manual-skill: Hand written."), "{markdown}");
+    }
+
+    fn write_skill(dir: &Path, name: &str, description: &str) {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name).join(SKILL_FILE), format!("---\nname: {name}\ndescription: {description}\n---\nBody\n")).unwrap();
+    }
+
+    #[test]
+    fn agents_find_skills_by_task_and_package_without_ones_their_host_already_loads() {
+        let store_dir = TempDir::new("mcp-skills-find");
+        let home = TempDir::new("mcp-skills-home");
+        let shared = home.path().join("shared");
+        write_skill(&shared, "animate", "Build an animation from scratch. Pick curves and durations.");
+        write_skill(&shared, "rust-review", "Review Rust code for idiom and safety.");
+        write_skill(&shared, "pdf", "Read and fill PDF files.");
+        let native = home.path().join(".claude/skills");
+        write_skill(&native, "pdf", "Read and fill PDF files.");
+
+        let mut server = Server::new(Some("claude-code".into()), store_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        server.home = Some(home.path().to_path_buf());
+        server.claude_config_dir = None;
+        let installed = call(&mut server, "manage_skills", json!({ "action": "install", "path": shared }));
+        assert_eq!(installed.pointer("/result/isError"), Some(&json!(false)), "{installed}");
+
+        let matched = call(&mut server, "list_skills", json!({ "query": "spring animation for a drawer" }));
+        let first = matched.pointer("/result/structuredContent/skills/0/name").and_then(Value::as_str);
+        assert_eq!(first, Some("animate"), "{}", text(&matched));
+        assert!(text(&matched).contains("Left out 1 skill Claude Code already loads itself."));
+
+        let overview = call(&mut server, "list_skills", json!({}));
+        assert!(text(&overview).contains("2 skills in 1 packages"), "{}", text(&overview));
+        assert!(!text(&overview).contains("pdf"));
+        let package = overview.pointer("/result/structuredContent/packages/0/package").and_then(Value::as_str).unwrap().to_string();
+        let listed = call(&mut server, "list_skills", json!({ "package": package }));
+        assert!(text(&listed).contains("- animate (") && text(&listed).contains("- rust-review ("), "{}", text(&listed));
+        let unknown = call(&mut server, "list_skills", json!({ "package": "nobody/nothing" }));
+        assert!(text(&unknown).contains("No package named nobody/nothing"));
+
+        let extension = rpc(&mut server, 2, "skills/list", json!({}));
+        assert_eq!(extension.pointer("/result/skills").and_then(Value::as_array).map(Vec::len), Some(2));
+        let read = call(&mut server, "read_skill", json!({ "name": "pdf" }));
+        assert_eq!(read.pointer("/result/isError"), Some(&json!(false)), "a left-out skill still loads by name");
+
+        let feed = call(&mut server, "get_feed", json!({ "task": "review my rust changes" }));
+        assert!(text(&feed).contains("Skills for this task (load with read_skill):\n- rust-review ("), "{}", text(&feed));
+        assert_eq!(feed.pointer("/result/structuredContent/related_skills/0/name"), Some(&json!("rust-review")));
+
+        let events = server.open_store().unwrap().skill_events(50).unwrap();
+        let search = events.iter().find(|event| event.kind == SkillEventKind::Search).unwrap();
+        assert_eq!(search.query.as_deref(), Some("spring animation for a drawer"));
+        assert_eq!(search.results.first().map(String::as_str), Some("animate"));
+        assert_eq!((search.left_out, search.client.as_deref()), (1, Some("claude-code")));
+        assert!(events.iter().any(|event| event.kind == SkillEventKind::Read && event.skill.as_deref() == Some("pdf")));
+        let suggest = events.iter().find(|event| event.kind == SkillEventKind::Suggest).unwrap();
+        assert_eq!(suggest.results, vec!["rust-review".to_string()]);
+        assert!(events.iter().any(|event| event.kind == SkillEventKind::Listing));
+    }
+}

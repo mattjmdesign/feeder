@@ -1,10 +1,10 @@
 mod agents;
 mod chrome;
 mod connect;
+mod curator_chat;
 mod curator_settings;
 mod curator_sign_in;
 mod feed;
-mod files;
 mod gardener;
 mod home;
 mod icon;
@@ -16,11 +16,14 @@ mod notebook;
 mod notify;
 mod orb;
 mod prose;
+mod scenes;
+mod skills;
 mod style;
 mod timeline;
 #[cfg(feeder_sparkle)]
 mod updater;
 mod watch;
+mod widgets;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -54,22 +57,22 @@ fn window_slot() -> &'static Mutex<Option<WindowHandle>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
-    Home,
     Feed,
     Notebook,
     Curator,
+    Skills,
 }
 
 impl Tab {
-    pub const PRIMARY: [Tab; 3] = [Tab::Home, Tab::Feed, Tab::Notebook];
-    pub const ALL: [Tab; 4] = [Tab::Home, Tab::Feed, Tab::Notebook, Tab::Curator];
+    pub const PRIMARY: [Tab; 3] = [Tab::Feed, Tab::Notebook, Tab::Skills];
+    pub const ALL: [Tab; 4] = [Tab::Feed, Tab::Notebook, Tab::Skills, Tab::Curator];
 
     pub fn label(self) -> &'static str {
         match self {
-            Tab::Home => "Home",
             Tab::Feed => "Feed",
             Tab::Notebook => "Library",
             Tab::Curator => "Curator",
+            Tab::Skills => "Skills",
         }
     }
 }
@@ -159,15 +162,109 @@ pub enum CopyTarget {
     Update(i64),
     Reply(i64),
     NotebookPage(i64),
-    FilePreview(u64),
+    Skill(u64),
+}
+
+#[derive(Default)]
+pub struct Editors {
+    pub editing: Option<TextEdit>,
+    pub brief_editing: Option<i64>,
+    pub brief_draft: TextEdit,
+    pub editing_update: Option<i64>,
+    pub edit_update_body: TextEdit,
+    pub replying_to: Option<i64>,
+    pub reply_draft: TextEdit,
+}
+
+impl Editors {
+    fn close(&mut self) {
+        *self = Editors::default();
+    }
+
+    fn is_open(&self) -> bool {
+        self.editing.is_some() || self.brief_editing.is_some() || self.editing_update.is_some() || self.replying_to.is_some()
+    }
+}
+
+#[derive(Clone, Copy)]
+enum EditorTarget {
+    Rename,
+    Brief(i64),
+    Update(i64),
+    Reply(i64),
+}
+
+#[derive(Default)]
+pub struct Search {
+    pub palette_open: bool,
+    pub palette_query: TextEdit,
+    pub palette_index: usize,
+    pub project_open: bool,
+    pub project: TextEdit,
+    pub feed: TextEdit,
+    pub curator: TextEdit,
+    pub query: String,
+    pub snapshot_query: String,
+    pub hits: Vec<FeedUpdate>,
+}
+
+pub struct Lightbox {
+    pub open: Option<i64>,
+    pub zoom: ImageZoom,
+    pub compare: Option<i64>,
+    pub split: f32,
+    pub card_slide: HashMap<i64, usize>,
+    pub shots: HashMap<i64, Image>,
+    pub videos: HashMap<i64, Player>,
+    pub shots_ready: usize,
+    pub dirty: bool,
+}
+
+impl Default for Lightbox {
+    fn default() -> Self {
+        Self {
+            open: None,
+            zoom: ImageZoom::new(),
+            compare: None,
+            split: 0.5,
+            card_slide: HashMap::new(),
+            shots: HashMap::new(),
+            videos: HashMap::new(),
+            shots_ready: 0,
+            dirty: false,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Navigation {
+    pub tab: Tab,
+    pub open: Option<i64>,
+    pub feed_for: Option<i64>,
+    pub auto_open_first_project: bool,
+    pub home_filter: HomeFilter,
+    pub onboarding_step: Option<OnboardingStep>,
+    pub feed_selected: Option<i64>,
+    pub timeline_selected: Option<i64>,
+    pub branch_filter: Option<String>,
+    pub show_archived: bool,
+    pub menu_open: bool,
+    pub project_menu_open: bool,
+    pub orb_menu: Option<(i64, PointerPress)>,
+    pub settings_open: bool,
+    pub settings_page: widgets::SettingsPage,
+    pub post_menu: Option<i64>,
+    pub delete_confirm: Option<i64>,
 }
 
 pub struct State {
-    pub tab: Tab,
+    pub nav: Navigation,
+    pub search: Search,
+    pub lightbox: Lightbox,
+    pub feed_pane: PaneState,
     pub notebook: notebook::Notebook,
+    pub skills: skills::Skills,
     pub curator_pane: PaneState,
-    pub curator_search: TextEdit,
-    pub files: files::FilesState,
     curator_sign_in: curator_sign_in::SignIn,
     pub curator: curator_settings::Curator,
     window_visible: bool,
@@ -178,55 +275,19 @@ pub struct State {
     pub review_statuses: HashMap<i64, FeedReviewStatus>,
     timeline_asked: Arc<AtomicUsize>,
     pub loaded: bool,
-    pub open: Option<i64>,
     pub feed: Vec<FeedUpdate>,
-    pub feed_for: Option<i64>,
     pub limit: usize,
-    pub hovered: Option<i64>,
-    pub home_filter: HomeFilter,
-    pub onboarding_step: Option<OnboardingStep>,
-    pub home_selected: Option<i64>,
-    pub feed_selected: Option<i64>,
-    pub timeline_selected: Option<i64>,
-    pub branch_filter: Option<String>,
-    pub project_search_open: bool,
-    pub project_search: TextEdit,
     pub now: i64,
     pub clock: f64,
     pub window_size: [f32; 2],
     pub error: Option<String>,
-    pub editing: Option<TextEdit>,
+    pub editors: Editors,
     pub scratch_edit: TextEdit,
-    pub brief_editing: Option<i64>,
-    pub brief_draft: TextEdit,
-    pub editing_update: Option<i64>,
-    pub edit_update_body: TextEdit,
-    pub replying_to: Option<i64>,
-    pub reply_draft: TextEdit,
     pub icon: bool,
     pub settings: Settings,
-    pub settings_open: bool,
-    pub settings_page: chrome::SettingsPage,
     pub agents: connect::Agents,
     #[cfg(feeder_sparkle)]
     pub updates: updater::Updates,
-    pub menu_open: bool,
-    pub show_archived: bool,
-    pub orb_menu: Option<(i64, PointerPress)>,
-    pub lightbox: Option<i64>,
-    pub lightbox_zoom: ImageZoom,
-    pub lightbox_compare: Option<i64>,
-    pub lightbox_split: f32,
-    pub card_slide: HashMap<i64, usize>,
-    pub palette_open: bool,
-    pub palette_query: TextEdit,
-    pub palette_index: usize,
-    pub feed_search: TextEdit,
-    pub search_query: String,
-    pub search_snapshot_query: String,
-    pub search_hits: Vec<FeedUpdate>,
-    pub delete_confirm: Option<i64>,
-    pub post_menu: Option<i64>,
     pub copy_feedback: Option<(CopyTarget, i64)>,
     pub toasts: ToastStack<ToastItem>,
     pub pending_url: Option<String>,
@@ -235,27 +296,26 @@ pub struct State {
     watcher: Option<Watcher>,
     pub(crate) wake: Option<Waker>,
     pub(crate) images: Option<ImageCache>,
-    pub shots: HashMap<i64, Image>,
-    pub media_dirty: bool,
     pub feed_visible_rows: Option<std::ops::Range<usize>>,
     pub project_visible_rows: Option<std::ops::Range<usize>>,
-    pub videos: HashMap<i64, Player>,
     pub agent_icons: HashMap<String, Image>,
-    shots_ready: usize,
     seen_max_update_id: i64,
     last_pulse_tick: f64,
     last_video_tick: f64,
     pub(crate) clipboard_image_rx: Option<Receiver<Result<ClipboardImage, String>>>,
+    pending_failed: Vec<(watch::FailedWrite, Option<String>)>,
 }
 
 impl State {
     pub(crate) fn new() -> State {
         State {
-            tab: Tab::Home,
+            nav: Navigation::default(),
+            search: Search::default(),
+            lightbox: Lightbox::default(),
+            feed_pane: PaneState::new(252.0).range(200.0, 360.0),
             notebook: notebook::Notebook::default(),
+            skills: skills::Skills::default(),
             curator_pane: PaneState::new(252.0).range(200.0, 360.0),
-            curator_search: TextEdit::new(""),
-            files: files::FilesState::default(),
             curator_sign_in: curator_sign_in::SignIn::default(),
             curator: curator_settings::Curator::load(),
             window_visible: true,
@@ -266,55 +326,19 @@ impl State {
             review_statuses: HashMap::new(),
             timeline_asked: Arc::new(AtomicUsize::new(watch::TIMELINE_PAGE)),
             loaded: false,
-            open: None,
             feed: vec![],
-            feed_for: None,
             limit: PAGE,
-            hovered: None,
-            home_filter: HomeFilter::All,
-            onboarding_step: None,
-            home_selected: None,
-            feed_selected: None,
-            timeline_selected: None,
-            branch_filter: None,
-            project_search_open: false,
-            project_search: TextEdit::new(""),
             now: now_ms(),
             clock: 0.0,
             window_size: [1180.0, 760.0],
             error: None,
-            editing: None,
+            editors: Editors::default(),
             scratch_edit: TextEdit::new(""),
-            brief_editing: None,
-            brief_draft: TextEdit::new(""),
-            editing_update: None,
-            edit_update_body: TextEdit::new(""),
-            replying_to: None,
-            reply_draft: TextEdit::new(""),
             icon: false,
             settings: Settings::load(&feeder_core::data_dir()),
-            settings_open: false,
-            settings_page: chrome::SettingsPage::default(),
-            agents: connect::Agents::default(),
+            agents: connect::Agents::load(),
             #[cfg(feeder_sparkle)]
             updates: updater::Updates::default(),
-            menu_open: false,
-            show_archived: false,
-            orb_menu: None,
-            lightbox: None,
-            lightbox_zoom: ImageZoom::new(),
-            lightbox_compare: None,
-            lightbox_split: 0.5,
-            card_slide: HashMap::new(),
-            palette_open: false,
-            palette_query: TextEdit::new(""),
-            palette_index: 0,
-            feed_search: TextEdit::new(""),
-            search_query: String::new(),
-            search_snapshot_query: String::new(),
-            search_hits: vec![],
-            delete_confirm: None,
-            post_menu: None,
             copy_feedback: None,
             toasts: ToastStack::default(),
             pending_url: None,
@@ -323,36 +347,33 @@ impl State {
             watcher: None,
             wake: None,
             images: None,
-            shots: HashMap::new(),
-            media_dirty: false,
             feed_visible_rows: None,
             project_visible_rows: None,
-            videos: HashMap::new(),
             agent_icons: HashMap::new(),
-            shots_ready: 0,
             seen_max_update_id: 0,
             last_pulse_tick: 0.0,
             last_video_tick: 0.0,
             clipboard_image_rx: None,
+            pending_failed: Vec::new(),
         }
     }
 
     pub fn is_typing(&self) -> bool {
-        self.editing.is_some()
-            || self.brief_editing.is_some()
-            || self.editing_update.is_some()
-            || self.replying_to.is_some()
-            || self.palette_open
-            || self.feed_search.focused
-            || self.project_search.focused
+        self.editors.is_open()
+            || self.search.palette_open
+            || self.search.feed.focused
+            || self.search.project.focused
             || self.notebook.is_typing()
             || self.curator.is_typing()
-            || self.curator_search.focused
+            || self.skills.is_typing()
+            || self.agents.is_typing()
+            || self.search.curator.focused
     }
 
     pub fn close_settings(&mut self) {
-        self.settings_open = false;
+        self.nav.settings_open = false;
         self.curator.close_select();
+        self.agents.commit_nickname_edit();
     }
 
     pub fn rescan_clis(&mut self) {
@@ -365,14 +386,32 @@ impl State {
         }
     }
 
+    pub fn sync_skills(&mut self) {
+        if self.skills.syncing {
+            return;
+        }
+        self.skills.syncing = true;
+        if let Some(w) = &self.watcher {
+            w.sync_skills();
+        }
+    }
+
+    pub fn clear_skill_activity(&mut self) {
+        self.skills.set_activity(Vec::new());
+        if let Some(w) = &self.watcher {
+            w.clear_skill_activity();
+        }
+    }
+
     pub fn tools_connected(&self) -> bool {
         !self.projects.is_empty() || self.agents.has_connected()
     }
 
     pub fn dismiss_menus(&mut self) {
-        self.menu_open = false;
-        self.orb_menu = None;
-        self.post_menu = None;
+        self.nav.menu_open = false;
+        self.nav.project_menu_open = false;
+        self.nav.orb_menu = None;
+        self.nav.post_menu = None;
         self.notebook.action_menu_open = false;
         self.curator.close_picker();
     }
@@ -386,34 +425,29 @@ impl State {
     }
 
     pub fn open_project_at(&mut self, id: i64, update_id: Option<i64>) {
-        self.open = Some(id);
-        self.hovered = None;
+        self.nav.tab = Tab::Feed;
+        self.nav.open = Some(id);
         self.dismiss_menus();
         self.close_settings();
         self.close_lightbox();
-        self.palette_open = false;
-        self.delete_confirm = None;
-        self.editing = None;
-        self.branch_filter = None;
-        self.project_search_open = false;
-        self.project_search = TextEdit::new("");
-        self.brief_editing = None;
-        self.editing_update = None;
-        self.replying_to = None;
-        self.feed_selected = update_id;
+        self.search.palette_open = false;
+        self.nav.delete_confirm = None;
+        self.editors.close();
+        self.nav.branch_filter = None;
+        self.search.project_open = false;
+        self.search.project = TextEdit::new("");
+        self.nav.feed_selected = update_id;
         self.pending_scroll = update_id;
-        self.files.view = files::ProjectView::Updates;
-        self.files.close_preview();
         self.project_visible_rows = None;
-        self.media_dirty = true;
+        self.lightbox.dirty = true;
         self.limit = PAGE;
         let seeded: Vec<FeedUpdate> = self.timeline.iter().filter(|u| u.project_id == id).cloned().collect();
         if !seeded.is_empty() || self.summary(id).is_some_and(|sum| sum.updates == 0) {
             self.feed = seeded;
-            self.feed_for = Some(id);
-        } else if self.feed_for != Some(id) {
+            self.nav.feed_for = Some(id);
+        } else if self.nav.feed_for != Some(id) {
             self.feed.clear();
-            self.feed_for = None;
+            self.nav.feed_for = None;
         }
         if let Some(p) = self.projects.iter_mut().find(|p| p.project.id == id) {
             let seen = now_ms().max(p.last_at.unwrap_or(0));
@@ -426,23 +460,18 @@ impl State {
     }
 
     pub fn close_project(&mut self) {
-        self.open = None;
+        self.nav.open = None;
         self.dismiss_menus();
-        self.editing = None;
-        self.brief_editing = None;
-        self.editing_update = None;
-        self.replying_to = None;
-        self.branch_filter = None;
-        self.project_search_open = false;
-        self.project_search = TextEdit::new("");
-        self.feed_selected = None;
+        self.editors.close();
+        self.nav.branch_filter = None;
+        self.search.project_open = false;
+        self.search.project = TextEdit::new("");
+        self.nav.feed_selected = None;
         self.pending_scroll = None;
         self.project_visible_rows = None;
-        self.files.view = files::ProjectView::Updates;
-        self.files.close_preview();
-        self.media_dirty = true;
+        self.lightbox.dirty = true;
         self.close_lightbox();
-        self.delete_confirm = None;
+        self.nav.delete_confirm = None;
         self.ask();
     }
 
@@ -450,7 +479,7 @@ impl State {
         if len == 0 {
             return 0;
         }
-        self.card_slide.get(&update_id).copied().unwrap_or(0).min(len - 1)
+        self.lightbox.card_slide.get(&update_id).copied().unwrap_or(0).min(len - 1)
     }
 
     pub fn step_card_slide(&mut self, update_id: i64, delta: isize, len: usize) {
@@ -464,7 +493,7 @@ impl State {
 
     pub fn sync_media(&mut self) {
         media::sync(self);
-        self.media_dirty = false;
+        self.lightbox.dirty = false;
     }
 
     pub fn update_is_flagged_or_reviewed(&self, update_id: i64) -> bool {
@@ -473,9 +502,9 @@ impl State {
     }
 
     fn pause_active_video(&self, except: Option<i64>) {
-        if let Some(prev) = self.lightbox
+        if let Some(prev) = self.lightbox.open
             && except != Some(prev)
-            && let Some(player) = self.videos.get(&prev)
+            && let Some(player) = self.lightbox.videos.get(&prev)
         {
             player.pause();
         }
@@ -496,16 +525,16 @@ impl State {
     }
 
     pub fn set_card_slide(&mut self, update_id: i64, idx: usize) {
-        self.card_slide.insert(update_id, idx);
+        self.lightbox.card_slide.insert(update_id, idx);
         self.sync_media();
     }
 
     pub fn open_lightbox(&mut self, media_id: i64, tx: &mut Tx) {
         self.pause_active_video(Some(media_id));
-        self.lightbox = Some(media_id);
-        self.lightbox_zoom.reset();
-        self.lightbox_compare = None;
-        self.lightbox_split = 0.5;
+        self.lightbox.open = Some(media_id);
+        self.lightbox.zoom.reset();
+        self.lightbox.compare = None;
+        self.lightbox.split = 0.5;
         self.clear_copied(CopyTarget::LightboxImage);
         self.sync_media();
         tx.focus_when_shown(rune_kit::image_zoom::KEY, false);
@@ -513,33 +542,33 @@ impl State {
 
     pub fn select_lightbox(&mut self, media_id: i64) {
         self.pause_active_video(Some(media_id));
-        self.lightbox = Some(media_id);
-        self.lightbox_zoom.reset();
-        self.lightbox_compare = None;
+        self.lightbox.open = Some(media_id);
+        self.lightbox.zoom.reset();
+        self.lightbox.compare = None;
         self.clear_copied(CopyTarget::LightboxImage);
         if let Some((u, slide_idx, _)) = self.find_media(media_id) {
             let uid = u.id;
-            self.card_slide.insert(uid, slide_idx);
+            self.lightbox.card_slide.insert(uid, slide_idx);
         }
         self.sync_media();
     }
 
     pub fn close_lightbox(&mut self) {
         self.pause_active_video(None);
-        self.lightbox = None;
-        self.lightbox_zoom.reset();
-        self.lightbox_compare = None;
+        self.lightbox.open = None;
+        self.lightbox.zoom.reset();
+        self.lightbox.compare = None;
         self.clear_copied(CopyTarget::LightboxImage);
         self.sync_media();
     }
 
     pub fn toggle_lightbox_compare(&mut self) {
-        if self.lightbox_compare.is_some() {
-            self.lightbox_compare = None;
+        if self.lightbox.compare.is_some() {
+            self.lightbox.compare = None;
             self.sync_media();
             return;
         }
-        let Some(id) = self.lightbox else { return };
+        let Some(id) = self.lightbox.open else { return };
         let same_update_other =
             self.find_media(id).and_then(|(_, _, slides)| slides.into_iter().find(|s| s.id != id && s.is_image()).map(|s| s.id));
         let other = same_update_other.or_else(|| {
@@ -548,14 +577,14 @@ impl State {
             })
         });
         if let Some(other) = other {
-            self.lightbox_compare = Some(other);
-            self.lightbox_split = 0.5;
+            self.lightbox.compare = Some(other);
+            self.lightbox.split = 0.5;
             self.sync_media();
         }
     }
 
     pub fn toggle_video(&mut self, media_id: i64) {
-        if let Some(player) = self.videos.get(&media_id) {
+        if let Some(player) = self.lightbox.videos.get(&media_id) {
             if player.is_playing() {
                 player.pause();
             } else {
@@ -564,18 +593,36 @@ impl State {
         }
     }
 
+    fn open_editor(&mut self, target: EditorTarget, edit: TextEdit) {
+        self.editors.close();
+        match target {
+            EditorTarget::Rename => self.editors.editing = Some(edit),
+            EditorTarget::Brief(id) => {
+                self.editors.brief_editing = Some(id);
+                self.editors.brief_draft = edit;
+            }
+            EditorTarget::Update(id) => {
+                self.editors.editing_update = Some(id);
+                self.editors.edit_update_body = edit;
+            }
+            EditorTarget::Reply(id) => {
+                self.editors.replying_to = Some(id);
+                self.editors.reply_draft = edit;
+            }
+        }
+    }
+
     pub fn start_brief_edit(&mut self, id: i64, tx: &mut Tx) {
         let current = self.summary(id).and_then(|s| s.project.brief.clone()).unwrap_or_default();
         let mut edit = TextEdit::new(&current);
         edit.focused = true;
-        self.brief_draft = edit;
-        self.brief_editing = Some(id);
+        self.open_editor(EditorTarget::Brief(id), edit);
         tx.focus_when_shown("brief-input", false);
     }
 
     pub fn save_brief(&mut self) {
-        let Some(id) = self.brief_editing.take() else { return };
-        let trimmed = self.brief_draft.text.trim().to_string();
+        let Some(id) = self.editors.brief_editing.take() else { return };
+        let trimmed = self.editors.brief_draft.text.trim().to_string();
         let brief = (!trimmed.is_empty()).then_some(trimmed);
         if let Some(sum) = self.projects.iter_mut().find(|p| p.project.id == id) {
             sum.project.brief = brief.clone();
@@ -589,19 +636,17 @@ impl State {
         let Some(u) = self.find_update(uid) else { return };
         let mut edit = TextEdit::new(&u.body);
         edit.focused = true;
-        self.edit_update_body = edit;
-        self.editing_update = Some(uid);
-        self.replying_to = None;
+        self.open_editor(EditorTarget::Update(uid), edit);
         tx.focus_when_shown(format!("edit-body-{uid}"), false);
     }
 
     pub fn save_update_edit(&mut self) {
-        let Some(uid) = self.editing_update else { return };
-        let body = self.edit_update_body.text.trim().to_string();
+        let Some(uid) = self.editors.editing_update else { return };
+        let body = self.editors.edit_update_body.text.trim().to_string();
         if body.is_empty() {
             return;
         }
-        self.editing_update = None;
+        self.editors.editing_update = None;
         if let Some(u) = self.feed.iter_mut().find(|u| u.id == uid) {
             u.body = body.clone();
         }
@@ -616,20 +661,18 @@ impl State {
     pub fn start_reply(&mut self, uid: i64, tx: &mut Tx) {
         let mut edit = TextEdit::new("");
         edit.focused = true;
-        self.reply_draft = edit;
-        self.replying_to = Some(uid);
-        self.editing_update = None;
+        self.open_editor(EditorTarget::Reply(uid), edit);
         tx.focus_when_shown(format!("reply-input-{uid}"), false);
     }
 
     pub fn submit_reply(&mut self, uid: i64) {
-        let text = self.reply_draft.text.trim().to_string();
+        let text = self.editors.reply_draft.text.trim().to_string();
         if text.is_empty() {
             return;
         }
-        self.replying_to = None;
-        self.reply_draft = TextEdit::new("");
-        let project_id = self.find_update(uid).map(|u| u.project_id).unwrap_or(0);
+        self.editors.replying_to = None;
+        self.editors.reply_draft = TextEdit::new("");
+        let project_id = self.find_update(uid).map_or(0, |u| u.project_id);
         let entry = self.replies.entry(uid).or_default();
         let temp_id = entry.iter().map(|r| r.id).min().unwrap_or(0).min(0) - 1;
         entry.push(Reply {
@@ -653,13 +696,14 @@ impl State {
 
     pub fn dismiss_attention(&mut self, uid: i64) {
         let now = now_ms();
-        for u in self.feed.iter_mut().chain(&mut self.timeline).chain(&mut self.search_hits) {
+        for u in self.feed.iter_mut().chain(&mut self.timeline).chain(&mut self.search.hits) {
             if u.id == uid {
                 u.attention_dismissed_at = Some(now);
             }
         }
         for sum in &mut self.projects {
-            if sum.last_update_id == Some(uid) {
+            if sum.pending.as_ref().is_some_and(|pending| pending.update_id == uid) {
+                sum.pending = None;
                 sum.needs_you = false;
             }
         }
@@ -676,7 +720,7 @@ impl State {
 
     pub fn undismiss_attention(&mut self, uid: i64) {
         let mut has_attention = false;
-        for u in self.feed.iter_mut().chain(&mut self.timeline).chain(&mut self.search_hits) {
+        for u in self.feed.iter_mut().chain(&mut self.timeline).chain(&mut self.search.hits) {
             if u.id == uid {
                 u.attention_dismissed_at = None;
                 if parse_attention(&u.body).is_some() {
@@ -685,9 +729,14 @@ impl State {
             }
         }
         let answered = self.has_human_reply(uid);
-        if !answered {
+        let body = self.feed.iter().chain(&self.timeline).chain(&self.search.hits).find(|u| u.id == uid).map(|u| u.body.clone());
+        if !answered && has_attention {
             for sum in &mut self.projects {
-                if sum.last_update_id == Some(uid) && (has_attention || sum.last_body.as_deref().and_then(parse_attention).is_some()) {
+                let current = sum.pending.as_ref().map(|pending| pending.update_id);
+                if current.is_none_or(|id| id == uid)
+                    && let Some(body) = body.clone()
+                {
+                    sum.pending = Some(feeder_core::PendingAttention { update_id: uid, body });
                     sum.needs_you = true;
                 }
             }
@@ -709,12 +758,12 @@ impl State {
     }
 
     pub fn toggle_branch_filter(&mut self, branch: &str) {
-        if self.branch_filter.as_deref() == Some(branch) {
-            self.branch_filter = None;
+        if self.nav.branch_filter.as_deref() == Some(branch) {
+            self.nav.branch_filter = None;
         } else {
-            self.branch_filter = Some(branch.to_string());
+            self.nav.branch_filter = Some(branch.to_string());
         }
-        self.media_dirty = true;
+        self.lightbox.dirty = true;
     }
 
     pub fn set_archived(&mut self, id: i64, archived: bool) {
@@ -722,18 +771,18 @@ impl State {
     }
 
     pub fn set_archived_inner(&mut self, id: i64, archived: bool, notify: bool) {
-        self.orb_menu = None;
-        let name = self.summary(id).map(|s| s.project.name.clone()).unwrap_or_else(|| "Project".into());
+        self.nav.orb_menu = None;
+        let name = self.summary(id).map_or_else(|| "Project".into(), |s| s.project.name.clone());
         if let Some(p) = self.projects.iter_mut().find(|p| p.project.id == id) {
             p.project.archived = archived;
         }
         if !archived && !self.projects.iter().any(|p| p.project.archived) {
-            self.show_archived = false;
+            self.nav.show_archived = false;
         }
         if let Some(w) = &self.watcher {
             w.set_archived(id, archived);
         }
-        if archived && self.open == Some(id) {
+        if archived && self.nav.open == Some(id) {
             self.close_project();
         }
         self.reconcile_home_filter();
@@ -748,7 +797,7 @@ impl State {
     }
 
     pub fn set_pinned(&mut self, id: i64, pinned: bool) {
-        self.orb_menu = None;
+        self.nav.orb_menu = None;
         if let Some(p) = self.projects.iter_mut().find(|p| p.project.id == id) {
             p.project.pinned = pinned;
         }
@@ -764,7 +813,7 @@ impl State {
     }
 
     pub fn mark_seen(&mut self, id: i64) {
-        self.orb_menu = None;
+        self.nav.orb_menu = None;
         if let Some(p) = self.projects.iter_mut().find(|p| p.project.id == id) {
             let seen = now_ms().max(p.last_at.unwrap_or(0));
             p.project.seen_at = Some(seen);
@@ -787,18 +836,18 @@ impl State {
     }
 
     pub fn delete_update(&mut self, id: i64) {
-        self.delete_confirm = None;
-        let media_ids: Vec<i64> = self.find_update(id).map(|u| media_slides(u).into_iter().map(|m| m.id).collect()).unwrap_or_default();
-        if self.lightbox.is_some_and(|lid| lid == id || media_ids.contains(&lid)) {
+        self.nav.delete_confirm = None;
+        let media_ids: Vec<i64> = self.find_update(id).map_or_default(|u| media_slides(u).into_iter().map(|m| m.id).collect());
+        if self.lightbox.open.is_some_and(|lid| lid == id || media_ids.contains(&lid)) {
             self.close_lightbox();
         }
         self.feed.retain(|u| u.id != id);
         self.timeline.retain(|u| u.id != id);
-        self.search_hits.retain(|u| u.id != id);
-        self.card_slide.remove(&id);
+        self.search.hits.retain(|u| u.id != id);
+        self.lightbox.card_slide.remove(&id);
         for mid in media_ids {
-            self.shots.remove(&mid);
-            self.videos.remove(&mid);
+            self.lightbox.shots.remove(&mid);
+            self.lightbox.videos.remove(&mid);
         }
         if let Some(w) = &self.watcher {
             w.delete_update(id);
@@ -809,19 +858,19 @@ impl State {
         self.dismiss_menus();
         self.close_lightbox();
         self.close_settings();
-        self.delete_confirm = None;
-        self.palette_open = true;
-        self.palette_index = 0;
+        self.nav.delete_confirm = None;
+        self.search.palette_open = true;
+        self.search.palette_index = 0;
         let mut edit = TextEdit::new("");
         edit.focused = true;
-        self.palette_query = edit;
+        self.search.palette_query = edit;
         tx.focus_when_shown("palette-input", false);
         self.sync_search();
     }
 
     pub fn close_palette(&mut self) {
-        self.palette_open = false;
-        self.palette_query.focused = false;
+        self.search.palette_open = false;
+        self.search.palette_query.focused = false;
         self.sync_search();
     }
 
@@ -831,16 +880,16 @@ impl State {
     }
 
     pub fn start_rename(&mut self, tx: &mut Tx) {
-        let Some(p) = self.open.and_then(|id| self.summary(id)) else { return };
+        let Some(p) = self.nav.open.and_then(|id| self.summary(id)) else { return };
         let mut edit = TextEdit::new(&p.project.name);
         edit.focused = true;
         edit.set_selection(0, edit.text.len());
-        self.editing = Some(edit);
+        self.open_editor(EditorTarget::Rename, edit);
         tx.focus_when_shown("rename", false);
     }
 
     pub fn commit_rename(&mut self) {
-        let (Some(id), Some(edit)) = (self.open, self.editing.take()) else { return };
+        let (Some(id), Some(edit)) = (self.nav.open, self.editors.editing.take()) else { return };
         let typed = edit.text.trim().to_string();
         if let Some(p) = self.projects.iter_mut().find(|p| p.project.id == id) {
             let name = if typed.is_empty() { p.project.folder().unwrap_or_else(|| p.project.slug.clone()) } else { typed.clone() };
@@ -855,7 +904,7 @@ impl State {
     }
 
     pub fn cancel_rename(&mut self) {
-        self.editing = None;
+        self.editors.editing = None;
     }
 
     pub fn save_settings(&self) {
@@ -866,13 +915,13 @@ impl State {
 
     pub fn start_onboarding(&mut self) {
         self.settings.onboarding_skipped = false;
-        self.onboarding_step = Some(OnboardingStep::Connect);
+        self.nav.onboarding_step = Some(OnboardingStep::Connect);
         self.save_settings();
     }
 
     pub fn finish_onboarding(&mut self) {
         self.settings.onboarding_skipped = true;
-        self.onboarding_step = None;
+        self.nav.onboarding_step = None;
         self.save_settings();
     }
 
@@ -902,6 +951,49 @@ impl State {
         self.projects.iter().filter(|p| p.unseen()).count()
     }
 
+    fn restore_failed(&mut self, failed: watch::FailedWrite, error: Option<String>, tx: &mut Tx) {
+        if self.editors.is_open() || self.notebook.editor.is_some() {
+            self.pending_failed.push((failed, error));
+            return;
+        }
+        match failed {
+            watch::FailedWrite::Reply { update_id, body } => {
+                let mut edit = TextEdit::new(&body);
+                edit.focused = true;
+                self.editors.reply_draft = edit;
+                self.editors.replying_to = Some(update_id);
+                tx.focus_when_shown(format!("reply-input-{update_id}"), false);
+            }
+            watch::FailedWrite::EditUpdate { update_id, body } => {
+                let mut edit = TextEdit::new(&body);
+                edit.focused = true;
+                self.editors.edit_update_body = edit;
+                self.editors.editing_update = Some(update_id);
+                tx.focus_when_shown(format!("edit-body-{update_id}"), false);
+            }
+            watch::FailedWrite::Brief { project_id, body } => {
+                let mut edit = TextEdit::new(body.as_deref().unwrap_or(""));
+                edit.focused = true;
+                self.editors.brief_draft = edit;
+                self.editors.brief_editing = Some(project_id);
+                tx.focus_when_shown("brief-input", false);
+            }
+            watch::FailedWrite::CreatePage(draft) => {
+                self.notebook.pending_open_created = false;
+                self.notebook.editor = Some(notebook::Editor::from_failed_draft(None, draft, error));
+                self.notebook.open = None;
+                self.nav.tab = Tab::Notebook;
+                tx.focus_when_shown("nb-editor-title", false);
+            }
+            watch::FailedWrite::RevisePage { id, draft } => {
+                self.notebook.editor = Some(notebook::Editor::from_failed_draft(Some(id), draft, error));
+                self.notebook.open = None;
+                self.nav.tab = Tab::Notebook;
+                tx.focus_when_shown("nb-editor-title", false);
+            }
+        }
+    }
+
     pub fn select_tab(&mut self, tab: Tab, tx: &mut Tx) {
         if self.select_tab_state(tab) {
             tx.instant();
@@ -911,26 +1003,23 @@ impl State {
     fn select_tab_state(&mut self, tab: Tab) -> bool {
         let leaving_notebook_subview = tab == Tab::Notebook
             && (self.notebook.open.is_some() || self.notebook.editor.is_some() || self.notebook.shelf != notebook::Shelf::All);
-        let instant = self.tab != tab || self.open.is_some() || leaving_notebook_subview;
-        if self.open.is_some() {
+        let instant = self.nav.tab != tab || self.nav.open.is_some() || leaving_notebook_subview;
+        if self.nav.open.is_some() {
             self.close_project();
         } else {
             self.dismiss_menus();
-            self.editing_update = None;
-            self.replying_to = None;
-            self.delete_confirm = None;
+            self.editors.editing_update = None;
+            self.editors.replying_to = None;
+            self.nav.delete_confirm = None;
             self.close_lightbox();
         }
-        self.tab = tab;
-        self.media_dirty = true;
+        self.nav.tab = tab;
+        self.lightbox.dirty = true;
         match tab {
-            Tab::Home => {
-                self.home_filter = HomeFilter::All;
-                self.home_selected = None;
-            }
             Tab::Feed => {
-                self.branch_filter = None;
-                self.timeline_selected = None;
+                self.nav.home_filter = HomeFilter::All;
+                self.nav.branch_filter = None;
+                self.nav.timeline_selected = None;
             }
             Tab::Notebook => {
                 self.notebook_shelf(notebook::Shelf::All);
@@ -938,28 +1027,31 @@ impl State {
             Tab::Curator => {
                 self.curator.close_picker();
             }
+            Tab::Skills => {
+                self.skills.reset_to_all();
+            }
         }
         self.sync_search();
         instant
     }
 
     pub fn sync_search(&mut self) {
-        let active = if self.palette_open {
-            self.palette_query.text.trim()
-        } else if self.tab == Tab::Feed && self.open.is_none() {
-            self.feed_search.text.trim()
+        let active = if self.search.palette_open {
+            self.search.palette_query.text.trim()
+        } else if self.nav.tab == Tab::Feed && self.nav.open.is_none() {
+            self.search.feed.text.trim()
         } else {
             ""
         };
-        if active != self.search_query {
-            self.search_query = active.to_string();
-            if self.search_query.is_empty() {
-                self.search_snapshot_query.clear();
-                self.search_hits.clear();
-                self.media_dirty = true;
+        if active != self.search.query {
+            self.search.query = active.to_string();
+            if self.search.query.is_empty() {
+                self.search.snapshot_query.clear();
+                self.search.hits.clear();
+                self.lightbox.dirty = true;
             }
             if let Some(w) = &self.watcher {
-                w.search(self.search_query.clone());
+                w.search(self.search.query.clone());
             }
         }
     }
@@ -969,35 +1061,36 @@ impl State {
             return false;
         };
         let rest = rest.split(['?', '#']).next().unwrap_or("").trim_matches('/');
-        if rest == "home" {
+        if rest == "home" || rest == "feed" {
             self.close_project();
             self.close_settings();
-            self.tab = Tab::Home;
-            return true;
-        }
-        if rest == "feed" {
-            self.close_project();
-            self.close_settings();
-            self.tab = Tab::Feed;
+            self.nav.home_filter = HomeFilter::All;
+            self.nav.tab = Tab::Feed;
             return true;
         }
         if rest == "settings" {
             self.dismiss_menus();
-            self.palette_open = false;
+            self.search.palette_open = false;
             self.close_lightbox();
-            self.settings_open = true;
+            self.nav.settings_open = true;
             return true;
         }
         if rest == "curator" || rest == "gardener" {
             self.close_project();
             self.close_settings();
-            self.tab = Tab::Curator;
+            self.nav.tab = Tab::Curator;
+            return true;
+        }
+        if rest == "skills" {
+            self.close_project();
+            self.close_settings();
+            self.nav.tab = Tab::Skills;
             return true;
         }
         if let Some(page) = rest.strip_prefix("notebook").or_else(|| rest.strip_prefix("library")) {
             self.close_project();
             self.close_settings();
-            self.tab = Tab::Notebook;
+            self.nav.tab = Tab::Notebook;
             if let Ok(id) = page.trim_start_matches('/').parse() {
                 self.notebook_open_page(id);
             } else {
@@ -1034,20 +1127,28 @@ impl State {
     }
 
     fn timeline_source(&self) -> (bool, &[FeedUpdate]) {
-        let query = self.feed_search.text.trim();
-        let using_db = !query.is_empty() && self.search_snapshot_query == query;
-        (using_db, if using_db { &self.search_hits } else { &self.timeline })
+        let query = self.search.feed.text.trim();
+        let using_db = !query.is_empty() && self.search.snapshot_query == query;
+        (using_db, if using_db { &self.search.hits } else { &self.timeline })
     }
 
     pub fn filtered_timeline(&self) -> Vec<(&FeedUpdate, &ProjectSummary)> {
         let fold = Fold::default();
-        let query = self.feed_search.text.trim();
+        let query = self.search.feed.text.trim();
         let (using_db, source) = self.timeline_source();
         source
             .iter()
             .filter_map(|u| {
                 let sum = self.summary(u.project_id).filter(|sum| !sum.project.archived)?;
-                if let Some(branch) = &self.branch_filter
+                let matches_scope = match self.nav.home_filter {
+                    HomeFilter::All => true,
+                    HomeFilter::NeedsYou => sum.needs_you,
+                    HomeFilter::Working => sum.active_pulse.is_some(),
+                };
+                if !matches_scope {
+                    return None;
+                }
+                if let Some(branch) = &self.nav.branch_filter
                     && u.branch.as_deref() != Some(branch.as_str())
                 {
                     return None;
@@ -1067,11 +1168,11 @@ impl State {
     }
 
     pub fn find_update(&self, id: i64) -> Option<&FeedUpdate> {
-        self.feed.iter().chain(&self.timeline).chain(&self.search_hits).find(|u| u.id == id)
+        self.feed.iter().chain(&self.timeline).chain(&self.search.hits).find(|u| u.id == id)
     }
 
     pub fn find_media(&self, media_id: i64) -> Option<(&FeedUpdate, usize, Vec<MediaSlide>)> {
-        for u in self.feed.iter().chain(&self.timeline).chain(&self.search_hits) {
+        for u in self.feed.iter().chain(&self.timeline).chain(&self.search.hits) {
             let slides = media_slides(u);
             if let Some(pos) = slides.iter().position(|m| m.id == media_id) {
                 return Some((u, pos, slides));
@@ -1082,15 +1183,15 @@ impl State {
 
     pub fn lightbox_ids(&self) -> Vec<i64> {
         let collect_update = |u: &FeedUpdate| media_slides(u).into_iter().map(|m| m.id).collect::<Vec<_>>();
-        if let Some(open) = self.open {
-            if self.feed_for == Some(open) { feed::visible_feed(self).into_iter().flat_map(collect_update).collect() } else { vec![] }
+        if let Some(open) = self.nav.open {
+            if self.nav.feed_for == Some(open) { feed::visible_feed(self).into_iter().flat_map(collect_update).collect() } else { vec![] }
         } else {
             self.filtered_timeline().into_iter().flat_map(|(u, _)| collect_update(u)).collect()
         }
     }
 
     pub fn step_lightbox(&mut self, delta: isize) {
-        let Some(current) = self.lightbox else { return };
+        let Some(current) = self.lightbox.open else { return };
         let ids = self.lightbox_ids();
         let Some(pos) = ids.iter().position(|&id| id == current) else { return };
         if ids.len() <= 1 {
@@ -1117,21 +1218,14 @@ impl State {
     }
 
     fn reconcile_home_filter(&mut self) {
-        if self.loaded && self.home_filter != HomeFilter::All && home::ordered_active(self).is_empty() {
-            self.home_filter = HomeFilter::All;
+        if self.loaded && self.nav.home_filter != HomeFilter::All && home::ordered_active(self).is_empty() {
+            self.nav.home_filter = HomeFilter::All;
         }
     }
 
     fn ask(&self) {
         if let Some(w) = &self.watcher {
-            let files = self.window_visible && self.open.is_some() && self.files.view == files::ProjectView::Files;
-            w.want(Want {
-                project: self.open,
-                limit: self.limit,
-                through_update: self.pending_scroll,
-                files,
-                visible: self.window_visible,
-            });
+            w.want(Want { project: self.nav.open, limit: self.limit, through_update: self.pending_scroll, visible: self.window_visible });
         }
     }
 
@@ -1139,13 +1233,228 @@ impl State {
         if !self.window_visible {
             return false;
         }
-        match self.open {
-            Some(id) if self.files.view == files::ProjectView::Updates => {
-                self.summary(id).is_some_and(|sum| !sum.project.archived && sum.active_pulse.is_some())
-            }
-            Some(_) => false,
-            None => self.tab == Tab::Home && self.has_active_pulse(),
+        match self.nav.open {
+            Some(id) => self.summary(id).is_some_and(|sum| !sum.project.archived && sum.active_pulse.is_some()),
+            None => self.nav.tab == Tab::Feed && self.has_active_pulse(),
         }
+    }
+
+    fn poll_clipboard(&mut self, tx: &mut Tx) -> bool {
+        let Some(rx) = &self.clipboard_image_rx else { return false };
+        match rx.try_recv() {
+            Ok(Ok(img)) => {
+                tx.copy_rich(ClipboardContent::new("").with_image(img));
+                self.mark_copied(CopyTarget::LightboxImage);
+                self.push_toast(
+                    "copy-image",
+                    ToastItem { title: "Copied screenshot to clipboard".into(), description: None, kind: ToastKind::Info },
+                    Some(2.5),
+                );
+                self.clipboard_image_rx = None;
+                true
+            }
+            Ok(Err(err)) => {
+                self.push_toast(
+                    "copy-image-err",
+                    ToastItem { title: "Couldn't copy image".into(), description: Some(err), kind: ToastKind::Error },
+                    Some(4.0),
+                );
+                self.clipboard_image_rx = None;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                self.clipboard_image_rx = None;
+                false
+            }
+        }
+    }
+
+    fn poll_agents(&mut self) -> bool {
+        let need_tools = self.nav.settings_open || (self.loaded && self.projects.is_empty());
+        self.agents.follow_scan(need_tools, self.wake.as_ref());
+        let mut changed = self.agents.take();
+        changed |= self.agents.poll();
+        if let Some(cache) = &self.images {
+            for (name, app) in self.agents.icons.drain(..) {
+                self.agent_icons.entry(name).or_insert_with(|| {
+                    let img = cache.app_icon(&app, 20.0);
+                    if rune::tooling::headless_run().is_some() {
+                        let _ = img.wait();
+                    }
+                    img
+                });
+            }
+        }
+        changed
+    }
+
+    fn apply_snapshot(&mut self, tx: &mut Tx) -> bool {
+        let Some(snap) = self.watcher.as_ref().and_then(Watcher::take) else { return false };
+        let was_loaded = self.loaded;
+        if !self.loaded {
+            tx.instant();
+        }
+        let max_id = snap.timeline.iter().map(|u| u.id).max().unwrap_or(0);
+        if was_loaded && max_id > self.seen_max_update_id {
+            if self.settings.notify_updates
+                && rune::tooling::headless_run().is_none()
+                && let Some(newest) = snap.timeline.iter().filter(|u| u.id > self.seen_max_update_id).max_by_key(|u| u.id)
+            {
+                let viewing_project = self.window_visible && self.nav.open == Some(newest.project_id);
+                let viewing_feed = self.window_visible && self.nav.open.is_none() && self.nav.tab == Tab::Feed;
+                #[cfg(target_os = "macos")]
+                let active_here = notify::app_is_active() && (viewing_project || viewing_feed);
+                #[cfg(not(target_os = "macos"))]
+                let active_here = false;
+                if !active_here {
+                    let project = snap.projects.iter().find(|p| p.project.id == newest.project_id).map(|p| &p.project);
+                    let name = project.map_or("Feeder", |p| p.name.as_str());
+                    let link = project
+                        .map_or_else(|| "feeder://feed".to_string(), |p| format!("feeder://project/{}/update/{}", p.slug, newest.id));
+                    #[cfg(target_os = "macos")]
+                    notify::post(&format!("{name} · {}", newest.agent), &newest.body, &link);
+                }
+            }
+            self.seen_max_update_id = max_id;
+        } else if !was_loaded {
+            self.seen_max_update_id = max_id;
+        }
+        if snap.error.is_none() && snap.projects.is_empty() && !self.settings.onboarding_skipped && self.nav.onboarding_step.is_none() {
+            self.nav.onboarding_step = Some(OnboardingStep::Connect);
+        }
+        self.projects = snap.projects;
+        self.timeline = snap.timeline;
+        self.timeline_limit = snap.timeline_limit;
+        if let Some(skills) = snap.skills {
+            let wake = self.wake.clone();
+            self.skills.set_skills(skills, wake.as_ref());
+        }
+        if let Some(events) = snap.skill_activity {
+            self.skills.set_activity(events);
+        }
+        if let Some(pages) = snap.pages {
+            self.notebook.set_pages(pages);
+            if self.notebook.open.is_some_and(|id| self.notebook.page(id).is_none()) {
+                self.notebook.open = None;
+            }
+        }
+        if let Some(id) = snap.created_page
+            && self.notebook.pending_open_created
+        {
+            self.notebook.pending_open_created = false;
+            if self.nav.tab == Tab::Notebook && self.notebook.editor.is_none() {
+                self.notebook_open_page(id);
+            }
+        }
+        let mutation_err = snap.mutation_error;
+        if let Some(mut g) = snap.gardener {
+            if let Some(chats) = &self.notebook.preview_chats {
+                g.chats.clone_from(chats);
+            }
+            if let Some(changes) = &self.notebook.preview_changes {
+                g.changes.clone_from(changes);
+            }
+            if let Some(backends) = &self.notebook.preview_backends {
+                g.backends.clone_from(backends);
+            }
+            self.notebook
+                .chat
+                .in_flight_proposals
+                .retain(|pid| g.proposals.iter().find(|p| p.id == *pid).is_some_and(|p| p.status == feeder_core::ProposalStatus::Pending));
+            self.notebook.chat.in_flight_changes.retain(|cid| g.changes.iter().find(|c| c.id == *cid).is_some_and(|c| !c.is_reverted()));
+            self.notebook.gardener = g;
+        }
+        self.replies = snap.replies;
+        self.review_statuses = snap.review_statuses;
+        self.search.snapshot_query = snap.search_query;
+        self.search.hits = snap.search_hits;
+        self.error = snap.error;
+        self.loaded = true;
+        self.reconcile_home_filter();
+        if self.nav.auto_open_first_project && self.nav.open.is_none() && !self.projects.is_empty() {
+            self.nav.auto_open_first_project = false;
+            if let Some(first) = self.projects.iter().find(|p| !p.project.archived).or_else(|| self.projects.first()) {
+                let id = first.project.id;
+                self.open_project(id);
+            }
+        }
+        if let Some(err) = &mutation_err {
+            self.notebook.chat.in_flight_proposals.clear();
+            self.notebook.chat.in_flight_changes.clear();
+            self.skills.syncing = false;
+            self.push_toast(
+                "watcher-error",
+                ToastItem { title: "Action failed".into(), description: Some(err.clone()), kind: ToastKind::Error },
+                Some(5.0),
+            );
+        }
+        if let Some(msg) = snap.skills_sync_message {
+            self.skills.syncing = false;
+            self.push_toast(
+                "skills-sync",
+                ToastItem { title: "Skills synced".into(), description: Some(msg), kind: ToastKind::Info },
+                Some(3.5),
+            );
+        }
+        for failed in snap.failed_writes {
+            self.restore_failed(failed, mutation_err.clone(), tx);
+        }
+        if let Some(url) = self.pending_url.take() {
+            self.open_feeder_url(&url);
+        }
+        if snap.want.project == self.nav.open && snap.want.project.is_some() {
+            self.feed = snap.feed;
+            self.nav.feed_for = snap.want.project;
+            if self.error.is_none()
+                && let Some(target) = self.pending_scroll
+                && snap.want.through_update == Some(target)
+            {
+                self.pending_scroll = None;
+                if self.feed.iter().any(|update| update.id == target) {
+                    self.limit = self.limit.max(self.feed.len());
+                    tx.scroll_into_view(format!("u-{target}"));
+                } else {
+                    if self.nav.feed_selected == Some(target) {
+                        self.nav.feed_selected = None;
+                    }
+                    if self.editors.replying_to == Some(target) {
+                        self.editors.replying_to = None;
+                    }
+                    self.push_toast(
+                        "missing-update-url",
+                        ToastItem { title: "Update not found".into(), description: None, kind: ToastKind::Error },
+                        Some(4.0),
+                    );
+                }
+                self.ask();
+            }
+        }
+        if let Some(id) = self.nav.open
+            && self.loaded
+            && self.error.is_none()
+            && self.summary(id).is_none()
+        {
+            self.nav.open = None;
+        }
+        self.lightbox.dirty = true;
+        if let Some(id) = self.lightbox.open
+            && self.find_media(id).is_none()
+        {
+            self.close_lightbox();
+        }
+        if let Some(cache) = &self.images {
+            for (agent, app) in snap.agent_apps {
+                self.agent_icons.entry(agent).or_insert_with(|| {
+                    let img = cache.app_icon(&app, 20.0);
+                    if rune::tooling::headless_run().is_some() {
+                        let _ = img.wait();
+                    }
+                    img
+                });
+            }
+        }
+        true
     }
 }
 
@@ -1160,23 +1469,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.foreground(p.text);
     let k = style::kit(&p);
     let mut layer = Vec::new();
-    let shell = if s.open.is_none() && s.tab == Tab::Notebook {
+    let shell = if s.nav.open.is_none() && s.nav.tab == Tab::Notebook {
         notebook::view(s, &p, &k, inset, reduced_motion, &mut layer)
-    } else if s.open.is_none() && s.tab == Tab::Curator {
+    } else if s.nav.open.is_none() && s.nav.tab == Tab::Curator {
         gardener::shell_view(s, &p, &k, inset, reduced_motion, &mut layer)
-    } else {
-        let (leading, trailing) = if let Some(id) = s.open { feed::bar_chrome(s, id, &p, &k) } else { (el(), Some(chrome::tabs(s, &k))) };
-        let header = chrome::bar(s, &p, &k, inset, leading, trailing);
-        let page = match s.open {
-            Some(id) if s.files.view == files::ProjectView::Files => {
-                let [w, h] = cx.layout_size("shell").unwrap_or([1180.0, 760.0]);
-                files::view(s, id, &p, &k, [w, h - TOOLBAR_HEIGHT])
-            }
-            Some(id) => feed::view(s, id, &p, &k, reduced_motion),
-            None if s.tab == Tab::Feed => timeline::view(s, &p, &k, &mut layer),
-            None => home::view(s, &p, &k, reduced_motion, &mut layer),
-        };
+    } else if s.nav.open.is_none() && s.nav.tab == Tab::Skills {
+        skills::view(s, &p, &k, inset, reduced_motion, &mut layer)
+    } else if s.nav.open.is_none() && (s.nav.onboarding_step.is_some() || s.error.is_some() || !s.loaded || s.projects.is_empty()) {
+        let header = chrome::bar(s, &p, &k, inset, el(), Some(widgets::tabs(s, &k)));
+        let page = home::onboarding_or_empty(s, &p, &k);
         col().key("shell").w_full().h_full().child(header).child(page)
+    } else {
+        timeline::shell_view(s, &p, &k, inset, reduced_motion, &mut layer)
     };
     #[cfg(feeder_sparkle)]
     updater::view(s, &p, &k, &mut layer);
@@ -1212,26 +1516,36 @@ fn setup(s: &mut State, wake: Waker) {
     }
     s.wake = Some(wake.clone());
     s.images = Some(ImageCache::new(wake.clone()));
-    s.watcher = Some(Watcher::start(wake));
+    match Watcher::start(wake) {
+        Ok(watcher) => s.watcher = Some(watcher),
+        Err(error) => s.error = Some(format!("Couldn't start the background watcher: {error}")),
+    }
     s.ask();
 }
 
 fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let pending = std::mem::take(&mut s.pending_failed);
+    for (failed, error) in pending {
+        s.restore_failed(failed, error, tx);
+    }
     s.clock = clock;
-    changed |= s.files.poll(tx, s.images.as_ref());
     #[cfg(feeder_sparkle)]
     {
         changed |= updater::poll(s);
     }
     s.sync_search();
     changed |= s.notebook.chat.drain();
-    let onboarding_curator = s.loaded && s.open.is_none() && s.tab == Tab::Home && s.onboarding_step == Some(OnboardingStep::Curator);
-    s.curator_sign_in.follow_accounts(
-        ((s.settings_open && s.settings_page == chrome::SettingsPage::Curator) || onboarding_curator)
-            && s.notebook.preview_backends.is_none(),
-        s.wake.as_ref(),
-    );
+    changed |= s.skills.poll();
+    let onboarding_curator =
+        s.loaded && s.nav.open.is_none() && s.nav.tab == Tab::Feed && s.nav.onboarding_step == Some(OnboardingStep::Curator);
+    let onboarding_connect =
+        s.loaded && s.nav.open.is_none() && s.nav.tab == Tab::Feed && s.nav.onboarding_step == Some(OnboardingStep::Connect);
+    let need_accounts = (s.nav.settings_open
+        && matches!(s.nav.settings_page, widgets::SettingsPage::Curator | widgets::SettingsPage::Agents))
+        || onboarding_curator
+        || onboarding_connect;
+    s.curator_sign_in.follow_accounts(need_accounts && s.notebook.preview_backends.is_none() && !s.agents.is_preview(), s.wake.as_ref());
     changed |= s.curator_sign_in.poll();
     if let Some(installed) = s.curator_sign_in.take_installed() {
         if s.notebook.preview_backends.is_none() {
@@ -1247,71 +1561,34 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     changed |= s.curator.poll();
-    if let Some(rx) = &s.clipboard_image_rx {
-        match rx.try_recv() {
-            Ok(Ok(img)) => {
-                tx.copy_rich(ClipboardContent::new("").with_image(img));
-                s.mark_copied(CopyTarget::LightboxImage);
-                s.push_toast(
-                    "copy-image",
-                    ToastItem { title: "Copied screenshot to clipboard".into(), description: None, kind: ToastKind::Info },
-                    Some(2.5),
-                );
-                s.clipboard_image_rx = None;
-                changed = true;
-            }
-            Ok(Err(err)) => {
-                s.push_toast(
-                    "copy-image-err",
-                    ToastItem { title: "Couldn't copy image".into(), description: Some(err), kind: ToastKind::Error },
-                    Some(4.0),
-                );
-                s.clipboard_image_rx = None;
-                changed = true;
-            }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => {
-                s.clipboard_image_rx = None;
-            }
-        }
-    }
-    if s.settings_open && s.settings_page == chrome::SettingsPage::Curator {
+    changed |= s.poll_clipboard(tx);
+    if s.nav.settings_open && s.nav.settings_page == widgets::SettingsPage::Curator {
         let wake = s.wake.clone();
         for b in s.curator.prefs.enabled() {
             if s.notebook.gardener.backends.contains(&b) {
                 s.curator.want_models(b, wake.as_ref());
             }
         }
-    } else if s.open.is_none()
-        && s.tab == Tab::Curator
+    } else if s.nav.open.is_none()
+        && s.nav.tab == Tab::Curator
         && let Some(b) = curator_settings::selected(s)
         && s.notebook.gardener.backends.contains(&b)
     {
         let wake = s.wake.clone();
         s.curator.want_models(b, wake.as_ref());
     }
-    let need_tools = s.settings_open || (s.loaded && s.projects.is_empty());
-    s.agents.follow_scan(need_tools, s.wake.as_ref());
-    changed |= s.agents.take();
-    if let Some(cache) = &s.images {
-        for (name, app) in s.agents.icons.drain(..) {
-            s.agent_icons.entry(name).or_insert_with(|| {
-                let img = cache.app_icon(&app, 20.0);
-                if rune::tooling::headless_run().is_some() {
-                    let _ = img.wait();
-                }
-                img
-            });
-        }
+    changed |= s.poll_agents();
+    if let Some(due) = s.agents.next_nickname_due() {
+        let wait = due.saturating_duration_since(std::time::Instant::now()).max(Duration::from_millis(50));
+        tx.wake_after(wait);
     }
-
-    if s.lightbox.is_some() && s.lightbox_zoom.gliding() && s.lightbox_zoom.poll(clock, tx) {
+    if s.lightbox.open.is_some() && s.lightbox.zoom.gliding() && s.lightbox.zoom.poll(clock, tx) {
         changed = true;
     }
 
     if rune::tooling::headless_run().is_none()
-        && let Some(id) = s.lightbox
-        && s.videos.get(&id).is_some_and(Player::is_playing)
+        && let Some(id) = s.lightbox.open
+        && s.lightbox.videos.get(&id).is_some_and(Player::is_playing)
     {
         if clock - s.last_video_tick >= 0.1 {
             s.last_video_tick = clock;
@@ -1330,203 +1607,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         }
     }
 
-    if let Some(snap) = s.watcher.as_ref().and_then(Watcher::take) {
-        let was_loaded = s.loaded;
-        if !s.loaded {
-            tx.instant();
-        }
-        let max_id = snap.timeline.iter().map(|u| u.id).max().unwrap_or(0);
-        if was_loaded && max_id > s.seen_max_update_id {
-            if s.settings.notify_updates
-                && rune::tooling::headless_run().is_none()
-                && let Some(newest) = snap.timeline.iter().filter(|u| u.id > s.seen_max_update_id).max_by_key(|u| u.id)
-            {
-                let viewing_project = s.window_visible && s.open == Some(newest.project_id) && s.files.view == files::ProjectView::Updates;
-                let viewing_feed = s.window_visible && s.open.is_none() && s.tab == Tab::Feed;
-                #[cfg(target_os = "macos")]
-                let active_here = notify::app_is_active() && (viewing_project || viewing_feed);
-                #[cfg(not(target_os = "macos"))]
-                let active_here = false;
-                if !active_here {
-                    let project = snap.projects.iter().find(|p| p.project.id == newest.project_id).map(|p| &p.project);
-                    let name = project.map_or("Feeder", |p| p.name.as_str());
-                    let link = project
-                        .map_or_else(|| "feeder://feed".to_string(), |p| format!("feeder://project/{}/update/{}", p.slug, newest.id));
-                    #[cfg(target_os = "macos")]
-                    notify::post(&format!("{name} · {}", newest.agent), &newest.body, &link);
-                }
-            }
-            s.seen_max_update_id = max_id;
-        } else if !was_loaded {
-            s.seen_max_update_id = max_id;
-        }
-        if snap.error.is_none() && snap.projects.is_empty() && !s.settings.onboarding_skipped && s.onboarding_step.is_none() {
-            s.onboarding_step = Some(OnboardingStep::Connect);
-        }
-        s.projects = snap.projects;
-        s.timeline = snap.timeline;
-        s.timeline_limit = snap.timeline_limit;
-        if let Some(pages) = snap.pages {
-            s.notebook.set_pages(pages);
-            if s.notebook.open.is_some_and(|id| s.notebook.page(id).is_none()) {
-                s.notebook.open = None;
-            }
-        }
-        if let Some(id) = snap.created_page
-            && s.notebook.pending_open_created
-        {
-            s.notebook.pending_open_created = false;
-            if s.tab == Tab::Notebook && s.notebook.editor.is_none() {
-                s.notebook_open_page(id);
-            }
-        }
-        let mutation_err = snap.mutation_error;
-        if let Some(mut g) = snap.gardener {
-            if let Some(chats) = &s.notebook.preview_chats {
-                g.chats.clone_from(chats);
-            }
-            if let Some(changes) = &s.notebook.preview_changes {
-                g.changes.clone_from(changes);
-            }
-            if let Some(backends) = &s.notebook.preview_backends {
-                g.backends.clone_from(backends);
-            }
-            s.notebook
-                .chat
-                .in_flight_proposals
-                .retain(|pid| g.proposals.iter().find(|p| p.id == *pid).is_some_and(|p| p.status == feeder_core::ProposalStatus::Pending));
-            s.notebook.chat.in_flight_changes.retain(|cid| g.changes.iter().find(|c| c.id == *cid).is_some_and(|c| !c.is_reverted()));
-            s.notebook.gardener = g;
-        }
-        s.replies = snap.replies;
-        s.review_statuses = snap.review_statuses;
-        s.search_snapshot_query = snap.search_query;
-        s.search_hits = snap.search_hits;
-        s.error = snap.error;
-        s.loaded = true;
-        s.reconcile_home_filter();
-        if let Some(err) = &mutation_err {
-            s.notebook.chat.in_flight_proposals.clear();
-            s.notebook.chat.in_flight_changes.clear();
-            s.push_toast(
-                "watcher-error",
-                ToastItem { title: "Action failed".into(), description: Some(err.clone()), kind: ToastKind::Error },
-                Some(5.0),
-            );
-        }
-        for failed in snap.failed_writes {
-            match failed {
-                watch::FailedWrite::Reply { update_id, body } => {
-                    if s.replying_to.is_none() {
-                        let mut edit = TextEdit::new(&body);
-                        edit.focused = true;
-                        s.reply_draft = edit;
-                        s.replying_to = Some(update_id);
-                        tx.focus_when_shown(format!("reply-input-{update_id}"), false);
-                    }
-                }
-                watch::FailedWrite::EditUpdate { update_id, body } => {
-                    if s.editing_update.is_none() {
-                        let mut edit = TextEdit::new(&body);
-                        edit.focused = true;
-                        s.edit_update_body = edit;
-                        s.editing_update = Some(update_id);
-                        tx.focus_when_shown(format!("edit-body-{update_id}"), false);
-                    }
-                }
-                watch::FailedWrite::Brief { project_id, body } => {
-                    if s.brief_editing.is_none() {
-                        let mut edit = TextEdit::new(body.as_deref().unwrap_or(""));
-                        edit.focused = true;
-                        s.brief_draft = edit;
-                        s.brief_editing = Some(project_id);
-                        tx.focus_when_shown("brief-input", false);
-                    }
-                }
-                watch::FailedWrite::CreatePage(draft) => {
-                    s.notebook.pending_open_created = false;
-                    if s.notebook.editor.is_none() {
-                        s.notebook.editor = Some(notebook::Editor::from_failed_draft(None, draft, mutation_err.clone()));
-                        s.notebook.open = None;
-                        s.tab = Tab::Notebook;
-                        tx.focus_when_shown("nb-editor-title", false);
-                    }
-                }
-                watch::FailedWrite::RevisePage { id, draft } => {
-                    if s.notebook.editor.is_none() {
-                        s.notebook.editor = Some(notebook::Editor::from_failed_draft(Some(id), draft, mutation_err.clone()));
-                        s.notebook.open = None;
-                        s.tab = Tab::Notebook;
-                        tx.focus_when_shown("nb-editor-title", false);
-                    }
-                }
-            }
-        }
-        if let Some(url) = s.pending_url.take() {
-            s.open_feeder_url(&url);
-        }
-        if snap.want.project == s.open && snap.want.project.is_some() {
-            s.feed = snap.feed;
-            s.feed_for = snap.want.project;
-            if s.error.is_none()
-                && let Some(target) = s.pending_scroll
-                && snap.want.through_update == Some(target)
-            {
-                s.pending_scroll = None;
-                if s.feed.iter().any(|update| update.id == target) {
-                    s.limit = s.limit.max(s.feed.len());
-                    tx.scroll_into_view(format!("u-{target}"));
-                } else {
-                    if s.feed_selected == Some(target) {
-                        s.feed_selected = None;
-                    }
-                    if s.replying_to == Some(target) {
-                        s.replying_to = None;
-                    }
-                    s.push_toast(
-                        "missing-update-url",
-                        ToastItem { title: "Update not found".into(), description: None, kind: ToastKind::Error },
-                        Some(4.0),
-                    );
-                }
-                s.ask();
-            }
-        }
-        if let Some(id) = s.open
-            && s.loaded
-            && s.error.is_none()
-            && s.summary(id).is_none()
-        {
-            s.open = None;
-        }
-        s.media_dirty = true;
-        if let Some(id) = s.lightbox
-            && s.find_media(id).is_none()
-        {
-            s.close_lightbox();
-        }
-        if let Some(cache) = &s.images {
-            for (agent, app) in snap.agent_apps {
-                s.agent_icons.entry(agent).or_insert_with(|| {
-                    let img = cache.app_icon(&app, 20.0);
-                    if rune::tooling::headless_run().is_some() {
-                        let _ = img.wait();
-                    }
-                    img
-                });
-            }
-        }
-        changed = true;
-    }
-
-    let files_visible = s.open.is_some() && s.files.view == files::ProjectView::Files;
-    if let Some((id, wt)) = s.watcher.as_ref().and_then(Watcher::take_files)
-        && files_visible
-        && s.open == Some(id)
-    {
-        s.files.apply(id, wt);
-        changed = true;
-    }
+    changed |= s.apply_snapshot(tx);
 
     let unseen = s.unseen_count();
     if s.loaded
@@ -1540,7 +1621,7 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         s.last_badge = Some(unseen);
     }
 
-    if s.media_dirty {
+    if s.lightbox.dirty {
         s.sync_media();
     }
 
@@ -1552,9 +1633,9 @@ fn poll(s: &mut State, clock: f64, tx: &mut Tx) -> bool {
         tx.wake_after(Duration::from_millis(70));
     }
 
-    let ready = s.shots.values().chain(s.agent_icons.values()).filter(|i| i.is_ready()).count();
-    if ready != s.shots_ready {
-        s.shots_ready = ready;
+    let ready = s.lightbox.shots.values().chain(s.agent_icons.values()).filter(|i| i.is_ready()).count();
+    if ready != s.lightbox.shots_ready {
+        s.lightbox.shots_ready = ready;
         changed = true;
     }
     let now = now_ms();
@@ -1600,278 +1681,7 @@ fn system_font_faces() -> &'static [&'static [u8]] {
 fn main() {
     let mut app = rune::App::new(AppSpec::<State> {
         min_size: Some((640.0, 480.0)),
-        scenes: &[
-            ("app-icon", |s| s.icon = true),
-            ("onboarding-connect", |s| {
-                s.settings.onboarding_skipped = false;
-                s.onboarding_step = Some(OnboardingStep::Connect);
-            }),
-            ("onboarding-first-update", |s| {
-                s.settings.onboarding_skipped = false;
-                s.onboarding_step = Some(OnboardingStep::FirstUpdate);
-            }),
-            ("onboarding-curator", |s| {
-                s.settings.onboarding_skipped = false;
-                s.onboarding_step = Some(OnboardingStep::Curator);
-            }),
-            ("onboarding-skipped", |s| s.settings.onboarding_skipped = true),
-            ("toast-update", |s| {
-                s.settings.onboarding_skipped = true;
-                s.push_toast(
-                    "app-update",
-                    ToastItem {
-                        title: "Feeder is up to date".into(),
-                        description: Some("Feeder 0.5.12 is the newest version available.".into()),
-                        kind: ToastKind::Info,
-                    },
-                    None,
-                );
-            }),
-            #[cfg(feeder_sparkle)]
-            ("update-popover", |s| {
-                s.settings.onboarding_skipped = true;
-                s.updates.demo_available();
-            }),
-            ("feed", |s| s.tab = Tab::Feed),
-            ("notebook", |s| s.tab = Tab::Notebook),
-            ("notebook-page", |s| {
-                s.tab = Tab::Notebook;
-                s.notebook.auto_open_first = true;
-            }),
-            ("curator", |s| s.tab = Tab::Curator),
-            ("notebook-gardener", |s| s.tab = Tab::Curator),
-            ("notebook-gardener-session", |s| {
-                s.tab = Tab::Curator;
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, feeder_core::gardener::demo_events());
-            }),
-            ("notebook-gardener-working", |s| {
-                s.tab = Tab::Curator;
-                let mut events = feeder_core::gardener::demo_events();
-                events.truncate(11);
-                events.push(feeder_core::gardener::Event::ToolStarted(feeder_core::gardener::ToolCall {
-                    id: "t5".into(),
-                    name: "search_notebook".into(),
-                    input: Default::default(),
-                }));
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, events);
-            }),
-            ("notebook-curator-history", |s| {
-                use feeder_core::gardener::{ChatSummary, Scope, SessionMode};
-                s.tab = Tab::Curator;
-                s.notebook.preview_chats = Some(vec![
-                    ChatSummary {
-                        run_id: 2,
-                        started_at: s.now - 40 * 60_000,
-                        mode: SessionMode::Ask,
-                        scope: Scope::Notebook,
-                        title: "How do we ship the Mac app?".into(),
-                        edits: 0,
-                        truncated: false,
-                    },
-                    ChatSummary {
-                        run_id: 1,
-                        started_at: s.now - 26 * 3_600_000,
-                        mode: SessionMode::Review,
-                        scope: Scope::Notebook,
-                        title: "Review Open Flags".into(),
-                        edits: 2,
-                        truncated: false,
-                    },
-                ]);
-            }),
-            ("notebook-curator-revision", |s| {
-                use feeder_core::gardener::{Event, ToolCall};
-                s.tab = Tab::Curator;
-                let events = vec![
-                    Event::Started,
-                    Event::Text("Flag 2 says the busy timeout and writer rule are missing, so I'm adding them to the SQLite page.".into()),
-                    Event::ToolStarted(ToolCall {
-                        id: "w".into(),
-                        name: "write_page".into(),
-                        input: r#"{"id":1,"title":"SQLite returns SQLITE_BUSY under parallel writes"}"#.parse().unwrap_or_default(),
-                    }),
-                    Event::ToolFinished { id: "w".into(), output: "Revised page #1".into(), failed: false },
-                    Event::Text("Updated the SQLite page with the timeout value and the one-writer rule from flag 2.".into()),
-                    Event::TurnFinished,
-                ];
-                s.notebook.preview_changes = Some(vec![feeder_core::Change {
-                    id: 1,
-                    page_id: 1,
-                    page_title: "SQLite returns SQLITE_BUSY under parallel writes".into(),
-                    action: feeder_core::ChangeAction::Revised,
-                    agent: feeder_core::GARDENER.into(),
-                    reason: Some("Flag 2: timeout value and writer rule missing".into()),
-                    before: Some(feeder_core::PageSnapshot {
-                        kind: "pitfall".into(),
-                        topic: "rust".into(),
-                        title: "SQLite returns SQLITE_BUSY under parallel writes".into(),
-                        tags: vec!["rust".into(), "sqlite".into()],
-                        body: "## What happened\n\nTwo worker threads writing the same database failed with 'database is locked' under load.\n\n## Why\n\nEach connection opened in the default rollback journal mode, which locks the whole file for every write.\n\n## Takeaway\n\nOpen every connection in WAL mode and set a busy timeout before the first write.".into(),
-                    }),
-                    created_at: s.now,
-                    reverted_at: None,
-                    undoes: None,
-                    source_updates: vec![],
-                    gardener_run_id: None,
-                    source_flags: vec![2],
-                }]);
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, events);
-            }),
-            ("curator-proposal", |s| {
-                use feeder_core::gardener::{Event, ToolCall};
-                s.tab = Tab::Curator;
-                let events = vec![
-                    Event::Started,
-                    Event::ToolStarted(ToolCall {
-                        id: "w".into(),
-                        name: "write_page".into(),
-                        input: r###"{"id":1,"title":"SQLite returns SQLITE_BUSY under parallel writes","reason":"Add the 5,000 ms busy_timeout and single-writer channel rule from flag #2.","body":"## What happened\n\nTwo worker threads writing the same database failed with 'database is locked' under load.\n\n## Why\n\nEach connection opened in the default rollback journal mode, which locks the whole file for every write.\n\n## Takeaway\n\nOpen every connection in WAL mode, set `PRAGMA busy_timeout = 5000`, and route writes through a single background worker channel."}"###.parse().unwrap_or_default(),
-                    }),
-                    Event::ToolFinished {
-                        id: "w".into(),
-                        output: r#"{"proposal_id":1,"status":"pending","action":"revised","page_id":1}"#.into(),
-                        failed: false,
-                    },
-                    Event::TurnFinished,
-                ];
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::OpenCode, events);
-            }),
-            ("notebook-curator-diagram", |s| {
-                use feeder_core::gardener::Event;
-                s.tab = Tab::Curator;
-                let answer = "Releases go through one script:\n\n```mermaid\nflowchart LR\n  A[Bump version] --> B[Write release notes]\n  B --> C[scripts/changelog.sh]\n  C --> D[scripts/release.sh]\n  D --> E[Sign + notarize]\n  E --> F[Publish appcast]\n```\n\nThe signing key for the appcast isn't in the Library yet.";
-                let events = vec![Event::Started, Event::Text(answer.into()), Event::TurnFinished];
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, events);
-                s.notebook.chat.items.insert(0, gardener::Item::You("How do we ship the Mac app?".into()));
-            }),
-            ("notebook-curator-streaming", |s| {
-                use feeder_core::gardener::Event;
-                s.tab = Tab::Curator;
-                let partial = "Open every connection in **WAL mode** and set a busy timeout. See [SQLite returns SQLITE_BUSY](feeder://noteb";
-                let events = vec![Event::Started, Event::Text(partial.into())];
-                gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, events);
-                s.notebook.chat.items.insert(0, gardener::Item::You("Why do our parallel writes fail?".into()));
-            }),
-            ("notebook-curator-signin", |s| {
-                use feeder_core::gardener::{Backend, Event};
-                s.tab = Tab::Curator;
-                gardener::replay(&mut s.notebook.chat, Backend::Codex, vec![Event::Started, Event::NeedsSignIn, Event::Ended]);
-                s.notebook.chat.items.insert(0, gardener::Item::You("How do we sign releases?".into()));
-            }),
-            ("notebook-curator-saved", |s| {
-                s.tab = Tab::Curator;
-                let mut events = feeder_core::gardener::demo_events();
-                events.retain(|e| !matches!(e, feeder_core::gardener::Event::Ended));
-                {
-                    use feeder_core::gardener::{ChatSummary, Scope, SessionMode};
-                    s.notebook.preview_chats = Some(vec![
-                        ChatSummary {
-                            run_id: 2,
-                            started_at: s.now - 40 * 60_000,
-                            mode: SessionMode::Ask,
-                            scope: Scope::Notebook,
-                            title: "How do we ship the Mac app?".into(),
-                            edits: 0,
-                            truncated: false,
-                        },
-                        ChatSummary {
-                            run_id: 1,
-                            started_at: s.now - 26 * 3_600_000,
-                            mode: SessionMode::Review,
-                            scope: Scope::Notebook,
-                            title: "What changed in the release notes?".into(),
-                            edits: 1,
-                            truncated: false,
-                        },
-                        ChatSummary {
-                            run_id: 3,
-                            started_at: s.now - 4 * 86_400_000,
-                            mode: SessionMode::Ask,
-                            scope: Scope::Notebook,
-                            title: "Why does SQLite return BUSY under load?".into(),
-                            edits: 0,
-                            truncated: false,
-                        },
-                    ]);
-                }
-                gardener::preview_saved(
-                    &mut s.notebook.chat,
-                    feeder_core::gardener::Backend::ClaudeCode,
-                    1,
-                    "What changed in the release notes?",
-                    events,
-                );
-            }),
-            ("notebook-no-match", |s| {
-                s.tab = Tab::Notebook;
-                s.notebook.query = TextEdit::new("appcast signing key");
-            }),
-            ("notebook-page-linked", |s| {
-                s.tab = Tab::Notebook;
-                s.notebook.open = Some(1);
-            }),
-            ("notebook-new", |s| {
-                s.tab = Tab::Notebook;
-                s.notebook_new_page();
-            }),
-            ("settings", |s| s.settings_open = true),
-            ("settings-tools", |s| {
-                s.settings_page = chrome::SettingsPage::Agents;
-                s.settings_open = true;
-            }),
-            ("settings-curator", |s| {
-                let all = feeder_core::gardener::Backend::ALL.to_vec();
-                s.notebook.preview_backends = Some(all.clone());
-                s.notebook.gardener.backends = all;
-                s.curator_sign_in.demo();
-                s.curator.demo();
-                s.settings_page = chrome::SettingsPage::Curator;
-                s.settings_open = true;
-            }),
-            ("settings-curator-partial", |s| {
-                use feeder_core::gardener::Backend;
-                let partial = vec![Backend::Codex, Backend::Antigravity];
-                s.notebook.preview_backends = Some(partial.clone());
-                s.notebook.gardener.backends = partial;
-                s.curator_sign_in.demo();
-                s.curator.prefs = feeder_core::gardener::CuratorPrefs::default();
-                s.settings_page = chrome::SettingsPage::Curator;
-                s.settings_open = true;
-            }),
-            ("curator-none", |s| {
-                s.notebook.preview_backends = Some(vec![]);
-                s.notebook.gardener.backends = vec![];
-                s.curator.prefs = feeder_core::gardener::CuratorPrefs::default();
-                s.tab = Tab::Curator;
-            }),
-            ("curator-off", |s| {
-                let all = feeder_core::gardener::Backend::ALL.to_vec();
-                s.notebook.preview_backends = Some(all.clone());
-                s.notebook.gardener.backends = all;
-                s.curator.prefs = feeder_core::gardener::CuratorPrefs::default();
-                s.tab = Tab::Curator;
-            }),
-            ("curator-picker", |s| {
-                let all = feeder_core::gardener::Backend::ALL.to_vec();
-                s.notebook.preview_backends = Some(all.clone());
-                s.notebook.gardener.backends = all;
-                s.curator_sign_in.demo();
-                s.curator.demo();
-                s.tab = Tab::Curator;
-                s.curator.picker_open = true;
-            }),
-            ("curator-picker-opencode", |s| {
-                use feeder_core::gardener::Backend;
-                let all = Backend::ALL.to_vec();
-                s.notebook.preview_backends = Some(all.clone());
-                s.notebook.gardener.backends = all;
-                s.curator_sign_in.demo();
-                s.curator.demo_opencode();
-                s.notebook.curator_backend = Some(Backend::OpenCode);
-                s.tab = Tab::Curator;
-                s.curator.picker_open = true;
-            }),
-        ],
+        scenes: scenes::scenes(),
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(keys::on_key),
@@ -1937,6 +1747,7 @@ mod tests {
             last_agent: Some("Codex".into()),
             last_via: None,
             last_body: Some("Changed: hello".into()),
+            pending: None,
             needs_you: false,
             unread_replies: 0,
             open_todos: 0,
@@ -1964,6 +1775,37 @@ mod tests {
     }
 
     #[test]
+    fn state_groups_start_closed_with_lightbox_defaults() {
+        let s = State::new();
+        assert_eq!(s.nav.tab, Tab::Feed);
+        assert!(s.nav.open.is_none());
+        assert!(!s.nav.settings_open);
+        assert!(!s.search.palette_open);
+        assert!(s.search.hits.is_empty());
+        assert!(s.lightbox.open.is_none());
+        assert_eq!(s.lightbox.split, 0.5);
+    }
+
+    #[test]
+    fn opening_an_editor_closes_the_previous_one() {
+        let mut s = State::new();
+        assert!(!s.editors.is_open());
+        s.open_editor(EditorTarget::Brief(7), TextEdit::new("brief"));
+        assert_eq!(s.editors.brief_editing, Some(7));
+        s.open_editor(EditorTarget::Update(9), TextEdit::new("update"));
+        assert_eq!(s.editors.brief_editing, None);
+        assert!(s.editors.brief_draft.text.is_empty());
+        assert_eq!(s.editors.editing_update, Some(9));
+        s.open_editor(EditorTarget::Reply(11), TextEdit::new("reply"));
+        assert_eq!(s.editors.editing_update, None);
+        assert_eq!(s.editors.reply_draft.text, "reply");
+        s.open_editor(EditorTarget::Rename, TextEdit::new("rename"));
+        assert_eq!(s.editors.replying_to, None);
+        assert_eq!(s.editors.editing.as_ref().map(|edit| edit.text.as_str()), Some("rename"));
+        assert!(s.editors.is_open());
+    }
+
+    #[test]
     fn feeder_urls_route_cleanly() {
         let mut s = State::new();
         s.loaded = true;
@@ -1971,56 +1813,59 @@ mod tests {
 
         assert!(!s.open_feeder_url("https://example.com"));
         assert!(s.open_feeder_url("feeder://feed"));
-        assert_eq!(s.tab, Tab::Feed);
-        assert_eq!(s.open, None);
+        assert_eq!(s.nav.tab, Tab::Feed);
+        assert_eq!(s.nav.open, None);
 
         assert!(s.open_feeder_url("feeder://settings"));
-        assert!(s.settings_open);
+        assert!(s.nav.settings_open);
 
         assert!(s.open_feeder_url("feeder://curator"));
-        assert_eq!(s.tab, Tab::Curator);
-        assert_eq!(s.open, None);
-        assert_eq!(Tab::PRIMARY.iter().position(|t| *t == s.tab), None);
+        assert_eq!(s.nav.tab, Tab::Curator);
+        assert_eq!(s.nav.open, None);
+        assert_eq!(Tab::PRIMARY.iter().position(|t| *t == s.nav.tab), None);
 
         assert!(s.open_feeder_url("feeder://notebook/3"));
-        assert_eq!(s.tab, Tab::Notebook);
+        assert_eq!(s.nav.tab, Tab::Notebook);
         assert_eq!(s.notebook.open, Some(3));
 
+        assert!(s.open_feeder_url("feeder://skills"));
+        assert_eq!(s.nav.tab, Tab::Skills);
+        assert_eq!(s.nav.open, None);
+
         assert!(s.open_feeder_url("feeder://library/4"));
-        assert_eq!(s.tab, Tab::Notebook);
+        assert_eq!(s.nav.tab, Tab::Notebook);
         assert_eq!(s.notebook.open, Some(4));
 
         assert!(s.open_feeder_url("feeder://library"));
-        assert_eq!(s.tab, Tab::Notebook);
+        assert_eq!(s.nav.tab, Tab::Notebook);
         assert_eq!(s.notebook.open, None);
         assert_eq!(s.notebook.shelf, notebook::Shelf::All);
 
-        s.files.view = files::ProjectView::Files;
         assert!(s.open_feeder_url("feeder://project/alpha/update/42"));
-        assert_eq!(s.open, Some(7));
-        assert_eq!(s.files.view, files::ProjectView::Updates);
-        assert_eq!(s.feed_selected, Some(42));
+        assert_eq!(s.nav.open, Some(7));
+        assert_eq!(s.nav.tab, Tab::Feed);
+        assert_eq!(s.nav.feed_selected, Some(42));
         assert_eq!(s.pending_scroll, Some(42));
 
         assert!(s.open_feeder_url("feeder://home"));
-        assert_eq!(s.tab, Tab::Home);
-        assert_eq!(s.open, None);
+        assert_eq!(s.nav.tab, Tab::Feed);
+        assert_eq!(s.nav.open, None);
 
         assert!(s.open_feeder_url("feeder://project/missing"));
         assert_eq!(s.toasts.entries().len(), 1);
     }
 
     #[test]
-    fn top_level_tabs_always_reset_to_home_and_keep_curator_independent() {
+    fn top_level_tabs_always_reset_to_feed_and_keep_curator_independent() {
         let mut s = State::new();
         s.projects.push(sample_summary(1, "alpha", "Alpha"));
 
         s.select_tab_state(Tab::Curator);
-        assert_eq!(s.tab, Tab::Curator);
-        assert_eq!(Tab::PRIMARY.iter().position(|t| *t == s.tab), None);
+        assert_eq!(s.nav.tab, Tab::Curator);
+        assert_eq!(Tab::PRIMARY.iter().position(|t| *t == s.nav.tab), None);
 
         s.select_tab_state(Tab::Notebook);
-        assert_eq!(s.tab, Tab::Notebook);
+        assert_eq!(s.nav.tab, Tab::Notebook);
         assert_eq!(s.notebook.shelf, notebook::Shelf::All);
         assert_eq!(s.notebook.open, None);
         assert!(s.notebook.editor.is_none());
@@ -2031,17 +1876,33 @@ mod tests {
         assert_eq!(s.notebook.shelf, notebook::Shelf::All);
         assert_eq!(s.notebook.open, None);
 
-        s.open_project(1);
-        s.home_filter = HomeFilter::Working;
-        assert!(s.select_tab_state(Tab::Home));
-        assert_eq!(s.tab, Tab::Home);
-        assert_eq!(s.open, None);
-        assert_eq!(s.home_filter, HomeFilter::All);
+        s.skills.open = Some("rust-best-practices".into());
+        s.skills.shelf = skills::SkillShelf::Collection("domain:engineering".into());
+        s.skills.status_filter = skills::StatusFilter::Edited;
+        s.skills.detail = Some(skills::SkillDetail {
+            name: "rust-best-practices".into(),
+            active_file: feeder_core::skills::SKILL_FILE.into(),
+            content_hash: "h".into(),
+            files: Vec::new(),
+            frontmatter: Vec::new(),
+            copy_source: None,
+            body: None,
+            error: None,
+        });
+        assert!(s.select_tab_state(Tab::Skills));
+        assert_eq!(s.nav.tab, Tab::Skills);
+        assert!(s.skills.open.is_none() && s.skills.detail.is_none());
+        assert_eq!(s.skills.shelf, skills::SkillShelf::All);
+        assert_eq!(s.skills.status_filter, skills::StatusFilter::All);
 
-        s.branch_filter = Some("feat/x".into());
-        s.select_tab_state(Tab::Feed);
-        assert_eq!(s.tab, Tab::Feed);
-        assert_eq!(s.branch_filter, None);
+        s.open_project(1);
+        s.nav.home_filter = HomeFilter::Working;
+        s.nav.branch_filter = Some("feat/x".into());
+        assert!(s.select_tab_state(Tab::Feed));
+        assert_eq!(s.nav.tab, Tab::Feed);
+        assert_eq!(s.nav.open, None);
+        assert_eq!(s.nav.home_filter, HomeFilter::All);
+        assert_eq!(s.nav.branch_filter, None);
     }
 
     #[test]
@@ -2054,8 +1915,8 @@ mod tests {
         s.timeline.push(sample_update(12, 1, "Done: second alpha."));
 
         s.open_project(1);
-        assert_eq!(s.open, Some(1));
-        assert_eq!(s.feed_for, Some(1));
+        assert_eq!(s.nav.open, Some(1));
+        assert_eq!(s.nav.feed_for, Some(1));
         assert_eq!(s.feed.iter().map(|u| u.id).collect::<Vec<_>>(), vec![10, 12]);
     }
 
@@ -2075,11 +1936,13 @@ mod tests {
         let mut sum = sample_summary(1, "alpha", "Alpha");
         sum.needs_you = true;
         sum.last_update_id = Some(99);
+        sum.pending =
+            Some(feeder_core::PendingAttention { update_id: 99, body: "Done: fixed search.\n\nDecision needed: keep legacy?".into() });
         s.projects.push(sum);
-        s.feed_search = TextEdit::new("fts5");
-        s.search_snapshot_query = "fts5".into();
-        s.search_hits.push(sample_update(99, 1, "Done: fixed search.\n\nDecision needed: keep legacy?"));
-        s.search_hits.push(sample_update(50, 1, "Done: earlier.\n\nDecision needed: old question?"));
+        s.search.feed = TextEdit::new("fts5");
+        s.search.snapshot_query = "fts5".into();
+        s.search.hits.push(sample_update(99, 1, "Done: fixed search.\n\nDecision needed: keep legacy?"));
+        s.search.hits.push(sample_update(50, 1, "Done: earlier.\n\nDecision needed: old question?"));
         let visible = s.filtered_timeline();
         assert_eq!(visible.len(), 2);
         let open: Vec<i64> = visible.iter().filter(|(u, _)| s.is_open_attention(u)).map(|(u, _)| u.id).collect();
@@ -2091,12 +1954,12 @@ mod tests {
 
         s.dismiss_attention(99);
         assert!(!s.projects[0].needs_you);
-        assert!(!s.is_open_attention(&s.search_hits[0]));
+        assert!(!s.is_open_attention(&s.search.hits[0]));
         assert_eq!(s.toasts.front().unwrap().options.kind, ToastKind::UndoDismiss { update_id: 99 });
 
         s.undismiss_attention(99);
         assert!(s.projects[0].needs_you);
-        assert!(s.is_open_attention(&s.search_hits[0]));
+        assert!(s.is_open_attention(&s.search.hits[0]));
     }
 
     #[test]
@@ -2114,20 +1977,15 @@ mod tests {
         let quiet = sample_summary(2, "beta", "Beta");
         s.projects = vec![pulsing, quiet];
 
-        s.tab = Tab::Home;
+        s.nav.tab = Tab::Feed;
         assert!(s.pulse_halo_visible());
-        s.tab = Tab::Feed;
-        assert!(!s.pulse_halo_visible(), "Feed draws a Spinner, never a breathing orb halo");
-        s.tab = Tab::Notebook;
+        s.nav.tab = Tab::Notebook;
         assert!(!s.pulse_halo_visible());
 
-        s.open = Some(2);
+        s.nav.open = Some(2);
         assert!(!s.pulse_halo_visible(), "a quiet open project does not tick for another project's pulse");
-        s.open = Some(1);
+        s.nav.open = Some(1);
         assert!(s.pulse_halo_visible());
-        s.files.view = files::ProjectView::Files;
-        assert!(!s.pulse_halo_visible());
-        s.files.view = files::ProjectView::Updates;
         s.window_visible = false;
         assert!(!s.pulse_halo_visible());
     }
@@ -2138,20 +1996,20 @@ mod tests {
         s.projects.push(sample_summary(1, "alpha", "Alpha"));
         s.feed.push(sample_update(10, 1, "Initial body"));
 
-        s.editing_update = Some(10);
-        s.edit_update_body = TextEdit::new("   ");
+        s.editors.editing_update = Some(10);
+        s.editors.edit_update_body = TextEdit::new("   ");
         s.save_update_edit();
-        assert_eq!(s.editing_update, Some(10), "blank edit must stay open instead of discarding silently");
+        assert_eq!(s.editors.editing_update, Some(10), "blank edit must stay open instead of discarding silently");
 
-        s.replying_to = Some(10);
-        s.reply_draft = TextEdit::new("   ");
+        s.editors.replying_to = Some(10);
+        s.editors.reply_draft = TextEdit::new("   ");
         s.submit_reply(10);
-        assert_eq!(s.replying_to, Some(10), "blank reply must stay open");
+        assert_eq!(s.editors.replying_to, Some(10), "blank reply must stay open");
 
-        s.reply_draft = TextEdit::new("First reply");
+        s.editors.reply_draft = TextEdit::new("First reply");
         s.submit_reply(10);
-        s.replying_to = Some(10);
-        s.reply_draft = TextEdit::new("Second reply");
+        s.editors.replying_to = Some(10);
+        s.editors.reply_draft = TextEdit::new("Second reply");
         s.submit_reply(10);
         let ids: Vec<i64> = s.replies[&10].iter().map(|r| r.id).collect();
         assert_eq!(ids.len(), 2);
@@ -2202,9 +2060,12 @@ mod tests {
     fn home_shows_the_question_behind_needs_you() {
         let mut sum = sample_summary(1, "alpha", "Alpha");
         sum.needs_you = true;
-        sum.last_body = Some("Done: drafted pricing.\n\nDecision needed: should EU prices include tax?".into());
+        sum.pending = Some(feeder_core::PendingAttention {
+            update_id: 99,
+            body: "Done: drafted pricing.\n\nDecision needed: should EU prices include tax?".into(),
+        });
         assert_eq!(home::needs_you_question(&sum).as_deref(), Some("Should EU prices include tax?"));
-        sum.last_body = Some("Done: nothing to ask.".into());
+        sum.pending = None;
         assert_eq!(home::needs_you_question(&sum), None);
     }
 
@@ -2250,9 +2111,9 @@ mod tests {
         let mut sum = sample_summary(1, "alpha", "Alpha");
         sum.needs_you = false;
         s.projects.push(sum);
-        s.home_filter = HomeFilter::NeedsYou;
+        s.nav.home_filter = HomeFilter::NeedsYou;
         s.reconcile_home_filter();
-        assert_eq!(s.home_filter, HomeFilter::All);
+        assert_eq!(s.nav.home_filter, HomeFilter::All);
 
         assert!(!s.update_is_flagged_or_reviewed(10));
         s.review_statuses.insert(10, FeedReviewStatus::Dismissed);
@@ -2276,13 +2137,13 @@ mod tests {
         assert_eq!(OnboardingStep::Curator.next(), None);
 
         let mut s = State::new();
-        s.onboarding_step = Some(OnboardingStep::Curator);
+        s.nav.onboarding_step = Some(OnboardingStep::Curator);
         s.finish_onboarding();
         assert!(s.settings.onboarding_skipped);
-        assert_eq!(s.onboarding_step, None);
+        assert_eq!(s.nav.onboarding_step, None);
 
         s.start_onboarding();
         assert!(!s.settings.onboarding_skipped);
-        assert_eq!(s.onboarding_step, Some(OnboardingStep::Connect));
+        assert_eq!(s.nav.onboarding_step, Some(OnboardingStep::Connect));
     }
 }

@@ -9,9 +9,11 @@ use self::protocol::{PROTOCOL_VERSIONS, rpc_error, supports_batching};
 
 mod feed;
 mod gardener;
+mod health;
 mod library;
 mod protocol;
 mod resources;
+mod skills;
 
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
 const BLOCKED_PROJECT_ROOTS: [&str; 8] = ["/Users", "/Applications", "/System", "/Library", "/tmp", "/private/tmp", "/var", "/private/var"];
@@ -34,6 +36,8 @@ pub struct Server {
     store_dir: Option<PathBuf>,
     store: RefCell<Option<OpenedStore>>,
     role: Role,
+    home: Option<PathBuf>,
+    claude_config_dir: Option<PathBuf>,
 }
 
 struct ToolOutput {
@@ -67,7 +71,7 @@ pub fn serve(role: Role) -> Result<(), String> {
             break;
         }
         let reply = if buf.len() > MAX_RPC_LINE_BYTES {
-            Some(rpc_error(Value::Null, -32600, "request exceeds maximum size"))
+            Some(rpc_error(&Value::Null, -32600, "request exceeds maximum size"))
         } else {
             let line = String::from_utf8_lossy(&buf);
             if line.trim().is_empty() {
@@ -76,14 +80,14 @@ pub fn serve(role: Role) -> Result<(), String> {
             match serde_json::from_str::<Value>(&line) {
                 Ok(Value::Array(batch)) => {
                     if !supports_batching(&server.protocol_version) {
-                        Some(rpc_error(Value::Null, -32600, "JSON-RPC batching is not supported in this MCP protocol version"))
+                        Some(rpc_error(&Value::Null, -32600, "JSON-RPC batching is not supported in this MCP protocol version"))
                     } else {
                         let replies: Vec<Value> = batch.iter().filter_map(|m| server.handle(m)).collect();
                         (!replies.is_empty()).then_some(Value::Array(replies))
                     }
                 }
                 Ok(msg) => server.handle(&msg),
-                Err(e) => Some(rpc_error(Value::Null, -32700, &format!("parse error: {e}"))),
+                Err(e) => Some(rpc_error(&Value::Null, -32700, &format!("parse error: {e}"))),
             }
         };
         if let Some(reply) = reply {
@@ -150,23 +154,33 @@ fn agent_instructions() -> String {
     format!(
         "Feeder is the user's local project update centre and shared engineering Library.\n\n\
          Feed workflow:\n\
-         - Start or resume with `list_projects` (`filter: \"pending\"`) or `get_feed` (pass `task` keywords for up to 3 relevant Library notes).\n\
+         - Start or resume with `list_projects` (`filter: \"pending\"`) or `get_feed` (pass `task` keywords for relevant Library notes and skills).\n\
          - Show live activity on longer tasks via `update_project` (`pulse`).\n\
          - Post meaningful milestones with `post_update` in 1-{MAX_PARAGRAPHS} short Markdown blocks under {MAX_CHARS} chars separated by blank lines (`Done:`/`Shipped:`/`Fixed:` outcome + proof, `Why:`/`Benefit:`, `Next:` or `Decision needed:`/`Blocked:` for Needs you). Pass `media` paths when visual, plus optional `mark_replies_read`, `complete_todos`, `add_todos`, `helped_notes`, and `flag_lesson` in the same call.\n\n\
          Library workflow:\n\
          - Call `search_library` before non-trivial debugging or unfamiliar choices, then `read_library` on matching IDs.\n\
          - On user corrections or non-obvious fixes/pitfalls/patterns, call `flag_knowledge` with a full Markdown draft in `suggestion` for Curator review; never write shared notes directly.\n\
+         Skills: `list_skills` with `query` finds skills for a task; load one with `read_skill`, then `read_skill_file`.\n\
          - Never include secrets, tokens, or keys anywhere in Feeder."
     )
 }
 
 impl Server {
     fn new(client: Option<String>, cwd: PathBuf, store_dir: Option<PathBuf>) -> Self {
-        Self { client, protocol_version: PROTOCOL_VERSIONS[0].to_string(), cwd, store_dir, store: RefCell::new(None), role: Role::Agent }
+        Self {
+            client,
+            protocol_version: PROTOCOL_VERSIONS[0].to_string(),
+            cwd,
+            store_dir,
+            store: RefCell::new(None),
+            role: Role::Agent,
+            home: dirs::home_dir(),
+            claude_config_dir: std::env::var_os("CLAUDE_CONFIG_DIR").filter(|dir| !dir.is_empty()).map(PathBuf::from),
+        }
     }
 
     pub(super) fn open_store(&self) -> Result<Ref<'_, Store>, String> {
-        let dir = self.store_dir.as_deref().map(Path::to_path_buf).unwrap_or_else(feeder_core::data_dir);
+        let dir = self.store_dir.as_deref().map_or_else(feeder_core::data_dir, Path::to_path_buf);
         let db_path = dir.join("feeder.db");
         let current_id = db_dev_ino(&db_path);
         let needs_reopen = self.store.borrow().as_ref().is_none_or(|opened| opened.dev_ino != current_id);
@@ -176,6 +190,7 @@ impl Server {
                 Some(path) => Store::open(path),
                 None => Store::open_default(),
             }
+            .and_then(|s| feeder_gardener::migrate(&s).map(|_| s))
             .map_err(|e| e.to_string())?;
             let dev_ino = db_dev_ino(&db_path);
             *self.store.borrow_mut() = Some(OpenedStore { store, dev_ino });
@@ -259,7 +274,7 @@ impl Server {
         match method {
             "initialize" => match self.initialize(&params) {
                 Ok(result) => Some(json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-                Err(msg) => Some(rpc_error(id, -32603, &msg)),
+                Err(msg) => Some(rpc_error(&id, -32603, &msg)),
             },
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} })),
             "tools/list" => {
@@ -269,27 +284,39 @@ impl Server {
                 };
                 Some(match res {
                     Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                    Err(msg) => rpc_error(id, -32603, &msg),
+                    Err(msg) => rpc_error(&id, -32603, &msg),
                 })
             }
             "tools/call" => Some(match self.handle_tool_call(&params) {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err((code, msg)) => rpc_error(id, code, &msg),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
             "resources/list" if self.role == Role::Agent => Some(match self.resources_list() {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err(msg) => rpc_error(id, -32603, &msg),
+                Err(msg) => rpc_error(&id, -32603, &msg),
             }),
             "resources/templates/list" if self.role == Role::Agent => {
                 Some(json!({ "jsonrpc": "2.0", "id": id, "result": self.resource_templates_list() }))
             }
             "resources/read" if self.role == Role::Agent => Some(match self.resources_read(&params) {
                 Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-                Err((code, msg)) => rpc_error(id, code, &msg),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
             }),
             "prompts/list" if self.role == Role::Agent => Some(json!({ "jsonrpc": "2.0", "id": id, "result": self.prompts_list() })),
-            "prompts/get" if self.role == Role::Agent => Some(self.prompts_get(id, &params)),
-            _ => Some(rpc_error(id, -32601, &format!("method not found: {method}"))),
+            "prompts/get" if self.role == Role::Agent => Some(self.prompts_get(&id, &params)),
+            "skills/list" if self.role == Role::Agent => Some(match self.skills_list(&params) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
+            }),
+            "skills/get" if self.role == Role::Agent => Some(match self.skills_get(&params) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
+            }),
+            "resources/directory/read" if self.role == Role::Agent => Some(match self.skills_directory_read(&params) {
+                Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+                Err((code, msg)) => rpc_error(&id, code, &msg),
+            }),
+            _ => Some(rpc_error(&id, -32601, &format!("method not found: {method}"))),
         }
     }
 
@@ -299,9 +326,20 @@ impl Server {
         let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
         self.protocol_version = version.to_string();
         let (capabilities, instructions) = match self.role {
-            Role::Agent => (json!({ "tools": {}, "prompts": {}, "resources": {} }), agent_instructions()),
+            Role::Agent => (
+                json!({
+                    "tools": {},
+                    "prompts": {},
+                    "resources": {},
+                    "extensions": { "io.modelcontextprotocol/skills": { "directoryRead": true } }
+                }),
+                agent_instructions(),
+            ),
             Role::Gardener(run) => (json!({ "tools": {} }), self.curator_mode(run)?.0.instructions().to_string()),
         };
+        if matches!(self.role, Role::Agent) {
+            self.log_connection();
+        }
         Ok(json!({
             "protocolVersion": version,
             "capabilities": capabilities,
@@ -324,7 +362,9 @@ impl Server {
             (Role::Agent, "write_page" | "archive_page" | "dismiss_flag") => Ok(tool_result(Err(
                 "everyday agents cannot edit shared Library notes directly; use `flag_knowledge` with a draft in `suggestion`".into(),
             ))),
-            (Role::Agent, _) if is_agent_feed_tool(name) => Ok(tool_result(self.feed_call(name, &args))),
+            (Role::Agent, _) if feed::has_tool(name) => Ok(tool_result(self.feed_call(name, &args))),
+            (Role::Agent, _) if skills::has_tool(name) => Ok(tool_result(self.skills_call(name, &args))),
+            (Role::Agent, _) if health::has_tool(name) => Ok(tool_result(self.health_call(name, &args))),
             (Role::Agent, _) => Err((-32602, format!("unknown tool: {name}; call tools/list to see available tools"))),
         }
     }
@@ -336,31 +376,6 @@ impl Server {
             Err((_, message)) => tool_result(Err(message)),
         }
     }
-}
-
-fn is_agent_feed_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "list_projects"
-            | "get_feed"
-            | "search_updates"
-            | "post_update"
-            | "reply_to_update"
-            | "edit_update"
-            | "update_project"
-            | "delete_item"
-            | "get_recent_activity"
-            | "get_pending_decisions"
-            | "dismiss_attention"
-            | "mark_replies_read"
-            | "set_project_brief"
-            | "pulse"
-            | "list_todos"
-            | "add_todo"
-            | "toggle_todo"
-            | "delete_todo"
-            | "delete_update"
-    )
 }
 
 fn tool_result(outcome: Result<ToolOutput, String>) -> Value {
@@ -378,15 +393,16 @@ fn tool_result(outcome: Result<ToolOutput, String>) -> Value {
 
 fn all_tools() -> Value {
     let mut list = feed::tools();
-    if let Value::Array(items) = &mut list {
-        items.extend(library::tools());
-    }
-    list
+    list.extend(library::tools());
+    list.extend(skills::tools());
+    list.extend(health::tools());
+    Value::Array(list)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feeder_gardener::GardenerStoreExt;
 
     fn temp_dir(name: &str) -> PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -401,6 +417,7 @@ mod tests {
         assert!(ok);
     }
 
+    #[expect(clippy::needless_pass_by_value, reason = "test helper takes JSON literals by value")]
     fn call_rpc(server: &mut Server, id: i64, name: &str, arguments: Value) -> Value {
         server
             .handle(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } }))
@@ -414,6 +431,61 @@ mod tests {
         assert_eq!(feed::base64_encode(b"fo"), "Zm8=");
         assert_eq!(feed::base64_encode(b"foo"), "Zm9v");
         assert_eq!(feed::base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn every_feed_tool_is_advertised_and_dispatched_from_one_registry() {
+        let advertised = feed::tools();
+        assert_eq!(advertised.len(), 8);
+        for tool in &advertised {
+            let name = tool["name"].as_str().expect("advertised tools carry a name");
+            assert!(feed::has_tool(name), "{name} is advertised without a dispatch entry");
+            assert!(tool["inputSchema"].is_object(), "{name} is missing its input schema");
+        }
+        for tool in feed::FEED_TOOLS {
+            assert_eq!(tool.hidden, tool.schema.is_none(), "{} must hide exactly the tools without a schema", tool.name);
+        }
+        assert!(feed::has_tool("delete_update"), "legacy aliases stay callable");
+        assert!(!feed::has_tool("search_library"), "Library tools use their own registry");
+        assert!(!feed::tools().iter().any(|tool| tool["name"] == "delete_update"), "legacy aliases stay unadvertised");
+    }
+
+    #[test]
+    fn pending_decisions_survive_a_later_update() {
+        let store_dir = temp_dir("pending-durable");
+        let work_dir = temp_dir("pending-work");
+        let store = Store::open(&store_dir).unwrap();
+        let project = store.project_named("Alpha", None).unwrap();
+        let decision = store
+            .post(
+                project.id,
+                feeder_core::NewUpdate {
+                    agent: "Codex".into(),
+                    body: "Done: prepared the release.\n\nDecision needed: include EU tax?".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .post(
+                project.id,
+                feeder_core::NewUpdate { agent: "Codex".into(), body: "Done: unrelated follow-up.".into(), ..Default::default() },
+            )
+            .unwrap();
+        let mut server = Server::new(None, work_dir.clone(), Some(store_dir.clone()));
+        let response = call_rpc(&mut server, 1, "get_pending_decisions", json!({ "project": "Alpha" }));
+        let pending = &response["result"]["structuredContent"]["needs_you_updates"];
+        assert_eq!(pending[0]["id"], decision.id);
+        assert!(pending[0]["body"].as_str().unwrap().contains("include EU tax"));
+        let feed = call_rpc(&mut server, 2, "get_feed", json!({ "project": "Alpha" }));
+        assert!(feed["result"]["content"][0]["text"].as_str().unwrap().contains("Needs you"));
+        let pending_resource = server
+            .handle(&json!({ "jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": { "uri": "feeder://pending" } }))
+            .unwrap();
+        let pending_md = pending_resource["result"]["contents"][0]["text"].as_str().unwrap();
+        assert!(pending_md.contains("include EU tax"));
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
     }
 
     #[test]
@@ -435,9 +507,9 @@ mod tests {
 
         let listed = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })).unwrap();
         let tools = listed.pointer("/result/tools").and_then(Value::as_array).unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 17);
         let serialized_len = serde_json::to_string(tools).unwrap().len();
-        assert!(serialized_len <= 9000, "tools/list too large: {serialized_len} bytes");
+        assert!(serialized_len <= 12_000, "tools/list too large: {serialized_len} bytes");
 
         let mut destructive = Vec::new();
         for tool in tools {
@@ -459,7 +531,11 @@ mod tests {
                 }
             }
         }
-        assert_eq!(destructive, ["delete_item"]);
+        assert_eq!(destructive, ["delete_item", "manage_skills"]);
+
+        let update_project = tools.iter().find(|tool| tool["name"] == "update_project").expect("update_project is advertised");
+        assert_eq!(update_project.pointer("/annotations/idempotentHint"), Some(&json!(false)));
+        assert_eq!(update_project.pointer("/annotations/readOnlyHint"), Some(&json!(false)));
 
         let _ = std::fs::remove_dir_all(store_dir);
         let _ = std::fs::remove_dir_all(work_dir);
@@ -867,6 +943,12 @@ mod tests {
                 "search_library",
                 "read_library",
                 "flag_knowledge",
+                "list_skills",
+                "read_skill",
+                "read_skill_file",
+                "skills_status",
+                "manage_skills",
+                "connection_health",
             ]
         );
 
@@ -1401,6 +1483,213 @@ mod tests {
         assert_eq!(wrote.pointer("/result/isError"), Some(&json!(false)));
         assert_eq!(wrote.pointer("/result/structuredContent/page/project"), Some(&Value::Null));
 
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn update_project_transaction_helper_rolls_back_writes() {
+        let store_dir = temp_dir("update-project-tx");
+        let store = Store::open(&store_dir).unwrap();
+        let alpha = store.project_named("Alpha", None).unwrap();
+        let result: feeder_core::Result<()> = store.in_transaction(|s| {
+            s.set_pulse(alpha.id, "codex", None, "Running", 60_000)?;
+            Err(feeder_core::Error::Invalid("rollback".into()))
+        });
+        assert!(result.is_err());
+        let summary = store.projects().unwrap().into_iter().find(|s| s.project.id == alpha.id).unwrap();
+        assert!(summary.active_pulse.is_none(), "the pulse write rolled back with the transaction");
+        drop(store);
+        let _ = std::fs::remove_dir_all(store_dir);
+    }
+
+    #[test]
+    fn update_project_batch_commits_every_effect() {
+        let store_dir = temp_dir("update-project-batch");
+        let work_dir = temp_dir("update-project-batch-work");
+        let store = Store::open(&store_dir).unwrap();
+        let alpha = store.project_named("Alpha", None).unwrap();
+        let existing_todo = store.add_todo(alpha.id, "Ship release").unwrap();
+        drop(store);
+
+        let mut server = Server::new(Some("codex".into()), work_dir.clone(), Some(store_dir.clone()));
+        let posted = call_rpc(&mut server, 1, "post_update", json!({ "project": "Alpha", "summary": "Done: built it" }));
+        let update_id = posted.pointer("/result/structuredContent/update/id").and_then(Value::as_i64).unwrap();
+        let store = Store::open(&store_dir).unwrap();
+        let reply = store.add_reply(update_id, "You", true, "Looks good from here.").unwrap();
+        drop(store);
+
+        let updated = call_rpc(
+            &mut server,
+            2,
+            "update_project",
+            json!({
+                "project": "Alpha",
+                "pulse": { "status": "Running tests", "ttl_seconds": 120 },
+                "brief": "Goal: ship",
+                "mark_reply_ids": [reply.id],
+                "add_todos": ["Write docs"],
+                "complete_todos": [existing_todo.id]
+            }),
+        );
+        assert_eq!(updated.pointer("/result/isError"), Some(&json!(false)), "{updated}");
+        assert_eq!(updated.pointer("/result/structuredContent/project/name"), Some(&json!("Alpha")));
+        assert_eq!(updated.pointer("/result/structuredContent/project/brief"), Some(&json!("Goal: ship")));
+        assert_eq!(updated.pointer("/result/structuredContent/pulse/status"), Some(&json!("Running tests")));
+        assert_eq!(updated.pointer("/result/structuredContent/completed_todos/0"), Some(&json!(existing_todo.id)));
+        assert_eq!(updated.pointer("/result/structuredContent/marked_reply_ids/0"), Some(&json!(reply.id)));
+        assert_eq!(updated.pointer("/result/structuredContent/added_todos/0/title"), Some(&json!("Write docs")));
+
+        let store = Store::open(&store_dir).unwrap();
+        assert_eq!(store.project(alpha.id).unwrap().unwrap().brief.as_deref(), Some("Goal: ship"));
+        assert!(store.reply(reply.id).unwrap().unwrap().read_at.is_some());
+        assert!(store.todo(existing_todo.id).unwrap().unwrap().done);
+        assert!(store.todos(alpha.id).unwrap().iter().any(|t| t.title == "Write docs" && !t.done));
+        let summary = store.projects().unwrap().into_iter().find(|s| s.project.id == alpha.id).unwrap();
+        assert_eq!(summary.active_pulse.unwrap().status, "Running tests");
+        drop(store);
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn update_project_rejects_ids_from_another_project() {
+        let store_dir = temp_dir("update-project-cross");
+        let work_dir = temp_dir("update-project-cross-work");
+        let store = Store::open(&store_dir).unwrap();
+        let alpha = store.project_named("Alpha", None).unwrap();
+        let beta = store.project_named("Beta", None).unwrap();
+        let beta_update = store
+            .post(
+                beta.id,
+                feeder_core::NewUpdate {
+                    agent: "codex".into(),
+                    body: "Done: Beta work".into(),
+                    screenshot: None,
+                    screenshots: vec![],
+                    branch: None,
+                    diff_stat: None,
+                    commit_sha: None,
+                },
+            )
+            .unwrap();
+        let beta_reply = store.add_reply(beta_update.id, "You", true, "Beta question").unwrap();
+        let beta_todo = store.add_todo(beta.id, "Beta task").unwrap();
+        drop(store);
+
+        let mut server = Server::new(Some("codex".into()), work_dir.clone(), Some(store_dir.clone()));
+        for (index, field, value) in [
+            (1, "dismiss_update_id", json!(beta_update.id)),
+            (2, "complete_todos", json!([beta_todo.id])),
+            (3, "mark_reply_ids", json!([beta_reply.id])),
+        ] {
+            let mut arguments = json!({ "project": "Alpha", "brief": "Alpha brief" });
+            arguments[field] = value;
+            let refused = call_rpc(&mut server, index, "update_project", arguments);
+            assert_eq!(refused.pointer("/result/isError"), Some(&json!(true)), "{field} must reject Beta ids");
+            let message = refused.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+            assert!(message.contains("belongs to another project"), "{field}: {message}");
+        }
+
+        let store = Store::open(&store_dir).unwrap();
+        assert!(store.project(alpha.id).unwrap().unwrap().brief.is_none(), "a rejected batch writes nothing");
+        assert_eq!(store.update(beta_update.id).unwrap().unwrap().attention_dismissed_at, None);
+        assert!(!store.todo(beta_todo.id).unwrap().unwrap().done);
+        assert!(store.reply(beta_reply.id).unwrap().unwrap().read_at.is_none());
+        drop(store);
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn update_project_infers_one_project_from_referenced_ids() {
+        let store_dir = temp_dir("update-project-infer");
+        let work_dir = temp_dir("update-project-infer-work");
+        let store = Store::open(&store_dir).unwrap();
+        let beta = store.project_named("Beta", None).unwrap();
+        let beta_update = store
+            .post(
+                beta.id,
+                feeder_core::NewUpdate {
+                    agent: "codex".into(),
+                    body: "Done: Beta work".into(),
+                    screenshot: None,
+                    screenshots: vec![],
+                    branch: None,
+                    diff_stat: None,
+                    commit_sha: None,
+                },
+            )
+            .unwrap();
+        let beta_reply = store.add_reply(beta_update.id, "You", true, "Needs an ack").unwrap();
+        let projects_before = store.projects().unwrap().len();
+        drop(store);
+
+        let mut server = Server::new(Some("codex".into()), work_dir.clone(), Some(store_dir.clone()));
+        let inferred =
+            call_rpc(&mut server, 1, "update_project", json!({ "mark_reply_ids": [beta_reply.id], "brief": "Goal: keep scope" }));
+        assert_eq!(inferred.pointer("/result/isError"), Some(&json!(false)), "{inferred}");
+        assert_eq!(inferred.pointer("/result/structuredContent/project/name"), Some(&json!("Beta")));
+
+        let store = Store::open(&store_dir).unwrap();
+        assert!(store.reply(beta_reply.id).unwrap().unwrap().read_at.is_some());
+        assert_eq!(store.project(beta.id).unwrap().unwrap().brief.as_deref(), Some("Goal: keep scope"));
+        assert_eq!(store.projects().unwrap().len(), projects_before, "inference reuses the project instead of creating one");
+        drop(store);
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn update_project_rejects_missing_ids_before_writing() {
+        let store_dir = temp_dir("update-project-missing");
+        let work_dir = temp_dir("update-project-missing-work");
+        let store = Store::open(&store_dir).unwrap();
+        let alpha = store.project_named("Alpha", None).unwrap();
+        drop(store);
+
+        let mut server = Server::new(Some("codex".into()), work_dir.clone(), Some(store_dir.clone()));
+        let missing_reply = call_rpc(
+            &mut server,
+            1,
+            "update_project",
+            json!({
+                "project": "Alpha",
+                "brief": "Should not stick",
+                "pulse": { "status": "Should not run" },
+                "mark_reply_ids": [999_999]
+            }),
+        );
+        assert_eq!(missing_reply.pointer("/result/isError"), Some(&json!(true)));
+        let message = missing_reply.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(message.contains("no reply 999999"), "{message}");
+
+        let missing_todo = call_rpc(
+            &mut server,
+            2,
+            "update_project",
+            json!({ "project": "Alpha", "brief": "Should not stick", "complete_todos": [999_999] }),
+        );
+        assert_eq!(missing_todo.pointer("/result/isError"), Some(&json!(true)));
+        let message = missing_todo.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(message.contains("no to-do 999999"), "{message}");
+
+        let missing_update = call_rpc(
+            &mut server,
+            3,
+            "update_project",
+            json!({ "project": "Alpha", "brief": "Should not stick", "dismiss_update_id": 999_999 }),
+        );
+        assert_eq!(missing_update.pointer("/result/isError"), Some(&json!(true)));
+        let message = missing_update.pointer("/result/content/0/text").and_then(Value::as_str).unwrap();
+        assert!(message.contains("no update 999999"), "{message}");
+
+        let store = Store::open(&store_dir).unwrap();
+        assert!(store.project(alpha.id).unwrap().unwrap().brief.is_none());
+        let summary = store.projects().unwrap().into_iter().find(|s| s.project.id == alpha.id).unwrap();
+        assert!(summary.active_pulse.is_none());
+        assert!(store.todos(alpha.id).unwrap().is_empty());
+        drop(store);
         let _ = std::fs::remove_dir_all(store_dir);
         let _ = std::fs::remove_dir_all(work_dir);
     }

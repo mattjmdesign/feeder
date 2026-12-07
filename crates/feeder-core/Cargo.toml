@@ -11,6 +11,8 @@ serde_json = { workspace = true, features = ["preserve_order"] }
 fastrand.workspace = true
 dirs.workspace = true
 libc = "0.2"
+sha2.workspace = true
+serde_yaml_ng.workspace = true
 
 [lints]
 workspace = true

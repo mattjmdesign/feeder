@@ -1,12 +1,12 @@
-use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-use feeder_core::gardener::{
-    Backend, ChatOpening, ChatSummary, Event, OPENING, RunConfig, RunStatus, Scope, Session, SessionEnv, SessionMode, StoredEvent, ToolCall,
-};
+use feeder_core::gardener::OPENING;
 use feeder_core::{Change, ChangeAction, Flag, ProposalStatus, ago};
-use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, Waker, col, el, icon, row, text};
+use feeder_gardener::{
+    Backend, ChatOpening, ChatSummary, Event, GardenerStoreExt, RunStatus, Scope, Session, SessionEnv, SessionMode, StoredEvent, ToolCall,
+};
+use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, row, text};
 use rune_kit::diff::{FileDiff, LineKind};
 use rune_kit::search::Fold;
 use rune_kit::shell::{Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle};
@@ -16,7 +16,7 @@ use rune_kit::{
 };
 
 use crate::State;
-use crate::chrome;
+use crate::curator_chat::{Chat, Item, LastLaunch, Phase, SEND_ICON, ToolResult, apply, current_run, drop_session_bg, show_saved};
 use crate::style::{self, Palette};
 use crate::watch::NotebookOp;
 
@@ -24,200 +24,6 @@ const TOOL_OUTPUT_LINES: usize = 24;
 const FOLD_AFTER: usize = 2;
 const CHAT_MAX_W: f32 = 640.0;
 const USER_BUBBLE_MAX_W: f32 = 480.0;
-
-type SavedChat = (i64, Vec<StoredEvent>);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Phase {
-    #[default]
-    Idle,
-    Working,
-    Ready,
-    Ended,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum Item {
-    You(String),
-    Thinking { text: String, open: bool },
-    Reply(String),
-    Tool { call: ToolCall, result: Option<ToolResult>, open: bool },
-    SignIn(Backend),
-    Failed(String),
-    Ended,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ToolResult {
-    pub output: String,
-    pub failed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-enum LastLaunch {
-    Message(String),
-    Job { title: &'static str, prompt: String },
-}
-
-pub struct Chat {
-    pub items: Vec<Item>,
-    pub input: TextEdit,
-    pub phase: Phase,
-    pub backend: Option<Backend>,
-    run_config: RunConfig,
-    pub scope: Scope,
-    pub mode: SessionMode,
-    pub viewing: Option<i64>,
-    pub loading_saved: bool,
-    pub delete_confirm: bool,
-    last_launch: Option<LastLaunch>,
-    saved: Arc<Mutex<Option<SavedChat>>>,
-    pub expanded: Vec<usize>,
-    pub expanded_diffs: HashSet<String>,
-    pub in_flight_proposals: HashSet<i64>,
-    pub in_flight_changes: HashSet<i64>,
-    session: Arc<Mutex<Option<Session>>>,
-    last_run: Arc<Mutex<Option<i64>>>,
-    inbox: Arc<Mutex<Vec<Event>>>,
-    stop_requested: Arc<AtomicBool>,
-}
-
-impl Default for Chat {
-    fn default() -> Self {
-        Self {
-            items: Vec::new(),
-            input: TextEdit::default(),
-            phase: Phase::default(),
-            backend: None,
-            run_config: RunConfig::default(),
-            scope: Scope::Notebook,
-            mode: SessionMode::Review,
-            viewing: None,
-            loading_saved: false,
-            delete_confirm: false,
-            last_launch: None,
-            saved: Arc::new(Mutex::new(None)),
-            expanded: Vec::new(),
-            expanded_diffs: HashSet::new(),
-            in_flight_proposals: HashSet::new(),
-            in_flight_changes: HashSet::new(),
-            session: Arc::new(Mutex::new(None)),
-            last_run: Arc::new(Mutex::new(None)),
-            inbox: Arc::new(Mutex::new(Vec::new())),
-            stop_requested: Arc::new(AtomicBool::new(false)),
-        }
-    }
-}
-
-fn drop_session_bg(session: Arc<Mutex<Option<Session>>>) {
-    std::thread::spawn(move || drop(session.lock().unwrap_or_else(|e| e.into_inner()).take()));
-}
-
-impl Chat {
-    fn draft(&self) -> Option<(SessionMode, &str)> {
-        let text = self.input.text.trim();
-        (!text.is_empty()).then_some((SessionMode::Review, text))
-    }
-
-    fn can_reuse_session(&self, backend: Backend, run_config: &RunConfig) -> bool {
-        self.phase == Phase::Ready && self.backend == Some(backend) && self.run_config == *run_config
-    }
-
-    pub fn drain(&mut self) -> bool {
-        let saved = self.saved.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let reopened = saved.is_some();
-        if let Some((run_id, stored)) = saved
-            && self.viewing == Some(run_id)
-        {
-            self.loading_saved = false;
-            show_saved(self, stored);
-        }
-        let events: Vec<Event> = std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()));
-        let changed = reopened || !events.is_empty();
-        for event in events {
-            let ended = matches!(event, Event::Ended);
-            apply(&mut self.items, &mut self.phase, self.backend, event);
-            if ended {
-                drop_session_bg(Arc::clone(&self.session));
-            }
-        }
-        changed
-    }
-
-    fn session_send(&self, message: String, wake: Option<Waker>) {
-        let session = Arc::clone(&self.session);
-        let inbox = Arc::clone(&self.inbox);
-        std::thread::spawn(move || {
-            let sent = session.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|s| s.send(&message));
-            let err = match sent {
-                Some(Ok(())) => None,
-                Some(Err(e)) => Some(e.to_string()),
-                None => Some("This Curator session has ended. Send your message again to continue.".into()),
-            };
-            if let Some(why) = err {
-                let mut pending = inbox.lock().unwrap_or_else(|e| e.into_inner());
-                pending.push(Event::Failed(why));
-                pending.push(Event::Ended);
-                drop(pending);
-                if let Some(wake) = wake {
-                    wake();
-                }
-            }
-        });
-    }
-}
-
-fn show_saved(chat: &mut Chat, stored: Vec<StoredEvent>) {
-    chat.items.clear();
-    chat.expanded.clear();
-    chat.phase = Phase::Working;
-    for entry in stored {
-        match entry {
-            StoredEvent::You(text) => chat.items.push(Item::You(text)),
-            StoredEvent::Event(Event::Ended) => {}
-            StoredEvent::Event(event) => apply(&mut chat.items, &mut chat.phase, chat.backend, event),
-        }
-    }
-    chat.phase = Phase::Ended;
-}
-
-pub fn apply(items: &mut Vec<Item>, phase: &mut Phase, backend: Option<Backend>, event: Event) {
-    match event {
-        Event::Started => *phase = Phase::Working,
-        Event::Thinking(piece) => match items.last_mut() {
-            Some(Item::Thinking { text, .. }) => text.push_str(&piece),
-            _ => items.push(Item::Thinking { text: piece, open: false }),
-        },
-        Event::Text(piece) => match items.last_mut() {
-            Some(Item::Reply(text)) => text.push_str(&piece),
-            _ if piece.trim().is_empty() => {}
-            _ => items.push(Item::Reply(piece)),
-        },
-        Event::ToolStarted(call) => items.push(Item::Tool { call, result: None, open: false }),
-        Event::ToolFinished { id, output, failed } => {
-            let pending = items.iter_mut().rev().find_map(|item| match item {
-                Item::Tool { call, result, .. } if call.id == id && result.is_none() => Some(result),
-                _ => None,
-            });
-            if let Some(result) = pending {
-                *result = Some(ToolResult { output, failed });
-            }
-        }
-        Event::TurnFinished => *phase = Phase::Ready,
-        Event::NeedsSignIn => {
-            if let Some(b) = backend {
-                items.push(Item::SignIn(b));
-            }
-        }
-        Event::Failed(why) => items.push(Item::Failed(why)),
-        Event::Ended => {
-            *phase = Phase::Ended;
-            if !matches!(items.last(), Some(Item::SignIn(_) | Item::Failed(_))) {
-                items.push(Item::Ended);
-            }
-        }
-    }
-}
 
 impl State {
     fn gardener_send_op(&self, op: NotebookOp) {
@@ -233,7 +39,7 @@ impl State {
         if chat.phase == Phase::Working {
             return;
         }
-        let Some(backend) = selected_backend(self) else { return };
+        let Some(backend) = crate::curator_settings::selected(self) else { return };
         if chat.can_reuse_session(backend, &self.curator.prefs.run(backend)) {
             let wake = self.wake.clone();
             let chat = &mut self.notebook.chat;
@@ -305,7 +111,12 @@ impl State {
         chat.phase = Phase::Ended;
         let (run_id, saved, wake) = (summary.run_id, Arc::clone(&chat.saved), self.wake.clone());
         std::thread::spawn(move || {
-            let stored = feeder_core::Store::open_default().and_then(|s| s.curator_chat_events(run_id)).unwrap_or_default();
+            let stored = feeder_core::Store::open_default()
+                .and_then(|s| {
+                    feeder_gardener::migrate(&s)?;
+                    s.curator_chat_events(run_id)
+                })
+                .map_err(|e| e.to_string());
             *saved.lock().unwrap_or_else(|e| e.into_inner()) = Some((run_id, stored));
             if let Some(wake) = wake {
                 wake();
@@ -324,9 +135,9 @@ impl State {
     pub fn ask_curator(&mut self, question: String) {
         self.notebook.query = TextEdit::new("");
         self.notebook.apply_tree_filter();
-        self.open = None;
+        self.nav.open = None;
         self.dismiss_menus();
-        self.tab = crate::Tab::Curator;
+        self.nav.tab = crate::Tab::Curator;
         if self.notebook.chat.phase == Phase::Working {
             return;
         }
@@ -353,7 +164,7 @@ impl State {
     }
 
     fn gardener_launch(&mut self, scope: Scope, mode: SessionMode, message: String, job: Option<&'static str>, from: Option<i64>) {
-        let Some(backend) = selected_backend(self) else { return };
+        let Some(backend) = crate::curator_settings::selected(self) else { return };
         let Some(wake) = self.wake.clone() else { return };
         let mut env = SessionEnv::detect();
         env.run = self.curator.prefs.run(backend);
@@ -448,7 +259,7 @@ impl State {
     }
 
     pub fn open_curator(&mut self, tx: &mut Tx) {
-        let already_here = self.open.is_none() && self.tab == crate::Tab::Curator;
+        let already_here = self.nav.open.is_none() && self.nav.tab == crate::Tab::Curator;
         self.select_tab(crate::Tab::Curator, tx);
         if already_here && self.notebook.chat.viewing.is_some() && self.notebook.chat.phase != Phase::Working {
             self.gardener_close();
@@ -498,7 +309,7 @@ fn intro(s: &State, p: &Palette, k: &Kit) -> El {
         ORB * 0.35,
         [(0.0, rune::oklch(0.0, 0.0, 0.0).alpha(if p.dark { 0.55 } else { 0.18 })), (1.0, rune::oklch(0.0, 0.0, 0.0).alpha(0.0))],
     );
-    let orb_wrap = col().items_center().gap(10.0).child(crate::orb::orb(&chrome::CURATOR_ORB, ORB)).child(shadow);
+    let orb_wrap = col().items_center().gap(10.0).child(crate::orb::orb(&crate::widgets::CURATOR_ORB, ORB)).child(shadow);
     let backends = &s.notebook.gardener.backends;
     let scanning = s.curator_sign_in.is_scanning();
     let rescan_btn = |variant: ButtonVariant| {
@@ -543,7 +354,7 @@ fn intro(s: &State, p: &Palette, k: &Kit) -> El {
             .child(actions);
     }
 
-    if selected_backend(s).is_none() {
+    if crate::curator_settings::selected(s).is_none() {
         let names: Vec<&str> = backends.iter().map(|b| b.label()).collect();
         let actions = row()
             .gap(8.0)
@@ -629,16 +440,12 @@ fn intro(s: &State, p: &Palette, k: &Kit) -> El {
             Button::new("Connect Your Tools")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .on_press_tx(chrome::open_agent_setup)
+                .on_press_tx(crate::widgets::open_agent_setup)
                 .build(k)
                 .key("gardener-connect-tools"),
         );
     }
     root
-}
-
-pub fn selected_backend(s: &State) -> Option<Backend> {
-    crate::curator_settings::selected(s)
 }
 
 fn working_status(chat: &Chat) -> String {
@@ -780,7 +587,7 @@ fn status_line(s: &State, p: &Palette) -> Option<El> {
 
 pub fn composer(s: &State, p: &Palette, k: &Kit, max_w: f32, layer: &mut Vec<El>) -> El {
     let chat = &s.notebook.chat;
-    let backend = selected_backend(s);
+    let backend = crate::curator_settings::selected(s);
     let placeholder = match chat.phase {
         Phase::Working => "Working…",
         Phase::Ready | Phase::Ended => "Ask a follow-up…",
@@ -864,12 +671,6 @@ pub fn composer(s: &State, p: &Palette, k: &Kit, max_w: f32, layer: &mut Vec<El>
 const COMPOSER_RADIUS: f32 = 12.0;
 const COMPOSER_PICKER_LABEL_MIN_W: f32 = 400.0;
 
-pub(crate) static SEND_ICON: Icon = Icon {
-    name: "curator-send",
-    view: 16.0,
-    body: r#"<path d="M8 12.75V3.5M3.75 7.5L8 3.25L12.25 7.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
-};
-
 static STOP_ICON: Icon =
     Icon { name: "curator-stop", view: 16.0, body: r#"<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor"/>"# };
 
@@ -944,6 +745,13 @@ fn item_view(s: &State, i: usize, p: &Palette, k: &Kit) -> El {
     match &chat.items[i] {
         Item::You(message) => user_prompt(message, p),
         Item::Thinking { text: thought, open } => thinking(i, thought, *open, p, k),
+        Item::Notice(note) => row()
+            .key(format!("gardener-notice-{i}"))
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(text("Note ·").font(style::LABEL).color(p.text_3))
+            .child(text(note.clone()).font(style::META).color(p.text_2).wrap()),
         Item::Reply(reply) => crate::notebook::render_article_markdown(reply, None, p, k).key(format!("gardener-reply-{i}")),
         Item::Tool { call, result: Some(r), .. } if is_edit(&call.name) && !r.failed => edit_card(s, i, call, r, p, k),
         Item::Tool { call, result, open } => tool_step(s, i, call, result.as_ref(), *open, p, k),
@@ -1089,15 +897,19 @@ fn edited_page(output: &str) -> Option<i64> {
     number_after(output, &["\"page\":{\"id\":", "\"page_id\":", "page #"])
 }
 
+fn shows_edit_diff(action: ChangeAction, before: Option<&str>) -> bool {
+    action != ChangeAction::Revised || before.is_some()
+}
+
 fn edit_card(s: &State, i: usize, call: &ToolCall, result: &ToolResult, p: &Palette, k: &Kit) -> El {
     if let Some(pid) = proposal_id(&result.output) {
         return proposal_card(s, i, pid, call, result, p, k);
     }
     let page = edited_page(&result.output).or_else(|| call.int_arg("id"));
-    let (verb, fallback) = match call.name.as_str() {
-        "archive_page" => ("Archived", String::new()),
-        _ if call.int_arg("id").is_some() => ("Updated", call.text_arg("title").unwrap_or("").to_string()),
-        _ => ("New note", call.text_arg("title").unwrap_or("").to_string()),
+    let (action, verb, fallback) = match call.name.as_str() {
+        "archive_page" => (ChangeAction::Archived, "Archived", String::new()),
+        _ if call.int_arg("id").is_some() => (ChangeAction::Revised, "Updated", call.text_arg("title").unwrap_or("").to_string()),
+        _ => (ChangeAction::Created, "New note", call.text_arg("title").unwrap_or("").to_string()),
     };
     let found = page.and_then(|id| s.notebook.page(id));
     let title = found.map_or(fallback, |pg| pg.title.clone());
@@ -1120,7 +932,7 @@ fn edit_card(s: &State, i: usize, call: &ToolCall, result: &ToolResult, p: &Pale
     };
     let before = change.and_then(|c| c.before.as_ref()).map(|b| b.body.as_str());
     match found.filter(|pg| !pg.is_archived()) {
-        Some(pg) if verb != "Updated" || before.is_some() => {
+        Some(pg) if shows_edit_diff(action, before) => {
             if let Some(diff) = diff_preview(s, &format!("edit:{i}"), before.unwrap_or(""), &pg.body, p, k) {
                 card = card.child(diff);
             }
@@ -1398,15 +1210,6 @@ fn disclosed(body: El) -> El {
     col().w_full().pl(18.0).pb(4.0).child(body)
 }
 
-pub fn is_busy(s: &State) -> bool {
-    let chat = &s.notebook.chat;
-    chat.phase == Phase::Working || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
-}
-
-fn current_run(chat: &Chat) -> Option<i64> {
-    chat.viewing.or_else(|| chat.last_run.lock().ok().and_then(|g| *g))
-}
-
 fn bucket(started_at: i64, now: i64) -> &'static str {
     match feeder_core::day_key(now) - feeder_core::day_key(started_at) {
         ..=0 => "Today",
@@ -1439,7 +1242,10 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
         col().w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child(scroll_area).child(composer(s, p, k, max_w, layer))
     };
     let main_area = col().key("curator-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(main_inner);
-    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(chrome::tabs(s, k)).trailing(chrome::curator_button(s, p));
+    let toolbar = Toolbar::new()
+        .leading(toolbar_breadcrumb(s, p, k))
+        .trailing(crate::widgets::tabs(s, k))
+        .trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
         .sidebar(&s.curator_pane, |s: &mut State| &mut s.curator_pane, sidebar_view(s, p, k))
@@ -1479,21 +1285,21 @@ fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
 }
 
 fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
-    let mut search_input = TextInput::new(&s.curator_search)
+    let mut search_input = TextInput::new(&s.search.curator)
         .placeholder("Search chats")
         .label("Search Curator chats")
         .leading_icon(k.glyph.search)
         .width(None)
-        .on_edit(|s: &mut State| &mut s.curator_search)
-        .on_action(|s: &mut State, _| s.curator_search = TextEdit::new(""))
+        .on_edit(|s: &mut State| &mut s.search.curator)
+        .on_action(|s: &mut State, _| s.search.curator = TextEdit::new(""))
         .on_key(|s: &mut State, e: &KeyEvent, _| {
-            if matches!(e.key, Key::Escape) && !s.curator_search.text.is_empty() {
-                s.curator_search = TextEdit::new("");
+            if matches!(e.key, Key::Escape) && !s.search.curator.text.is_empty() {
+                s.search.curator = TextEdit::new("");
                 return true;
             }
             false
         });
-    if !s.curator_search.text.is_empty() {
+    if !s.search.curator.text.is_empty() {
         search_input = search_input.clear_button();
     }
     let search = search_input.build(k).key("curator-search");
@@ -1513,7 +1319,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .pb(crate::notebook::SETTINGS_CORNER_H)
+        .pb(crate::widgets::SETTINGS_CORNER_H)
         .instant_changes()
         .child(header)
         .child(col().w_full().grow(1.0).min_h(0.0).child(thread_list(s, p, k)))
@@ -1522,7 +1328,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
 pub fn thread_list(s: &State, p: &Palette, k: &Kit) -> El {
     let scope = s.notebook.chat.scope;
     let selected = current_run(&s.notebook.chat);
-    let query = s.curator_search.text.trim();
+    let query = s.search.curator.text.trim();
     let fold = Fold::default();
     let mut sidebar = Sidebar::new().label("Curator chats");
     let mut section: Option<(&str, Vec<El>)> = None;
@@ -1592,6 +1398,8 @@ pub fn replay(chat: &mut Chat, backend: Backend, events: Vec<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use feeder_gardener::RunConfig;
+    use rune::Waker;
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall { id: id.into(), name: name.into(), input: Default::default() }
@@ -1632,6 +1440,22 @@ mod tests {
     }
 
     #[test]
+    fn revised_cards_show_a_diff_only_when_the_before_body_is_known() {
+        assert!(shows_edit_diff(ChangeAction::Created, None));
+        assert!(shows_edit_diff(ChangeAction::Archived, None));
+        assert!(!shows_edit_diff(ChangeAction::Revised, None));
+        assert!(shows_edit_diff(ChangeAction::Revised, Some("old body")));
+    }
+
+    #[test]
+    fn a_notice_stays_in_the_transcript_without_changing_the_phase() {
+        let (mut items, mut phase) = (vec![], Phase::Working);
+        apply(&mut items, &mut phase, Some(Backend::Codex), Event::Notice("Using the provider default.".into()));
+        assert_eq!(phase, Phase::Working);
+        assert_eq!(items, [Item::Notice("Using the provider default.".into())]);
+    }
+
+    #[test]
     fn saved_chats_reopen_finished_and_ready_to_continue() {
         let mut chat = Chat { viewing: Some(7), ..Chat::default() };
         let stored = vec![
@@ -1648,6 +1472,16 @@ mod tests {
             [Item::You("How do we sign the appcast?".into()), Item::Reply("Nothing in the Notebook says.".into())],
             "no Run ended notice on a saved chat"
         );
+    }
+
+    #[test]
+    fn a_saved_chat_that_fails_to_load_shows_the_error() {
+        let mut chat = Chat { viewing: Some(7), loading_saved: true, ..Chat::default() };
+        *chat.saved.lock().unwrap() = Some((7, Err("database is locked".into())));
+        assert!(chat.drain());
+        assert_eq!(chat.phase, Phase::Ended);
+        assert!(!chat.loading_saved);
+        assert!(matches!(chat.items.as_slice(), [Item::Failed(message)] if message.contains("database is locked")));
     }
 
     #[test]

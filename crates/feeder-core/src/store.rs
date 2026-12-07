@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -6,7 +7,7 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use crate::{DetectedProject, Error, Orb, Result, now_ms, parse_attention, slugify, validate_body};
+use crate::{DetectedProject, Error, Orb, Result, now_ms, parse_attention, reject_control_chars, slugify, validate_body};
 
 const MAX_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_VIDEO_BYTES: u64 = 50 * 1024 * 1024;
@@ -210,6 +211,12 @@ pub struct TodoItem {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct PendingAttention {
+    pub update_id: i64,
+    pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ProjectSummary {
     pub project: Project,
     pub updates: i64,
@@ -218,6 +225,7 @@ pub struct ProjectSummary {
     pub last_agent: Option<String>,
     pub last_via: Option<String>,
     pub last_body: Option<String>,
+    pub pending: Option<PendingAttention>,
     pub needs_you: bool,
     pub unread_replies: i64,
     pub open_todos: i64,
@@ -262,6 +270,14 @@ impl FeedUpdate {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NotebookStamp {
+    pub pages: i64,
+    pub updated_at: i64,
+    pub helped: i64,
+    pub archived: i64,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct NewUpdate {
     pub agent: String,
@@ -281,9 +297,10 @@ const UPDATE_U_COLS: &str = "u.id, u.project_id, u.agent, u.body, u.screenshot, 
 pub struct Store {
     pub(crate) conn: Connection,
     pub(crate) dir: PathBuf,
+    curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 4;
 
 impl Store {
     pub fn open_default() -> Result<Store> {
@@ -311,27 +328,39 @@ impl Store {
                 migrate_core(&tx, dir)?;
                 crate::notebook::migrate(&tx)?;
                 crate::knowledge::migrate(&tx)?;
-                crate::gardener::migrate(&tx)?;
+                crate::skills::migrate(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
         }
-        Ok(Store { conn, dir: dir.to_path_buf() })
+        Ok(Store { conn, dir: dir.to_path_buf(), curator_ready: Cell::new(false) })
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn curator_ready(&self) -> bool {
+        self.curator_ready.get()
+    }
+
+    pub fn mark_curator_ready(&self) {
+        self.curator_ready.set(true);
+    }
+
     pub fn data_version(&self) -> Result<i64> {
         Ok(self.conn.query_row("PRAGMA data_version", [], |r| r.get(0))?)
     }
 
-    pub fn notebook_stamp(&self) -> Result<(i64, i64, i64, i64)> {
+    pub fn notebook_stamp(&self) -> Result<NotebookStamp> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*), COALESCE(MAX(updated_at), 0), COALESCE(SUM(helped), 0), COALESCE(SUM(standing = 'archived'), 0) FROM notebook_pages",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok(NotebookStamp { pages: r.get(0)?, updated_at: r.get(1)?, helped: r.get(2)?, archived: r.get(3)? }),
         )?)
     }
 
@@ -344,13 +373,26 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT p.id, p.slug, p.name, p.path, p.orb, p.created_at, p.archived, p.seen_at, p.pinned, p.brief,
                     (SELECT COUNT(*) FROM updates u WHERE u.project_id = p.id),
-                    l.id, l.created_at, l.agent, l.body, l.attention_dismissed_at,
-                    CASE WHEN l.id IS NOT NULL AND EXISTS(
-                        SELECT 1 FROM replies r WHERE r.update_id = l.id AND r.from_human = 1
-                    ) THEN 1 ELSE 0 END,
+                    l.id, l.created_at, l.agent, l.body,
                     (SELECT COUNT(*) FROM replies r WHERE r.project_id = p.id AND r.from_human = 1 AND r.read_at IS NULL),
                     (SELECT COUNT(*) FROM todos t WHERE t.project_id = p.id AND t.done = 0),
-                    l.via
+                    l.via,
+                    (
+                        SELECT u.id FROM updates u
+                        WHERE u.project_id = p.id
+                          AND u.attention = 1
+                          AND u.attention_dismissed_at IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
+                        ORDER BY u.created_at DESC, u.id DESC LIMIT 1
+                    ),
+                    (
+                        SELECT u.body FROM updates u
+                        WHERE u.project_id = p.id
+                          AND u.attention = 1
+                          AND u.attention_dismissed_at IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
+                        ORDER BY u.created_at DESC, u.id DESC LIMIT 1
+                    )
              FROM projects p
              LEFT JOIN updates l ON l.id = (
                 SELECT id FROM updates WHERE project_id = p.id ORDER BY created_at DESC, id DESC LIMIT 1)
@@ -363,15 +405,13 @@ impl Store {
             let last_at: Option<i64> = r.get(12)?;
             let last_agent: Option<String> = r.get(13)?;
             let last_body: Option<String> = r.get(14)?;
-            let last_dismissed_at: Option<i64> = r.get(15)?;
-            let last_answered: i64 = r.get(16)?;
-            let unread_replies: i64 = r.get(17)?;
-            let open_todos: i64 = r.get(18)?;
-            let last_via: Option<String> = r.get(19)?;
-            let needs_you = !project.archived
-                && last_answered == 0
-                && last_dismissed_at.is_none()
-                && last_body.as_deref().is_some_and(|b| parse_attention(b).is_some());
+            let unread_replies: i64 = r.get(15)?;
+            let open_todos: i64 = r.get(16)?;
+            let last_via: Option<String> = r.get(17)?;
+            let pending_update_id: Option<i64> = r.get(18)?;
+            let pending_body: Option<String> = r.get(19)?;
+            let pending = pending_update_id.zip(pending_body).map(|(update_id, body)| PendingAttention { update_id, body });
+            let needs_you = !project.archived && pending.is_some();
             let active_pulse = pulse_map.remove(&project.id);
             Ok(ProjectSummary {
                 project,
@@ -381,6 +421,7 @@ impl Store {
                 last_agent,
                 last_via,
                 last_body,
+                pending,
                 needs_you,
                 unread_replies,
                 open_todos,
@@ -533,6 +574,7 @@ impl Store {
                 return Err(Error::Invalid(format!("brief is {chars} characters; keep it to {MAX_BRIEF_CHARS} or fewer")));
             }
             reject_secret(b)?;
+            reject_control_chars("brief", b)?;
         }
         let changed = self.conn.execute("UPDATE projects SET brief = ?1 WHERE id = ?2", params![cleaned, id])?;
         if changed == 0 {
@@ -598,17 +640,26 @@ impl Store {
         Ok(())
     }
 
-    pub fn dismiss_project_attention(&self, project_id: i64) -> Result<bool> {
-        let latest_id: Option<i64> = self
+    pub fn pending_attention(&self, project_id: i64) -> Result<Option<PendingAttention>> {
+        let row: Option<(i64, String)> = self
             .conn
-            .query_row("SELECT id FROM updates WHERE project_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1", params![project_id], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT u.id, u.body FROM updates u
+                 WHERE u.project_id = ?1
+                   AND u.attention = 1
+                   AND u.attention_dismissed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
+                 ORDER BY u.created_at DESC, u.id DESC LIMIT 1",
+                [project_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
             .optional()?;
-        let Some(id) = latest_id else {
-            return Ok(false);
-        };
-        self.dismiss_attention(id)?;
+        Ok(row.map(|(update_id, body)| PendingAttention { update_id, body }))
+    }
+
+    pub fn dismiss_project_attention(&self, project_id: i64) -> Result<bool> {
+        let Some(pending) = self.pending_attention(project_id)? else { return Ok(false) };
+        self.dismiss_attention(pending.update_id)?;
         Ok(true)
     }
 
@@ -655,12 +706,32 @@ impl Store {
     }
 
     pub fn post(&self, project_id: i64, update: NewUpdate) -> Result<FeedUpdate> {
+        self.post_with(project_id, update, |_| Ok(()))
+    }
+
+    pub fn in_transaction<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let value = f(self)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    pub fn post_with(&self, project_id: i64, update: NewUpdate, after: impl FnOnce(&FeedUpdate) -> Result<()>) -> Result<FeedUpdate> {
         let body = validate_body(&update.body)?;
         reject_secret(&body)?;
+        reject_control_chars("update body", &body)?;
+        let attention = i64::from(parse_attention(&body).is_some());
         let agent = update.agent.trim();
         let agent = if agent.is_empty() { "Unknown agent" } else { agent };
+        reject_control_chars("agent", agent)?;
         let branch = update.branch.as_deref().map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+        if let Some(branch) = &branch {
+            reject_control_chars("branch", branch)?;
+        }
         let diff_stat = update.diff_stat.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        if let Some(diff_stat) = &diff_stat {
+            reject_control_chars("diff stat", diff_stat)?;
+        }
         let commit_sha = update.commit_sha.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
         let project = self.project(project_id)?.ok_or_else(|| Error::NotFound(format!("no project {project_id}")))?;
         let created_at = now_ms();
@@ -680,7 +751,7 @@ impl Store {
                 Ok(rel) => {
                     let full = self.dir.join(&rel);
                     let (w, h) = if media_kind_for_path(&full) == Some(MediaKind::Image) {
-                        image_dimensions(&full).map(|(w, h)| (Some(w), Some(h))).unwrap_or((None, None))
+                        image_dimensions(&full).map_or((None, None), |(w, h)| (Some(w), Some(h)))
                     } else {
                         (None, None)
                     };
@@ -696,14 +767,14 @@ impl Store {
         }
 
         let primary_rel = stored_items.first().map(|(rel, _, _)| rel.clone());
-        let (media_w, media_h) = stored_items.first().map(|(_, w, h)| (*w, *h)).unwrap_or((None, None));
+        let (media_w, media_h) = stored_items.first().map_or((None, None), |(_, w, h)| (*w, *h));
 
         let via = crate::agent::host_from_env().filter(|host| !host.eq_ignore_ascii_case(agent));
-        let tx_res: rusqlite::Result<(i64, Vec<MediaAttachment>)> = (|| {
+        let tx_res: Result<FeedUpdate> = (|| {
             let tx = self.conn.unchecked_transaction()?;
             tx.execute(
-                "INSERT INTO updates (project_id, agent, body, screenshot, media_w, media_h, branch, created_at, diff_stat, commit_sha, via)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO updates (project_id, agent, body, screenshot, media_w, media_h, branch, created_at, diff_stat, commit_sha, via, attention)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     project_id,
                     agent,
@@ -715,7 +786,8 @@ impl Store {
                     created_at,
                     diff_stat,
                     commit_sha,
-                    via
+                    via,
+                    attention
                 ],
             )?;
             let update_id = tx.last_insert_rowid();
@@ -736,36 +808,38 @@ impl Store {
                     caption: None,
                 });
             }
+            let posted = FeedUpdate {
+                id: update_id,
+                project_id,
+                agent: agent.to_string(),
+                body,
+                screenshot: primary_rel.map(|rel| self.dir.join(rel)),
+                media_w,
+                media_h,
+                media,
+                branch,
+                created_at,
+                diff_stat,
+                commit_sha,
+                attention_dismissed_at: None,
+                via: via.map(str::to_owned),
+            };
+            after(&posted)?;
             tx.commit()?;
-            Ok((update_id, media))
+            Ok(posted)
         })();
 
-        let (update_id, media) = match tx_res {
-            Ok(v) => v,
+        let posted = match tx_res {
+            Ok(posted) => posted,
             Err(e) => {
                 for (rel, _, _) in &stored_items {
                     std::fs::remove_file(self.dir.join(rel)).ok();
                 }
-                return Err(e.into());
+                return Err(e);
             }
         };
-        let _ = self.clear_pulse(project_id, agent);
-        Ok(FeedUpdate {
-            id: update_id,
-            project_id,
-            agent: agent.to_string(),
-            body,
-            screenshot: primary_rel.map(|rel| self.dir.join(rel)),
-            media_w,
-            media_h,
-            media,
-            branch,
-            created_at,
-            diff_stat,
-            commit_sha,
-            attention_dismissed_at: None,
-            via: via.map(str::to_owned),
-        })
+        let _ = self.clear_pulse(project_id, &posted.agent);
+        Ok(posted)
     }
 
     pub fn update(&self, id: i64) -> Result<Option<FeedUpdate>> {
@@ -789,7 +863,9 @@ impl Store {
     pub fn edit_update(&self, id: i64, body: &str) -> Result<FeedUpdate> {
         let body = validate_body(body)?;
         reject_secret(&body)?;
-        let changed = self.conn.execute("UPDATE updates SET body = ?1 WHERE id = ?2", params![body, id])?;
+        reject_control_chars("update body", &body)?;
+        let attention = i64::from(parse_attention(&body).is_some());
+        let changed = self.conn.execute("UPDATE updates SET body = ?1, attention = ?2 WHERE id = ?3", params![body, attention, id])?;
         if changed == 0 {
             return Err(Error::NotFound(format!("no update {id}")));
         }
@@ -897,9 +973,11 @@ impl Store {
             return Err(Error::Invalid(format!("reply is {chars} characters; keep it to {MAX_REPLY_CHARS} or fewer")));
         }
         reject_secret(body)?;
+        reject_control_chars("reply", body)?;
         let update = self.update(update_id)?.ok_or_else(|| Error::NotFound(format!("no update {update_id}")))?;
         let author = author.trim();
         let author = if author.is_empty() { if from_human { "You" } else { "Agent" } } else { author };
+        reject_control_chars("reply author", author)?;
         let created_at = now_ms();
         let read_at = if from_human { None } else { Some(created_at) };
         self.conn.execute(
@@ -917,6 +995,18 @@ impl Store {
             created_at,
             read_at,
         })
+    }
+
+    pub fn reply(&self, id: i64) -> Result<Option<Reply>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, update_id, project_id, author, from_human, body, created_at, read_at
+                 FROM replies WHERE id = ?1",
+                params![id],
+                reply_row,
+            )
+            .optional()?)
     }
 
     pub fn replies_for_updates(&self, update_ids: &[i64]) -> Result<Vec<Reply>> {
@@ -1005,7 +1095,10 @@ impl Store {
             return Err(Error::Invalid(format!("pulse status is {chars} characters; keep it to {MAX_PULSE_CHARS} or fewer")));
         }
         reject_secret(status)?;
+        reject_control_chars("pulse agent", agent)?;
+        reject_control_chars("pulse status", status)?;
         let branch = branch.map(str::trim).filter(|b| !b.is_empty()).map(str::to_string);
+        reject_control_chars("pulse branch", branch.as_deref().unwrap_or(""))?;
         let updated_at = now_ms();
         let expires_at = updated_at + ttl_ms.clamp(5_000, 3_600_000);
         self.conn.execute("DELETE FROM pulses WHERE expires_at <= ?1", params![updated_at])?;
@@ -1224,10 +1317,12 @@ impl Store {
                 if e.raw_os_error() == Some(libc::ELOOP) {
                     return Err(Error::Invalid(format!("{} is a symlink; pass a regular media file", src.display())));
                 }
-                return Err(Error::Invalid(format!("can't read media {}: {e}", src.display())));
+                return Err(Error::Io(std::io::Error::new(e.kind(), format!("can't read media {}: {e}", src.display()))));
             }
         };
-        let meta = src_file.metadata().map_err(|e| Error::Invalid(format!("can't read media {}: {e}", src.display())))?;
+        let meta = src_file
+            .metadata()
+            .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("can't read media {}: {e}", src.display()))))?;
         if !meta.is_file() {
             return Err(Error::Invalid(format!("{} is not a file", src.display())));
         }
@@ -1237,8 +1332,9 @@ impl Store {
         let mut head = [0u8; 16];
         let mut read_head = 0usize;
         while read_head < head.len() {
-            let n =
-                src_file.read(&mut head[read_head..]).map_err(|e| Error::Invalid(format!("can't read media {}: {e}", src.display())))?;
+            let n = src_file
+                .read(&mut head[read_head..])
+                .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("can't read media {}: {e}", src.display()))))?;
             if n == 0 {
                 break;
             }
@@ -1297,7 +1393,7 @@ fn matches_media_magic_bytes(head: &[u8], ext: &str) -> bool {
     }
 }
 
-fn fts_query(query: &str) -> Option<String> {
+pub(crate) fn fts_query(query: &str) -> Option<String> {
     let terms: Vec<String> =
         query.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).map(|t| format!("\"{}\"*", t.replace('"', "\"\""))).collect();
     (!terms.is_empty()).then(|| terms.join(" "))
@@ -1330,6 +1426,7 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
             diff_stat TEXT,
             commit_sha TEXT,
             attention_dismissed_at INTEGER,
+            attention INTEGER NOT NULL DEFAULT 0,
             via TEXT
         );
         CREATE INDEX IF NOT EXISTS updates_by_project ON updates(project_id, created_at DESC, id DESC);
@@ -1425,6 +1522,22 @@ fn migrate_updates(conn: &Connection, dir: &Path) -> Result<()> {
     if !cols.iter().any(|c| c == "attention_dismissed_at") {
         conn.execute("ALTER TABLE updates ADD COLUMN attention_dismissed_at INTEGER", [])?;
     }
+    if !cols.iter().any(|c| c == "attention") {
+        conn.execute("ALTER TABLE updates ADD COLUMN attention INTEGER NOT NULL DEFAULT 0", [])?;
+        let mut stmt = conn.prepare("SELECT id, body FROM updates")?;
+        let rows: Vec<(i64, String)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        for (id, body) in rows {
+            if parse_attention(&body).is_some() {
+                conn.execute("UPDATE updates SET attention = 1 WHERE id = ?1", [id])?;
+            }
+        }
+    }
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS updates_pending
+         ON updates(project_id, created_at DESC, id DESC)
+         WHERE attention = 1 AND attention_dismissed_at IS NULL",
+        [],
+    )?;
     let added_media_dims = !cols.iter().any(|c| c == "media_w");
     if added_media_dims {
         conn.execute("ALTER TABLE updates ADD COLUMN media_w INTEGER", [])?;
@@ -1519,7 +1632,7 @@ fn reply_row(r: &Row<'_>) -> rusqlite::Result<Reply> {
     })
 }
 
-fn normalize_todo_title(raw: &str) -> Result<String> {
+pub fn normalize_todo_title(raw: &str) -> Result<String> {
     let cleaned: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
         return Err(Error::Invalid("to-do cannot be empty".into()));
@@ -1529,6 +1642,7 @@ fn normalize_todo_title(raw: &str) -> Result<String> {
         return Err(Error::Invalid(format!("to-do is {chars} characters; keep it to {MAX_TODO_CHARS} or fewer")));
     }
     reject_secret(&cleaned)?;
+    reject_control_chars("to-do", &cleaned)?;
     Ok(cleaned)
 }
 
@@ -1578,6 +1692,34 @@ mod tests {
         assert_eq!(projects[0].updates, 2);
         assert_eq!(projects[0].last_agent.as_deref(), Some("Claude Code"));
         assert_ne!(projects[0].project.orb, projects[1].project.orb);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn post_with_rolls_back_updates_and_media_when_a_follow_up_fails() {
+        let (s, dir) = temp_store("post-rollback");
+        let project = s.project_named("Alpha", None).unwrap();
+        let failed = s.post_with(project.id, note("rollback"), |_| Err(Error::Invalid("follow-up failed".into())));
+        assert!(failed.is_err());
+        assert!(s.feed(project.id, 10, None).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.join("media")).unwrap().count(), 0);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn post_with_commits_the_update_and_its_follow_ups_together() {
+        let (s, dir) = temp_store("post-follow-up");
+        let project = s.project_named("Alpha", None).unwrap();
+        let posted = s
+            .post_with(project.id, note("with todo"), |posted| {
+                s.add_todo(project.id, "ship it")?;
+                s.dismiss_attention(posted.id)?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(s.feed(project.id, 10, None).unwrap().len(), 1);
+        assert_eq!(s.todos(project.id).unwrap().len(), 1);
+        assert!(s.update(posted.id).unwrap().is_some_and(|u| u.attention_dismissed_at.is_some()));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -1838,6 +1980,89 @@ mod tests {
         assert!(s.unread_human_replies(Some(p.id)).unwrap().is_empty());
         assert_eq!(s.replies_for_updates(&[u.id]).unwrap().len(), 1);
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn needs_you_survives_a_later_update_and_targets_the_pending_decision() {
+        let (s, dir) = temp_store("durable-attention");
+        let p = s.project_named("Orbit", None).unwrap();
+        let decision = s.post(p.id, note("Done: prepared the release.\n\nDecision needed: include EU tax?")).unwrap();
+        let later = s.post(p.id, note("Done: unrelated follow-up.")).unwrap();
+        let summary = &s.projects().unwrap()[0];
+        assert!(summary.needs_you);
+        assert_eq!(summary.pending.as_ref().map(|pending| pending.update_id), Some(decision.id));
+        assert!(summary.pending.as_ref().is_some_and(|pending| pending.body.contains("EU tax")));
+        assert_eq!(summary.last_update_id, Some(later.id));
+        assert_eq!(summary.last_body.as_deref(), Some("Done: unrelated follow-up."));
+
+        assert!(s.dismiss_project_attention(p.id).unwrap());
+        assert!(s.update(decision.id).unwrap().unwrap().attention_dismissed_at.is_some());
+        assert_eq!(s.update(later.id).unwrap().unwrap().attention_dismissed_at, None);
+        assert!(!s.projects().unwrap()[0].needs_you);
+
+        s.add_reply(decision.id, "You", true, "Yes, include it.").unwrap();
+        assert!(!s.projects().unwrap()[0].needs_you);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn dismissing_the_newest_open_decision_surfaces_the_older_one_and_undo_restores_it() {
+        let (s, dir) = temp_store("attention-stack");
+        let p = s.project_named("Orbit", None).unwrap();
+        let older = s.post(p.id, note("Done: drafted billing.\n\nDecision needed: invoice per seat?")).unwrap();
+        let newer = s.post(p.id, note("Done: drafted legal terms.\n\nBlocked: waiting on counsel.")).unwrap();
+        s.post(p.id, note("Done: unrelated follow-up.")).unwrap();
+
+        let pending_id = |store: &Store| store.projects().unwrap()[0].pending.as_ref().map(|pending| pending.update_id);
+        assert_eq!(pending_id(&s), Some(newer.id));
+
+        assert!(s.dismiss_project_attention(p.id).unwrap());
+        assert_eq!(pending_id(&s), Some(older.id));
+
+        s.undismiss_attention(newer.id).unwrap();
+        assert_eq!(pending_id(&s), Some(newer.id));
+
+        s.add_reply(newer.id, "You", true, "Counsel approved.").unwrap();
+        assert_eq!(pending_id(&s), Some(older.id));
+
+        assert!(s.dismiss_project_attention(p.id).unwrap());
+        assert!(!s.projects().unwrap()[0].needs_you);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_version_one_database_backfills_attention() {
+        let (s, dir) = temp_store("attention-upgrade");
+        let p = s.project_named("Orbit", None).unwrap();
+        let decision = s.post(p.id, note("Done: prepared the release.\n\nDecision needed: include EU tax?")).unwrap();
+        s.connection()
+            .execute_batch(
+                "DROP INDEX IF EXISTS updates_pending;
+                 ALTER TABLE updates DROP COLUMN attention;
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        drop(s);
+        let reopened = Store::open(&dir).unwrap();
+        let attention: i64 =
+            reopened.connection().query_row("SELECT attention FROM updates WHERE id = ?1", [decision.id], |r| r.get(0)).unwrap();
+        assert_eq!(attention, 1);
+        assert!(reopened.projects().unwrap()[0].needs_you);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn stored_free_text_rejects_terminal_control_characters() {
+        let (s, dir) = temp_store("control-text");
+        let p = s.project_named("Orbit", None).unwrap();
+        let escape = "\u{1b}[31mred";
+        assert!(s.post(p.id, note(&format!("Done: {escape}"))).is_err());
+        let update = s.post(p.id, note("Done: clean.")).unwrap();
+        assert!(s.add_reply(update.id, "You", true, &format!("reply {escape}")).is_err());
+        assert!(s.set_project_brief(p.id, Some(&format!("brief {escape}"))).is_err());
+        assert!(s.add_todo(p.id, &format!("todo {escape}")).is_err());
+        assert!(s.set_pulse(p.id, "Codex", None, &format!("pulse {escape}"), 60_000).is_err());
         std::fs::remove_dir_all(dir).ok();
     }
 

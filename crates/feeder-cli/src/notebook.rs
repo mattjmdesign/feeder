@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use feeder_core::{Kind, NOTEBOOK_GUIDE, OnSimilar, Page, PageDraft, PageFilter, Standing, Store, detect_project, now_ms};
+use feeder_core::{Kind, NOTEBOOK_GUIDE, OnSimilar, Page, PageDraft, PageFilter, Standing, Store, detect_project, now_ms, terminal_text};
 use serde_json::{Value, json};
 
 #[derive(Subcommand)]
@@ -117,33 +117,35 @@ pub enum NotebookCmd {
     Guide,
 }
 
-pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), String> {
+use crate::error::{CliError, CliResult};
+
+pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> CliResult<()> {
     let cmd = cmd.unwrap_or(NotebookCmd::List { kind: None, topic: None, tag: None, project: None, all: false, json: false });
     let now = now_ms();
     match cmd {
         NotebookCmd::Search { query, kind, topic, tag, all, limit, json } => {
             let filter = PageFilter { kind: parse_kind(kind)?, topic, tag, project_id: None, include_archived: all };
             let query = query.join(" ");
-            let hits = store.search_pages(&query, &filter, limit).map_err(|e| e.to_string())?;
+            let hits = store.search_pages(&query, &filter, limit)?;
             if json {
                 let pages = pages_json(store, &hits)?;
                 println!("{}", json!({ "query": query, "pages": pages }));
             } else if hits.is_empty() {
-                println!("Nothing in the Library matches “{query}”.");
+                println!("Nothing in the Library matches “{}”.", terminal_text(&query));
             } else {
                 for p in &hits {
-                    println!("{}", p.summary_line());
+                    println!("{}", terminal_text(&p.summary_line()));
                 }
                 println!("\nOpen one: feeder library show <id>");
             }
         }
         NotebookCmd::List { kind, topic, tag, project, all, json } => {
             let project_id = match project {
-                Some(name) => Some(store.find_project(&name).map_err(|e| e.to_string())?.ok_or(format!("no project called {name}"))?.id),
+                Some(name) => Some(store.find_project(&name)?.ok_or(format!("no project called {name}"))?.id),
                 None => None,
             };
             let filter = PageFilter { kind: parse_kind(kind)?, topic, tag, project_id, include_archived: all };
-            let pages = store.pages(&filter).map_err(|e| e.to_string())?;
+            let pages = store.pages(&filter)?;
             if json {
                 println!("{}", Value::Array(pages_json(store, &pages)?));
             } else if pages.is_empty() {
@@ -153,17 +155,17 @@ pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), 
             } else {
                 for p in &pages {
                     let archived = if p.is_archived() { "  (archived)" } else { "" };
-                    println!("#{:<4} {:<14} {}{archived}", p.id, p.topic_label(), p.title);
+                    println!("#{:<4} {:<14} {}{archived}", p.id, p.topic_label(), terminal_text(&p.title));
                 }
             }
         }
         NotebookCmd::Show { id, json } => {
-            let page = store.page(id).map_err(|e| e.to_string())?.ok_or(format!("no Library note {id}"))?;
+            let page = store.page(id)?.ok_or(format!("no Library note {id}"))?;
             let project = project_name(store, &page);
             if json {
                 println!("{}", page_json_with(&page, project.as_deref()));
             } else {
-                print!("{}", page.to_markdown(project.as_deref(), now));
+                print!("{}", terminal_text(&page.to_markdown(project.as_deref(), now)));
             }
         }
         NotebookCmd::Write { id, kind, topic, title, tags, body, file, what, why, rule, project, shared, new, agent, json } => {
@@ -174,22 +176,30 @@ pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), 
             } else if let Some(b) = body {
                 let text = if b.trim() == "-" {
                     let mut buf = String::new();
-                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                    std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
                     buf
                 } else {
                     b
                 };
                 PageDraft { kind, topic, title, tags, body: text }
             } else if what.is_some() || rule.is_some() {
-                PageDraft::from_legacy(kind, topic, title, tags, what.unwrap_or_default(), why, rule.unwrap_or_default())
+                PageDraft::from_legacy(
+                    kind,
+                    topic,
+                    title,
+                    tags,
+                    what.as_deref().unwrap_or_default(),
+                    why.as_deref(),
+                    rule.as_deref().unwrap_or_default(),
+                )
             } else if !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
                 let mut buf = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(|e| e.to_string())?;
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)?;
                 PageDraft { kind, topic, title, tags, body: buf }
             } else {
                 return Err("provide `--body <markdown>`, `--file <path.md>`, or pipe Markdown on stdin".into());
             };
-            let author = agent.map(|a| feeder_core::agent_display_name(&a)).unwrap_or_else(|| author.to_string());
+            let author = agent.map_or_else(|| author.to_string(), |a| feeder_core::agent_display_name(&a));
             let page = match id {
                 Some(id) => store.revise_page(id, draft, &author),
                 None => {
@@ -197,37 +207,36 @@ pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), 
                     let on_similar = if new { OnSimilar::Allow } else { OnSimilar::Refuse };
                     store.create_page(draft, &author, project_id, on_similar)
                 }
-            }
-            .map_err(|e| e.to_string())?;
+            }?;
             if json {
                 println!("{}", page_json(store, &page));
             } else {
                 let verb = if page.revision > 1 { "Revised" } else { "Wrote" };
-                println!("{verb} note #{}: {}", page.id, page.title);
+                println!("{verb} note #{}: {}", page.id, terminal_text(&page.title));
             }
         }
         NotebookCmd::Helped { id } => {
-            let page = store.mark_page_helped(id).map_err(|e| e.to_string())?;
+            let page = store.mark_page_helped(id)?;
             println!("Noted: #{} has helped {}×.", page.id, page.helped);
         }
         NotebookCmd::Archive { id } => {
-            store.set_page_standing(id, Standing::Archived).map_err(|e| e.to_string())?;
+            store.set_page_standing(id, Standing::Archived)?;
             println!("Archived page #{id}.");
         }
         NotebookCmd::Restore { id } => {
-            store.set_page_standing(id, Standing::Current).map_err(|e| e.to_string())?;
+            store.set_page_standing(id, Standing::Current)?;
             println!("Restored page #{id}.");
         }
         NotebookCmd::Rm { id, yes } => {
-            let page = store.page(id).map_err(|e| e.to_string())?.ok_or(format!("no notebook page {id}"))?;
+            let page = store.page(id)?.ok_or(format!("no notebook page {id}"))?;
             if !yes {
-                return Err(format!("this deletes page #{id} \"{}\" for good; run again with --yes (or archive it)", page.title));
+                return Err(format!("this deletes page #{id} \"{}\" for good; run again with --yes (or archive it)", page.title).into());
             }
-            store.delete_page(id).map_err(|e| e.to_string())?;
+            store.delete_page(id)?;
             println!("Deleted page #{id}.");
         }
         NotebookCmd::Topics { json } => {
-            let topics = store.page_topics().map_err(|e| e.to_string())?;
+            let topics = store.page_topics()?;
             if json {
                 println!(
                     "{}",
@@ -253,7 +262,7 @@ pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), 
             }
         }
         NotebookCmd::Tags { json } => {
-            let tags = store.page_tags().map_err(|e| e.to_string())?;
+            let tags = store.page_tags()?;
             if json {
                 println!("{}", Value::Array(tags.iter().map(|t| json!({ "tag": t.tag, "pages": t.pages })).collect()));
             } else if tags.is_empty() {
@@ -269,17 +278,17 @@ pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> Result<(), 
     Ok(())
 }
 
-fn parse_kind(kind: Option<String>) -> Result<Option<Kind>, String> {
-    kind.map(|k| k.parse::<Kind>()).transpose().map_err(|e| e.to_string())
+fn parse_kind(kind: Option<String>) -> CliResult<Option<Kind>> {
+    kind.map(|k| k.parse::<Kind>()).transpose().map_err(CliError::from)
 }
 
-fn origin_project(store: &Store, name: Option<&str>) -> Result<Option<i64>, String> {
+fn origin_project(store: &Store, name: Option<&str>) -> CliResult<Option<i64>> {
     if let Some(name) = name {
-        let p = store.find_project(name).map_err(|e| e.to_string())?.ok_or(format!("no project called {name}"))?;
+        let p = store.find_project(name)?.ok_or(format!("no project called {name}"))?;
         return Ok(Some(p.id));
     }
     let Ok(here) = std::env::current_dir() else { return Ok(None) };
-    Ok(store.find_detected(&detect_project(&here)).map_err(|e| e.to_string())?.map(|p| p.id))
+    Ok(store.find_detected(&detect_project(&here))?.map(|p| p.id))
 }
 
 pub(crate) fn project_name(store: &Store, page: &Page) -> Option<String> {

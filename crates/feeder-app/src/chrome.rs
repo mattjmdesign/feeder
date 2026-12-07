@@ -1,15 +1,19 @@
 use std::path::Path;
 
 use feeder_core::setup::{self, Tool};
-use feeder_core::{OrbSize, Order, Standing, Theme, ago};
+use feeder_core::{Standing, Theme, ago};
 use rune::{
-    ClipboardImage, Cursor, Drag, El, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, Transition, Tx, col, el, oklch, row, text, text_input,
+    ClipboardImage, Cursor, Drag, El, Icon, Key, KeyEvent, ScrollSpec, SurfaceFit, TextEdit, Transition, Tx, col, el, oklch, row, text,
+    text_input,
 };
 use rune_kit::search::Fold;
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, Preview, SegmentedControl, Switch, Toast, Toolbar};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, Preview, SegmentedControl, Switch, TextInput, Toast, Toolbar,
+};
 
 use crate::connect::{CliStatus, Link, ToolAction};
 use crate::style::{self, Palette};
+use crate::widgets::{SettingsPage, bar_button, curator_button, open_agent_setup, reveal_path};
 use crate::{CopyTarget, State, Tab, ToastItem, ToastKind, agents, curator_settings, feed, orb};
 
 static PLUS_ICON: Icon = Icon {
@@ -32,100 +36,8 @@ pub fn bar(s: &State, p: &Palette, k: &Kit, inset: f32, leading: El, trailing: O
     toolbar.trailing(curator_button(s, p)).build(k).key("bar")
 }
 
-pub(crate) const CURATOR_ORB: feeder_core::Orb =
-    feeder_core::Orb { seed: 7, hues: [285.0, 220.0, 330.0], chroma: 0.16, angle: 0.8, pattern: feeder_core::Pattern::Pearl };
-
-fn curator_label(flags: usize) -> String {
-    match flags {
-        0 => "Open Curator".to_string(),
-        1 => "Open Curator, 1 flagged update to review".to_string(),
-        n => format!("Open Curator, {n} flagged updates to review"),
-    }
-}
-
-fn curator_here(s: &State) -> bool {
-    s.open.is_none() && s.tab == Tab::Curator
-}
-
-pub fn curator_button(s: &State, p: &Palette) -> El {
-    let size = 26.0;
-    let flags = s.notebook.gardener.open_flag_count;
-    let mut b = el()
-        .key("curator-button")
-        .role("button")
-        .label(curator_label(flags))
-        .help("Curator")
-        .focusable(true)
-        .size(size, size)
-        .ml(8.0)
-        .cursor(Cursor::Pointer)
-        .press_scale(0.94)
-        .on_press_tx(|s: &mut State, tx: &mut Tx| s.open_curator(tx));
-    if crate::gardener::is_busy(s) {
-        b = b.child(orb::pulse_halo(&CURATOR_ORB, size, 0.65));
-    }
-    if curator_here(s) {
-        b = b.child(el().size(size + 6.0, size + 6.0).absolute(-3.0, -3.0).radius((size + 6.0) / 2.0).border(1.5, p.text_3.alpha(0.6)));
-    }
-    b = b.child(orb::orb(&CURATOR_ORB, size));
-    if flags > 0 {
-        b = b.child(
-            row()
-                .pin(None, Some(-4.0), Some(-6.0), None)
-                .h(15.0)
-                .min_w(15.0)
-                .px(4.0)
-                .center()
-                .radius(7.5)
-                .fill(p.amber)
-                .border(1.5, p.bg)
-                .child(text(flags.to_string()).font(style::META).color(oklch(0.2, 0.02, 70.0))),
-        );
-    }
-    b
-}
-
 pub fn settings_corner(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     el().key("settings-corner").pin(Some(12.0), None, None, Some(10.0)).child(menu(s, p, k, layer))
-}
-
-pub fn tabs(s: &State, k: &Kit) -> El {
-    let labels: Vec<&str> = Tab::PRIMARY.iter().map(|t| t.label()).collect();
-    SegmentedControl::new(&labels, Tab::PRIMARY.iter().position(|t| *t == s.tab))
-        .label("View")
-        .fit()
-        .on_pick(|s: &mut State, i: usize, tx: &mut Tx| s.select_tab(Tab::PRIMARY.get(i).copied().unwrap_or_default(), tx))
-        .build(k)
-}
-
-pub fn bar_button(key: &str, label: &str, p: &Palette) -> El {
-    row()
-        .key(key.to_string())
-        .role("button")
-        .label(label.to_string())
-        .focusable(true)
-        .h(28.0)
-        .px(10.0)
-        .center_y()
-        .radius(8.0)
-        .hover(p.hover)
-        .cursor(Cursor::Pointer)
-        .child(text(label.to_string()).font(style::META).color(p.text_2))
-}
-
-pub fn reveal_path(path: &Path) {
-    let is_plain_dir = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
-        && !matches!(
-            path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref(),
-            Some("app" | "bundle" | "pkg" | "mpkg" | "prefpane" | "appex" | "plugin" | "workflow" | "action")
-        );
-    let mut cmd = std::process::Command::new("/usr/bin/open");
-    if is_plain_dir {
-        cmd.args(["-a", "Finder", "--"]).arg(path);
-    } else {
-        cmd.args(["-R", "--"]).arg(path);
-    }
-    let _ = cmd.spawn();
 }
 
 fn load_clipboard_image(path: &Path) -> Result<ClipboardImage, String> {
@@ -187,7 +99,7 @@ fn start_copy_image_to_clipboard(s: &mut State, path: std::path::PathBuf) {
 }
 
 pub fn menu(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
-    let label = if s.open.is_some() { "Project actions and settings" } else { "Settings and more" };
+    let label = if s.nav.open.is_some() { "Project actions and settings" } else { "Settings and more" };
     let trigger = row()
         .key("menu-button")
         .role("button")
@@ -198,43 +110,44 @@ pub fn menu(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
         .center()
         .radius(8.0)
         .hover(p.hover)
-        .fill(if s.menu_open { p.hover } else { p.hover.alpha(0.0) })
+        .fill(if s.nav.menu_open { p.hover } else { p.hover.alpha(0.0) })
         .cursor(Cursor::Pointer)
-        .on_press(|s: &mut State| s.menu_open = !s.menu_open)
+        .on_press(|s: &mut State| s.nav.menu_open = !s.nav.menu_open)
         .child(rune::icon(&GEAR_ICON, 16.0).color(p.text_2));
     let archived_count = s.projects.iter().filter(|p| p.project.archived).count();
     let unseen_count = s.unseen_count();
     let mut m = Menu::new("main-menu")
         .trigger(trigger)
-        .open(s.menu_open)
+        .open(s.nav.menu_open)
         .placement(Placement::TopStart)
         .min_width(236.0)
-        .on_close(|s: &mut State| s.menu_open = false);
-    m = feed::project_menu(s, m)
-        .item(MenuItem::new("Quick Jump…").shortcut("⌘K").on_select_tx(|s: &mut State, tx: &mut Tx| s.open_palette(tx)))
-        .item(MenuItem::new("Settings…").shortcut("⌘,").on_select(|s: &mut State| {
-            s.menu_open = false;
-            s.settings_open = true;
-        }));
+        .on_close(|s: &mut State| s.nav.menu_open = false);
+    m = m.item(MenuItem::new("Quick Jump…").shortcut("⌘K").on_select_tx(|s: &mut State, tx: &mut Tx| s.open_palette(tx))).item(
+        MenuItem::new("Settings…").shortcut("⌘,").on_select(|s: &mut State| {
+            s.nav.menu_open = false;
+            s.nav.settings_open = true;
+        }),
+    );
     if unseen_count > 0 {
         m = m.item(MenuItem::new(format!("Mark All Read ({unseen_count})")).on_select(|s: &mut State| {
-            s.menu_open = false;
+            s.nav.menu_open = false;
             s.mark_all_seen();
         }));
     }
     if archived_count > 0 {
-        let label = if s.show_archived { "Hide Archived Projects".to_string() } else { format!("Show Archived ({archived_count})") };
+        let label = if s.nav.show_archived { "Hide Archived Projects".to_string() } else { format!("Show Archived ({archived_count})") };
         m = m.item(MenuItem::new(label).on_select_tx(|s: &mut State, tx: &mut Tx| {
-            s.show_archived = !s.show_archived;
-            s.select_tab(Tab::Home, tx);
+            s.nav.show_archived = !s.nav.show_archived;
+            s.feed_pane.set_open(true);
+            s.select_tab(Tab::Feed, tx);
         }));
     }
     m.item(MenuItem::new("Connect Agents…").on_select_tx(|s: &mut State, tx: &mut Tx| {
-        s.menu_open = false;
+        s.nav.menu_open = false;
         open_agent_setup(s, tx);
     }))
     .item(MenuItem::new("Show Data in Finder").on_select(|s: &mut State| {
-        s.menu_open = false;
+        s.nav.menu_open = false;
         reveal_path(&feeder_core::data_dir());
     }))
     .separator()
@@ -250,19 +163,16 @@ fn format_duration(secs: f64) -> String {
 }
 
 pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: bool) -> Option<El> {
-    let id = s.lightbox?;
+    let id = s.lightbox.open?;
     let found = s.find_media(id);
     let media_path = found.as_ref().and_then(|(_, idx, slides)| slides.get(*idx).map(|m| m.path.clone()));
-    let carousel_slides = found.as_ref().map(|(_, _, slides)| slides.clone()).unwrap_or_default();
-    let caption = found
-        .as_ref()
-        .map(|(u, idx, slides)| {
-            let proj = s.summary(u.project_id).map(|sum| sum.project.name.as_str()).unwrap_or("Project");
-            let branch = u.branch.as_deref().map(|b| format!(" · {b}")).unwrap_or_default();
-            let slide = if slides.len() > 1 { format!(" · Slide {} of {}", idx + 1, slides.len()) } else { String::new() };
-            format!("{proj} · {} · {}{branch}{slide}", u.agent, ago(u.created_at, s.now))
-        })
-        .unwrap_or_default();
+    let carousel_slides = found.as_ref().map_or_default(|(_, _, slides)| slides.clone());
+    let caption = found.as_ref().map_or_default(|(u, idx, slides)| {
+        let proj = s.summary(u.project_id).map_or("Project", |sum| sum.project.name.as_str());
+        let branch = u.branch.as_deref().map_or_default(|b| format!(" · {b}"));
+        let slide = if slides.len() > 1 { format!(" · Slide {} of {}", idx + 1, slides.len()) } else { String::new() };
+        format!("{proj} · {} · {}{branch}{slide}", u.agent, ago(u.created_at, s.now))
+    });
     let strip = lightbox_filmstrip(s, p, id, &carousel_slides);
 
     let ids = s.lightbox_ids();
@@ -271,7 +181,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
 
     let backdrop = if p.dark { oklch(0.0, 0.0, 0.0).alpha(0.88) } else { oklch(0.0, 0.0, 0.0).alpha(0.72) };
 
-    if let Some(player) = s.videos.get(&id) {
+    if let Some(player) = s.lightbox.videos.get(&id) {
         let (vw, vh) = player.natural_size().unwrap_or((1280, 720));
         let max_w = (s.window_size[0] - 120.0).max(280.0);
         let max_h = (s.window_size[1] - 190.0).max(220.0);
@@ -281,7 +191,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         let playing = player.is_playing();
         let dur = player.duration().filter(|d| d.is_finite() && *d > 0.0);
         let cur = player.time().max(0.0);
-        let frac = dur.map(|d| (cur / d).clamp(0.0, 1.0) as f32).unwrap_or(0.0);
+        let frac = dur.map_or(0.0, |d| (cur / d).clamp(0.0, 1.0) as f32);
         let timecode = match dur {
             Some(d) => format!("{} / {}", format_duration(cur.min(d)), format_duration(d)),
             None => format_duration(cur),
@@ -314,7 +224,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
             .cursor(if dur.is_some() { Cursor::Pointer } else { Cursor::Default })
             .on_drag(move |s: &mut State, d: &mut Drag, _| {
                 if d.w > 0.0
-                    && let Some(player) = s.videos.get(&id)
+                    && let Some(player) = s.lightbox.videos.get(&id)
                     && let Some(d_sec) = player.duration().filter(|v| v.is_finite() && *v > 0.0)
                 {
                     let target = (d.x / d.w).clamp(0.0, 1.0) as f64 * d_sec;
@@ -340,7 +250,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
             .child(scrub)
             .child(text(timecode).font(style::META).color(p.text_2));
 
-        let mut top = lightbox_top_chrome(s, inset, p, &caption, pos, total, false, None);
+        let mut top = lightbox_top_chrome(inset, p, &caption, pos, total, false, None);
         if let Some(path) = media_path {
             top = top.child(
                 bar_button("lightbox-open", "Show in Finder", p)
@@ -374,9 +284,9 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         return Some(scrim);
     }
 
-    let Some((img, [w, h])) = s.shots.get(&id).and_then(|img| Some((img, img.size()?))) else {
-        let err = s.shots.get(&id).and_then(rune::Image::error);
-        let mut top = lightbox_top_chrome(s, inset, p, &caption, pos, total, false, None);
+    let Some((img, [w, h])) = s.lightbox.shots.get(&id).and_then(|img| Some((img, img.size()?))) else {
+        let err = s.lightbox.shots.get(&id).and_then(rune::Image::error);
+        let mut top = lightbox_top_chrome(inset, p, &caption, pos, total, false, None);
         if err.is_some()
             && let Some(path) = media_path.clone()
         {
@@ -424,7 +334,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         return Some(scrim);
     };
 
-    let compare_target = s.lightbox_compare.filter(|&cid| cid != id);
+    let compare_target = s.lightbox.compare.filter(|&cid| cid != id);
 
     let can_compare = ids
         .iter()
@@ -433,7 +343,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         .count()
         >= 2;
 
-    let mut top = lightbox_top_chrome(s, inset, p, &caption, pos, total, can_compare, compare_target);
+    let mut top = lightbox_top_chrome(inset, p, &caption, pos, total, can_compare, compare_target);
     if let Some(path) = media_path {
         let copy_label = if s.is_copied(CopyTarget::LightboxImage) { "Copied" } else { "Copy Image" };
         top = top.child(
@@ -447,7 +357,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
 
     if let Some(compare_id) = compare_target
         && let Some((before_id, after_id)) = s.lightbox_compare_pair(id, compare_id)
-        && let (Some(before_img), Some(after_img)) = (s.shots.get(&before_id), s.shots.get(&after_id))
+        && let (Some(before_img), Some(after_img)) = (s.lightbox.shots.get(&before_id), s.lightbox.shots.get(&after_id))
     {
         let [aw, ah] = after_img.size().unwrap_or([w, h]);
         let max_w = (s.window_size[0] - 120.0).max(280.0);
@@ -455,7 +365,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         let scale = (max_w / aw.max(1) as f32).min(max_h / ah.max(1) as f32).min(1.0);
         let box_w = (aw.max(1) as f32 * scale).max(240.0);
         let box_h = (ah.max(1) as f32 * scale).max(160.0);
-        let split = s.lightbox_split.clamp(0.02, 0.98);
+        let split = s.lightbox.split.clamp(0.02, 0.98);
         let left_w = box_w * split;
 
         let pill = |label: &str| {
@@ -478,7 +388,7 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
             .cursor(Cursor::Grab)
             .on_drag(|s: &mut State, d: &mut Drag, _| {
                 if d.w > 0.0 {
-                    s.lightbox_split = (d.x / d.w).clamp(0.02, 0.98);
+                    s.lightbox.split = (d.x / d.w).clamp(0.02, 0.98);
                 }
             })
             .on_press(|_: &mut State| {})
@@ -531,10 +441,10 @@ pub fn lightbox(s: &State, inset: f32, p: &Palette, k: &Kit, reduced_motion: boo
         .shadow(18.0, 60.0, oklch(0.0, 0.0, 0.0).alpha(if p.dark { 0.65 } else { 0.30 }))
         .pixels_fit(img.pixels(), SurfaceFit::Fit);
 
-    let preview = Preview::new(|s: &mut State| &mut s.lightbox_zoom, [w.max(1) as f32, h.max(1) as f32], img_el)
+    let preview = Preview::new(|s: &mut State| &mut s.lightbox.zoom, [w.max(1) as f32, h.max(1) as f32], img_el)
         .icons(k.glyph.dash, &PLUS_ICON)
         .on_close(|s: &mut State, _| s.close_lightbox())
-        .build(&s.lightbox_zoom, k, s.window_size, reduced_motion);
+        .build(&s.lightbox.zoom, k, s.window_size, reduced_motion);
 
     let mut scrim = el()
         .key("lightbox-scrim")
@@ -571,9 +481,9 @@ fn lightbox_filmstrip(s: &State, p: &Palette, active_id: i64, slides: &[crate::M
         let border = if active { p.text } else { p.hairline };
         let thumb_w = 54.0;
         let thumb_h = 36.0;
-        let inner = if let Some(img) = s.shots.get(&mid) {
+        let inner = if let Some(img) = s.lightbox.shots.get(&mid) {
             el().w(thumb_w).h(thumb_h).pixels_fit(img.pixels(), SurfaceFit::Fill)
-        } else if s.videos.contains_key(&mid) {
+        } else if s.lightbox.videos.contains_key(&mid) {
             el().w(thumb_w).h(thumb_h).fill(p.hover).center().child(text("▶").font(style::META).color(p.text_2))
         } else {
             el().w(thumb_w).h(thumb_h).fill(p.hover).center().child(text(format!("{}", idx + 1)).font(style::META).color(p.text_3))
@@ -596,9 +506,7 @@ fn lightbox_filmstrip(s: &State, p: &Palette, active_id: i64, slides: &[crate::M
     Some(row().key("lightbox-filmstrip-wrap").pin(Some(16.0), None, Some(16.0), Some(18.0)).center().child(strip))
 }
 
-#[expect(clippy::too_many_arguments, reason = "one call site; each argument is a separate piece of the lightbox bar")]
 fn lightbox_top_chrome(
-    _s: &State,
     inset: f32,
     p: &Palette,
     caption: &str,
@@ -661,10 +569,10 @@ fn lightbox_top_chrome(
 pub enum PaletteAction {
     OpenProject(i64),
     OpenUpdate(i64, i64),
-    GoHome,
     GoFeed,
     GoNotebook,
     GoCurator,
+    GoSkills,
     OpenPage(i64),
     MarkAllRead,
     ToggleArchived,
@@ -682,7 +590,7 @@ pub struct PaletteItem {
 
 pub fn palette_items(s: &State) -> Vec<PaletteItem> {
     let fold = Fold::default();
-    let q = s.palette_query.text.trim();
+    let q = s.search.palette_query.text.trim();
     let mut items = Vec::new();
     for sum in &s.projects {
         let name = &sum.project.name;
@@ -715,17 +623,17 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
         });
     }
     let commands = [
-        (PaletteAction::GoHome, "Go to Home", "Project orb shelf · ⌘1"),
-        (PaletteAction::GoFeed, "Go to Feed", "All active updates · ⌘2"),
-        (PaletteAction::GoNotebook, "Go to Library", "Lessons learned across projects · ⌘3"),
+        (PaletteAction::GoFeed, "Go to Feed", "Projects and active updates · ⌘1"),
+        (PaletteAction::GoNotebook, "Go to Library", "Lessons learned across projects · ⌘2"),
+        (PaletteAction::GoSkills, "Go to Skills", "Shared skills across your agent tools · ⌘3"),
         (PaletteAction::GoCurator, "Go to Curator", "Ask questions or review flags · ⌘4"),
         (PaletteAction::MarkAllRead, "Mark All Read", "Clear unseen project dots"),
         (
             PaletteAction::ToggleArchived,
-            if s.show_archived { "Hide Archived Projects" } else { "Show Archived Projects" },
-            "Toggle archived shelf on Home",
+            if s.nav.show_archived { "Hide Archived Projects" } else { "Show Archived Projects" },
+            "Toggle archived projects in Feed sidebar",
         ),
-        (PaletteAction::OpenSettings, "Open Settings", "Appearance, order, agent setup · ⌘,"),
+        (PaletteAction::OpenSettings, "Open Settings", "Appearance, notifications, agent setup · ⌘,"),
     ];
     for (action, title, subtitle) in commands {
         if matches!(action, PaletteAction::MarkAllRead) && s.unseen_count() == 0 {
@@ -759,9 +667,9 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
             });
         }
     }
-    if !q.is_empty() && s.search_snapshot_query == q {
-        for u in s.search_hits.iter().take(5) {
-            let proj = s.summary(u.project_id).map(|sum| sum.project.name.as_str()).unwrap_or("Project");
+    if !q.is_empty() && s.search.snapshot_query == q {
+        for u in s.search.hits.iter().take(5) {
+            let proj = s.summary(u.project_id).map_or("Project", |sum| sum.project.name.as_str());
             let preview = feed::first_line(&u.body, 52);
             let subtitle = format!("{proj} · {} · {}", u.agent, ago(u.created_at, s.now));
             items.push(PaletteItem {
@@ -780,11 +688,11 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
 pub fn move_palette(s: &mut State, delta: isize, tx: &mut Tx) {
     let len = palette_items(s).len();
     if len == 0 {
-        s.palette_index = 0;
+        s.search.palette_index = 0;
         return;
     }
-    s.palette_index = (s.palette_index.min(len - 1) as isize + delta).rem_euclid(len as isize) as usize;
-    tx.scroll_into_view(format!("pal-{}", s.palette_index));
+    s.search.palette_index = (s.search.palette_index.min(len - 1) as isize + delta).rem_euclid(len as isize) as usize;
+    tx.scroll_into_view(format!("pal-{}", s.search.palette_index));
 }
 
 pub fn run_palette(s: &mut State, tx: &mut Tx) {
@@ -792,40 +700,41 @@ pub fn run_palette(s: &mut State, tx: &mut Tx) {
     if items.is_empty() {
         return;
     }
-    let idx = s.palette_index.min(items.len() - 1);
-    execute_palette_action(s, items[idx].action.clone(), tx);
+    let idx = s.search.palette_index.min(items.len() - 1);
+    execute_palette_action(s, &items[idx].action, tx);
 }
 
-fn execute_palette_action(s: &mut State, action: PaletteAction, tx: &mut Tx) {
+fn execute_palette_action(s: &mut State, action: &PaletteAction, tx: &mut Tx) {
     s.close_palette();
     match action {
-        PaletteAction::OpenProject(id) => s.open_project(id),
-        PaletteAction::OpenUpdate(pid, uid) => s.open_project_at(pid, Some(uid)),
-        PaletteAction::GoHome => s.select_tab(Tab::Home, tx),
+        PaletteAction::OpenProject(id) => s.open_project(*id),
+        PaletteAction::OpenUpdate(pid, uid) => s.open_project_at(*pid, Some(*uid)),
         PaletteAction::GoFeed => s.select_tab(Tab::Feed, tx),
         PaletteAction::GoNotebook => s.select_tab(Tab::Notebook, tx),
         PaletteAction::GoCurator => s.open_curator(tx),
+        PaletteAction::GoSkills => s.select_tab(Tab::Skills, tx),
         PaletteAction::OpenPage(id) => {
             s.select_tab(Tab::Notebook, tx);
-            s.notebook_open_page(id);
+            s.notebook_open_page(*id);
         }
         PaletteAction::MarkAllRead => s.mark_all_seen(),
         PaletteAction::ToggleArchived => {
-            s.show_archived = !s.show_archived;
-            s.select_tab(Tab::Home, tx);
+            s.nav.show_archived = !s.nav.show_archived;
+            s.feed_pane.set_open(true);
+            s.select_tab(Tab::Feed, tx);
         }
-        PaletteAction::OpenSettings => s.settings_open = true,
+        PaletteAction::OpenSettings => s.nav.settings_open = true,
     }
 }
 
 pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
-    if !s.palette_open {
+    if !s.search.palette_open {
         return None;
     }
     let items = palette_items(s);
-    let selected = if items.is_empty() { 0 } else { s.palette_index.min(items.len() - 1) };
+    let selected = if items.is_empty() { 0 } else { s.search.palette_index.min(items.len() - 1) };
 
-    let input = text_input(&s.palette_query, style::BODY)
+    let input = text_input(&s.search.palette_query, style::BODY)
         .key("palette-input")
         .label("Quick jump search")
         .single_line()
@@ -835,8 +744,8 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
         .caret(p.text, p.selection)
         .placeholder("Jump to a project, action, or past update…", p.text_3)
         .on_edit(|s: &mut State| {
-            s.palette_index = 0;
-            &mut s.palette_query
+            s.search.palette_index = 0;
+            &mut s.search.palette_query
         })
         .on_submit(run_palette)
         .on_input_key(|s: &mut State, e: &KeyEvent, tx: &mut Tx| match e.key {
@@ -855,8 +764,8 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
             _ => false,
         });
 
-    let q = s.palette_query.text.trim();
-    let searching = !q.is_empty() && s.search_snapshot_query != q;
+    let q = s.search.palette_query.text.trim();
+    let searching = !q.is_empty() && s.search.snapshot_query != q;
     let item_count = items.len();
     let mut list = col().w_full().gap(2.0).padding(8.0);
     if items.is_empty() {
@@ -879,7 +788,7 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
                 .fill(if active { p.hover } else { p.card.alpha(0.0) })
                 .hover(p.hover)
                 .cursor(Cursor::Pointer)
-                .on_press_tx(move |s: &mut State, tx| execute_palette_action(s, action.clone(), tx));
+                .on_press_tx(move |s: &mut State, tx| execute_palette_action(s, &action, tx));
 
             if let Some(pid) = item.project_id
                 && let Some(sum) = s.summary(pid)
@@ -984,14 +893,7 @@ pub fn toasts(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                 t = t.icon(&toast_kit, toast_kit.glyph.check).action(&toast_kit, "Undo", true, move |s: &mut State, _tx: &mut Tx| {
                     s.dismiss_toast(tid);
                     let standing = if was_archived { Standing::Archived } else { Standing::Current };
-                    if let Some(page) = s.notebook.pages.iter_mut().find(|p| p.id == page_id) {
-                        page.standing = standing;
-                    }
-                    s.notebook.open = Some(page_id);
-                    s.notebook.sync_tree();
-                    if let Some(w) = &s.watcher {
-                        w.notebook(crate::watch::NotebookOp::SetStanding(page_id, standing));
-                    }
+                    s.set_page_standing(page_id, standing, true);
                 });
             }
             ToastKind::UndoDismiss { update_id } => {
@@ -1024,7 +926,7 @@ pub fn toasts(s: &State, p: &Palette, k: &Kit) -> Option<El> {
 }
 
 pub fn delete_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
-    let uid = s.delete_confirm?;
+    let uid = s.nav.delete_confirm?;
     let panel = col()
         .key("delete-confirm")
         .role("dialog")
@@ -1037,7 +939,7 @@ pub fn delete_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
         .border(1.0, p.hairline)
         .shadow(18.0, 60.0, oklch(0.0, 0.0, 0.0).alpha(if p.dark { 0.5 } else { 0.18 }))
         .transition(Transition::scale(0.96).combined(Transition::opacity()))
-        .modal(true, |s: &mut State| s.delete_confirm = None)
+        .modal(true, |s: &mut State| s.nav.delete_confirm = None)
         .child(text("Delete this update?").font(style::HEADING).color(p.text))
         .child(text("This deletes the update and its attached media. You can't undo it.").font(style::META).color(p.text_3).wrap())
         .child(
@@ -1045,7 +947,7 @@ pub fn delete_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
                 .w_full()
                 .gap(8.0)
                 .child(rune::spacer())
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.delete_confirm = None).build(k))
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.nav.delete_confirm = None).build(k))
                 .child(Button::new("Delete").variant(ButtonVariant::Danger).on_press(move |s: &mut State| s.delete_update(uid)).build(k)),
         );
 
@@ -1054,54 +956,18 @@ pub fn delete_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SettingsPage {
-    #[default]
-    General,
-    Projects,
-    Agents,
-    Curator,
-    Storage,
-}
-
-impl SettingsPage {
-    const ALL: [SettingsPage; 5] = [Self::General, Self::Projects, Self::Agents, Self::Curator, Self::Storage];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::General => "General",
-            Self::Projects => "Projects & Updates",
-            Self::Agents => "Connected Tools",
-            Self::Curator => "Curator",
-            Self::Storage => "Storage",
-        }
-    }
-}
-
 pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
-    if !s.settings_open {
+    if !s.nav.settings_open {
         return;
     }
     let st = s.settings;
-    let theme = SegmentedControl::new(&["System", "Light", "Dark"], Some(st.theme as usize))
+    let theme = SegmentedControl::new(&Theme::ALL.map(Theme::label), Some(st.theme.index()))
         .label("Theme")
         .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
-            s.settings.theme = [Theme::System, Theme::Light, Theme::Dark][i];
-            s.save_settings();
-        })
-        .build(k);
-    let size = SegmentedControl::new(&["Small", "Medium", "Large"], Some(st.orb_size as usize))
-        .label("Orb size")
-        .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
-            s.settings.orb_size = [OrbSize::Small, OrbSize::Medium, OrbSize::Large][i];
-            s.save_settings();
-        })
-        .build(k);
-    let order = SegmentedControl::new(&["Recent", "Name"], Some(st.order as usize))
-        .label("Order")
-        .on_pick(|s: &mut State, i: usize, _: &mut Tx| {
-            s.settings.order = [Order::Recent, Order::Name][i];
-            s.save_settings();
+            if let Some(theme) = Theme::from_index(i) {
+                s.settings.theme = theme;
+                s.save_settings();
+            }
         })
         .build(k);
     let folders = Switch::new(st.show_folders)
@@ -1141,28 +1007,16 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
         );
 
     let mut pops = Vec::new();
-    let page = match s.settings_page {
+    let page = match s.nav.settings_page {
         SettingsPage::General => col().w_full().gap(28.0).child(curator_settings::header(p, "General", "")).child(curator_settings::group(
             p,
             None,
             vec![
                 curator_settings::labeled(p, "Theme", None, theme),
-                curator_settings::labeled(p, "Orb size", None, size),
                 curator_settings::labeled(p, "New update banners", Some("A macOS notification when an agent posts"), notify),
+                curator_settings::labeled(p, "Show folder names", Some("Under renamed projects in Feed"), folders),
             ],
         )),
-        SettingsPage::Projects => col()
-            .w_full()
-            .gap(28.0)
-            .child(curator_settings::header(p, "Projects & Updates", "How projects are sorted and named on Home."))
-            .child(curator_settings::group(
-                p,
-                None,
-                vec![
-                    curator_settings::labeled(p, "Order", None, order),
-                    curator_settings::labeled(p, "Show folder names", Some("Under projects you renamed"), folders),
-                ],
-            )),
         SettingsPage::Agents => col()
             .w_full()
             .gap(28.0)
@@ -1187,7 +1041,7 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
         col().key("settings-nav").w(200.0).h_full().gap(2.0).px(12.0).pt(20.0).pb(16.0).fill(p.bg).role("tablist").label("Settings pages");
     nav = nav.child(text("Settings").font(style::HEADING).color(p.text).px(10.0).pb(14.0));
     for page in SettingsPage::ALL {
-        let current = s.settings_page == page;
+        let current = s.nav.settings_page == page;
         nav = nav.child(
             row()
                 .key(format!("settings-nav-{page:?}"))
@@ -1204,8 +1058,9 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
                 .fill(if current { p.hover } else { rune::Color::TRANSPARENT })
                 .hover(p.hover)
                 .on_press(move |s: &mut State| {
-                    s.settings_page = page;
+                    s.nav.settings_page = page;
                     s.curator.close_select();
+                    s.agents.commit_nickname_edit();
                 })
                 .child(text(page.label()).font(if current { style::NAME } else { style::BODY }).color(if current {
                     p.text
@@ -1229,7 +1084,7 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
-        .child(col().w_full().px(36.0).pt(4.0).pb(32.0).child(page).key(format!("settings-page-{:?}", s.settings_page)))
+        .child(col().w_full().px(36.0).pt(4.0).pb(32.0).child(page).key(format!("settings-page-{:?}", s.nav.settings_page)))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(12.0);
 
@@ -1270,55 +1125,46 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
     layer.extend(pops);
 }
 
-pub fn open_agent_setup(s: &mut State, _tx: &mut Tx) {
-    s.settings_page = SettingsPage::Agents;
-    s.settings_open = true;
+const AGENTS_SECTION_KEY: &str = "settings-agents";
+
+fn tool_account_label(s: &State, tool: Tool) -> Option<&str> {
+    tool.account_backend().and_then(|backend| s.curator_sign_in.account_label(backend))
 }
 
-const AGENTS_SECTION_KEY: &str = "settings-agents";
+fn tool_context_detail(tool: Tool, has_nickname: bool, account: Option<&str>) -> Option<String> {
+    match (has_nickname, account) {
+        (true, Some(account)) => Some(format!("{} · {account}", tool.name())),
+        (true, None) => Some(tool.name().to_string()),
+        (false, Some(account)) => Some(account.to_string()),
+        (false, None) => None,
+    }
+}
+
+pub(crate) fn tool_account_detail(s: &State, tool: Tool) -> Option<String> {
+    tool_context_detail(tool, s.agents.has_nickname(tool), tool_account_label(s, tool))
+}
 
 fn agents_section(s: &State, p: &Palette, k: &Kit) -> El {
     let note = |t: &str| text(t.to_string()).font(style::META).color(p.text_3).wrap();
-    let mut rows = vec![note("Connecting a tool adds Feeder's MCP server and two skills to its settings.")];
-    match &s.agents.rows {
-        None => rows.push(note("Looking for tools on this Mac…")),
+    let empty_note = |t: String| text(t).font(style::BODY).color(p.text_3).wrap().px(16.0).py(12.0);
+    let mut missing_note = None;
+    let tool_rows: Vec<El> = match &s.agents.rows {
+        None => vec![empty_note("Looking for tools on this Mac…".into())],
         Some(found) if found.is_empty() => {
             let supported: Vec<&str> = Tool::ALL.into_iter().map(Tool::name).collect();
-            rows.push(note(&format!(
+            vec![empty_note(format!(
                 "None of the supported tools ({}) were found. Paste the MCP config below into your tool instead, or click Scan Again after installing one.",
                 supported.join(", ")
-            )));
+            ))]
         }
         Some(found) => {
-            rows.extend(found.iter().map(|(tool, link)| agent_row(s, p, k, *tool, link)));
             let missing: Vec<&str> = Tool::ALL.into_iter().filter(|t| !found.iter().any(|(f, _)| f == t)).map(Tool::name).collect();
             if !missing.is_empty() {
-                rows.push(note(&format!("Not detected on this Mac: {}.", missing.join(", "))));
+                missing_note = Some(format!("Not detected on this Mac: {}.", missing.join(", ")));
             }
+            found.iter().map(|(tool, link)| agent_row(s, p, k, *tool, link)).collect()
         }
-    }
-    let copy_label = if s.is_copied(CopyTarget::McpConfig) { "Copied" } else { "Copy Config" };
-    rows.push(
-        row()
-            .w_full()
-            .gap(12.0)
-            .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text("Another tool").font(style::NAME).color(p.text))
-                    .child(text("Paste this MCP config into its settings").font(style::META).color(p.text_3).truncate()),
-            )
-            .child(bar_button("copy-mcp", copy_label, p).label("Copy MCP config").border(1.0, p.hairline).on_press_tx(
-                |s: &mut State, tx: &mut Tx| {
-                    tx.copy(setup::mcp_json(&setup::feeder_binary()));
-                    s.mark_copied(CopyTarget::McpConfig);
-                },
-            )),
-    );
-    rows.push(note("Restart a tool after connecting or disconnecting it. Then ask an agent in any project to post a Feeder update."));
+    };
     let scanning = s.agents.is_scanning();
     let rescan = Button::new(if scanning { "Scanning…" } else { "Scan Again" })
         .variant(ButtonVariant::GhostMuted)
@@ -1327,7 +1173,29 @@ fn agents_section(s: &State, p: &Palette, k: &Kit) -> El {
         .on_press(|s: &mut State| s.rescan_clis())
         .build(k)
         .key("agents-rescan");
-    section_with_action(p, "Tools on this Mac", rescan, rows).key(AGENTS_SECTION_KEY)
+    let copy_label = if s.is_copied(CopyTarget::McpConfig) { "Copied" } else { "Copy Config" };
+    let copy_button = Button::new(copy_label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| {
+            tx.copy(setup::mcp_json(&setup::feeder_binary()));
+            s.mark_copied(CopyTarget::McpConfig);
+        })
+        .build(k)
+        .key("copy-mcp");
+    let another_row = curator_settings::labeled(p, "Another tool", Some("Paste this MCP config into its settings"), copy_button);
+
+    let mut out = col().key(AGENTS_SECTION_KEY).w_full().gap(12.0).child(curator_settings::group_with_action(
+        p,
+        "Tools on this Mac",
+        rescan,
+        tool_rows,
+    ));
+    if let Some(missing) = missing_note {
+        out = out.child(note(&missing));
+    }
+    out.child(curator_settings::group(p, None, vec![another_row]))
+        .child(note("Connecting adds Feeder’s MCP server and two skills. Restart a tool after connecting or disconnecting it, then ask an agent in any project to post an update."))
 }
 
 fn agent_row(s: &State, p: &Palette, k: &Kit, tool: Tool, link: &Link) -> El {
@@ -1351,34 +1219,115 @@ fn agent_row(s: &State, p: &Palette, k: &Kit, tool: Tool, link: &Link) -> El {
         Link::Connected => action("Disconnect", ButtonVariant::GhostMuted, false),
         Link::Missing => action("Connect", ButtonVariant::Outline, true),
         Link::Outdated => action("Update", ButtonVariant::Outline, true),
+        Link::Manual => text("Edit by hand".to_string()).font(style::META).color(p.text_3),
         Link::Failed { action: failed_action, .. } => action("Try Again", ButtonVariant::Outline, *failed_action == ToolAction::Connect),
         Link::Connecting => busy("Connecting…"),
         Link::Disconnecting => busy("Disconnecting…"),
     };
+    let editing_this = s.agents.editing_tool() == Some(tool);
+    let can_rename = !editing_this && matches!(link, Link::Connected | Link::Outdated | Link::Manual);
+    let mut trailing = row().gap(6.0).center_y();
+    if can_rename {
+        trailing = trailing.child(
+            Button::new("Rename")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                    s.agents.start_nickname_edit(tool);
+                    tx.focus_when_shown(format!("agent-nick-{}", tool.id()), false);
+                })
+                .build(k)
+                .key(format!("agent-rename-{}", tool.id())),
+        );
+    }
+    trailing = trailing.child(control);
+
+    let detail = tool_account_detail(s, tool);
+    let with_detail = |base: &str| match &detail {
+        Some(d) => format!("{base} · {d}"),
+        None => base.to_string(),
+    };
     let status = |t: String, color| text(t).font(style::META).color(color).truncate();
     let state = match link {
-        Link::Connected => {
-            Some(row().gap(6.0).center_y().child(el().size(6.0, 6.0).radius(3.0).fill(p.live)).child(status("Connected".into(), p.text_2)))
-        }
-        Link::Outdated => Some(row().child(status("Set up for another copy of Feeder".into(), p.text_3))),
+        Link::Connected => Some(
+            row()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(p.live))
+                .child(status(with_detail("Connected"), p.text_2)),
+        ),
+        Link::Outdated => Some(row().min_w(0.0).child(status(with_detail("Set up for another copy of Feeder"), p.text_3))),
+        Link::Manual => Some(row().min_w(0.0).child(status(with_detail("Couldn't read the config; fix it by hand"), p.text_3))),
         Link::Failed { reason, .. } => {
             Some(row().min_w(0.0).child(status(format!("Couldn’t change it: {reason}"), k.c.danger.fg).help(reason.clone())))
         }
-        _ => None,
+        Link::Missing | Link::Connecting | Link::Disconnecting => detail.map(|d| row().min_w(0.0).child(status(d, p.text_3))),
     };
-    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(text(tool.name()).font(style::NAME).color(p.text).truncate());
+    let mut words = col().grow(1.0).min_w(0.0).gap(2.0).child(text(s.agents.display_name(tool)).font(style::NAME).color(p.text).truncate());
     if let Some(state) = state {
         words = words.child(state);
     }
-    row()
-        .key(format!("agent-{}", tool.id()))
+    let header = row()
         .w_full()
-        .min_h(36.0)
+        .min_h(28.0)
         .gap(12.0)
         .center_y()
         .child(el().size(20.0, 20.0).center().child(agents::mark(tool.name(), p, 18.0, s.agent_icon(tool.name()))))
         .child(words)
-        .child(control)
+        .child(trailing);
+
+    let mut card = col().key(format!("agent-{}", tool.id())).w_full().gap(10.0).px(16.0).py(12.0).child(header);
+    if editing_this {
+        let edit = s.agents.nickname_edit(tool).cloned().unwrap_or_else(|| TextEdit::new(""));
+        let mut input = TextInput::new(&edit)
+            .label(format!("Nickname for {}", tool.name()))
+            .placeholder("Personal, Work, account label…")
+            .width(None)
+            .on_edit(move |s: &mut State| s.agents.nickname_edit_mut(tool))
+            .on_change(move |s: &mut State, _| s.agents.on_nickname_change(tool))
+            .on_action(move |s: &mut State, _| s.agents.clear_nickname_edit(tool))
+            .on_submit(move |s: &mut State, tx: &mut Tx| {
+                s.agents.commit_nickname_edit();
+                tx.focus_when_shown(format!("agent-rename-{}", tool.id()), false);
+            })
+            .on_key(move |s: &mut State, e: &KeyEvent, tx: &mut Tx| {
+                if matches!(e.key, Key::Escape) {
+                    s.agents.cancel_nickname_edit();
+                    tx.focus_when_shown(format!("agent-rename-{}", tool.id()), false);
+                    return true;
+                }
+                false
+            });
+        if !edit.text.is_empty() {
+            input = input.clear_button();
+        }
+        let editor = col()
+            .w_full()
+            .pl(32.0)
+            .gap(6.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(input.build(k).key(format!("agent-nick-{}", tool.id())).grow(1.0).min_w(0.0))
+                    .child(
+                        Button::new("Done")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                                s.agents.commit_nickname_edit();
+                                tx.focus_when_shown(format!("agent-rename-{}", tool.id()), false);
+                            })
+                            .build(k)
+                            .key(format!("agent-nick-done-{}", tool.id())),
+                    ),
+            )
+            .child(text("Leave blank to show the default tool name.").font(style::META).color(p.text_3));
+        card = card.child(editor);
+    }
+    card
 }
 
 fn cli_section(s: &State, p: &Palette, k: &Kit) -> El {
@@ -1420,11 +1369,13 @@ fn cli_section(s: &State, p: &Palette, k: &Kit) -> El {
         .key("settings-cli-row")
         .w_full()
         .min_h(36.0)
+        .px(16.0)
+        .py(12.0)
         .gap(12.0)
         .center_y()
         .child(col().grow(1.0).min_w(0.0).gap(2.0).child(text("feeder").font(style::NAME).color(p.text)).child(detail))
         .child(control);
-    section(p, "Command line tool", vec![cli_row])
+    curator_settings::group(p, Some("Command line tool"), vec![cli_row])
 }
 
 fn uninstall_section(s: &State, p: &Palette, k: &Kit) -> El {
@@ -1455,21 +1406,26 @@ fn uninstall_section(s: &State, p: &Palette, k: &Kit) -> El {
 }
 
 fn section(p: &Palette, title: &str, rows: Vec<El>) -> El {
-    section_header(p, title, None, rows)
-}
-
-fn section_with_action(p: &Palette, title: &str, action: El, rows: Vec<El>) -> El {
-    section_header(p, title, Some(action), rows)
-}
-
-fn section_header(p: &Palette, title: &str, action: Option<El>, rows: Vec<El>) -> El {
-    let mut head = row().w_full().center_y().gap(8.0).child(text(title.to_string()).font(style::NAME).color(p.text_2));
-    if let Some(a) = action {
-        head = head.child(rune::spacer()).child(a);
-    }
+    let head = row().w_full().center_y().gap(8.0).child(text(title.to_string()).font(style::NAME).color(p.text_2));
     let mut c = col().w_full().gap(12.0).child(head);
     for r in rows {
         c = c.child(r);
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_context_detail_combines_nickname_tool_name_and_account() {
+        assert_eq!(
+            tool_context_detail(Tool::ClaudeCode, true, Some("alex@example.com · Team")).as_deref(),
+            Some("Claude Code · alex@example.com · Team")
+        );
+        assert_eq!(tool_context_detail(Tool::Cursor, true, None).as_deref(), Some("Cursor"));
+        assert_eq!(tool_context_detail(Tool::Codex, false, Some("alex@example.com · Plus")).as_deref(), Some("alex@example.com · Plus"));
+        assert_eq!(tool_context_detail(Tool::Cursor, false, None), None);
+    }
 }

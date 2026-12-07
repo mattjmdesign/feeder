@@ -25,7 +25,7 @@ so it opens instantly and stays small. Your Feed and Library are stored on your 
 Supported tools: Claude Code, Claude Desktop, Codex, Cursor, Antigravity, T3 Code and OpenCode.
 For any other tool, **Copy Config** gives you a snippet to paste into its MCP settings.
 Connect adds Feeder to the tool's settings and installs Feeder's agent guides. Connected tools
-can read and change your Feed and Library. Feeder keeps the first copy of settings files it
+can read and change your Feed, Library and Skills hub. Feeder keeps the first copy of settings files it
 edits directly as a `.feeder-backup` file beside the original.
 
 Feeder checks for new versions and offers to install them. [CHANGELOG.md](CHANGELOG.md) lists
@@ -102,6 +102,44 @@ feeder dismiss         # clear an open Needs you flag on this project
 
 `feeder --help` lists every command.
 
+### Skills
+
+Feeder keeps one shared Skills hub and serves it over the same MCP connection. A skill is a
+folder with a `SKILL.md` and optional supporting files, the format Claude Code, Codex, OpenCode
+and other agents already use.
+
+Gather the skills already installed on this Mac:
+
+```sh
+feeder skills install          # scan every detected agent folder
+feeder skills install --from ~/.claude/skills/rust-best-practices
+feeder skills list
+```
+
+Each skill remembers the folder it came from. Point `--from` at the checkout your tool installs
+from and updates flow from there. `feeder skills check` shows which have upstream changes, and
+`feeder skills update` refreshes them. A skill you edited locally is kept and reported instead of
+overwritten (`--force` replaces it). `feeder skills remove <name> --yes` removes one, and
+`feeder skills create` adds a hand-written one.
+
+The Skills tab in the app groups the hub by the package each skill came from, such as
+`emilkowalski/skills`. Packages installed with the `skills` CLI are read from its
+`.skill-lock.json`; git checkouts use their GitHub remote.
+
+Connected agents use the hub through `feeder mcp` without downloading anything into their own
+tool. `list_skills` with `query` returns the best matches for a task, with `package` it lists one
+package, and with neither it gives an overview of packages. `get_feed` with `task` suggests up to
+three skills alongside Library notes. `read_skill` loads a skill, `read_skill_file` reads its
+supporting files, `skills_status` checks upstreams, and `manage_skills` installs, updates, removes
+or creates. Feeder leaves out skills the connected tool already loads from its own skills folder,
+so agents don't see them twice. The server also implements the official
+[Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) extension
+(`skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) for clients that
+support it.
+
+Skills → Activity in the app shows how agents use the hub: which tools connected, what they
+searched for, what came back, and which skills they loaded. The log stays on this Mac.
+
 ## Privacy
 
 Your projects, updates and screenshots are saved in `~/Library/Application Support/feeder` on your
@@ -133,7 +171,8 @@ have a CLI link or agent guide that you can remove manually after checking its l
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) to build and run Feeder from source. [AGENTS.md](AGENTS.md)
-has the project's conventions and the checks to run before a pull request.
+has the project's conventions and the checks to run before a pull request. [docs/core-api.md](docs/core-api.md)
+covers the store's error, transaction and panic contracts.
 
 ## License
 

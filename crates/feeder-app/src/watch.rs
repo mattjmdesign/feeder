@@ -2,20 +2,21 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
+use feeder_core::skills::SkillEvent;
 use feeder_core::{
     Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter, ProjectSummary,
-    Proposal, Reply, Settings, Standing, Store, WorkingTree, now_ms, read_working_tree,
+    Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
 };
+use feeder_gardener::GardenerStoreExt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Want {
     pub project: Option<i64>,
     pub limit: usize,
     pub through_update: Option<i64>,
-    pub files: bool,
     pub visible: bool,
 }
 
@@ -39,6 +40,8 @@ enum Msg {
     Timeline(usize),
     CuratorChat(Option<i64>),
     SetBackends(Vec<Backend>),
+    SyncSkills,
+    ClearSkillActivity,
 }
 
 #[derive(Clone, Debug)]
@@ -63,6 +66,20 @@ pub enum NotebookOp {
     DeleteChat(i64),
 }
 
+enum WriteOp {
+    Rename { id: i64, name: String },
+    Brief { id: i64, body: Option<String> },
+    Archived { id: i64, archived: bool },
+    Pinned { id: i64, pinned: bool },
+    Seen(i64),
+    AllSeen,
+    Attention { id: i64, dismissed: bool },
+    Edit { id: i64, body: String },
+    Delete(i64),
+    Reply { update_id: i64, body: String },
+    Notebook(NotebookOp),
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct GardenerView {
     pub changes: Vec<Change>,
@@ -76,6 +93,7 @@ pub struct GardenerView {
 }
 
 const GARDENER_LIST: usize = 30;
+const SKILL_ACTIVITY_SHOWN: usize = 300;
 
 fn gardener_view(s: &Store, backends: &[Backend], chat_run: Option<i64>) -> feeder_core::Result<GardenerView> {
     let mut changes = s.changes(Some(GARDENER), None, GARDENER_LIST)?;
@@ -86,12 +104,13 @@ fn gardener_view(s: &Store, backends: &[Backend], chat_run: Option<i64>) -> feed
         }
     }
     if let Some(run_id) = chat_run {
-        for p in s.curator_proposals_for_chat(run_id)? {
+        let runs = feeder_gardener::GardenerStore::new(s)?;
+        for p in s.curator_proposals_for_chat(&runs, run_id)? {
             if !proposals.iter().any(|existing| existing.id == p.id) {
                 proposals.push(p);
             }
         }
-        for c in s.curator_changes_for_chat(run_id)? {
+        for c in s.curator_changes_for_chat(&runs, run_id)? {
             if !changes.iter().any(|existing| existing.id == c.id) {
                 changes.push(c);
             }
@@ -109,6 +128,21 @@ fn gardener_view(s: &Store, backends: &[Backend], chat_run: Option<i64>) -> feed
     })
 }
 
+#[derive(Default)]
+struct Loaded {
+    projects: Vec<ProjectSummary>,
+    feed: Vec<FeedUpdate>,
+    timeline: Vec<FeedUpdate>,
+    replies: HashMap<i64, Vec<Reply>>,
+    review_statuses: HashMap<i64, FeedReviewStatus>,
+    search_hits: Vec<FeedUpdate>,
+    pages: Option<Vec<Page>>,
+    skills: Vec<Skill>,
+    skill_activity: Vec<SkillEvent>,
+    gardener: GardenerView,
+}
+
+#[derive(Default)]
 pub struct Snapshot {
     pub projects: Vec<ProjectSummary>,
     pub want: Want,
@@ -120,48 +154,91 @@ pub struct Snapshot {
     pub search_query: String,
     pub search_hits: Vec<FeedUpdate>,
     pub pages: Option<Vec<Page>>,
+    pub skills: Option<Vec<Skill>>,
+    pub skill_activity: Option<Vec<SkillEvent>>,
     pub gardener: Option<GardenerView>,
     pub agent_apps: Vec<(String, PathBuf)>,
     pub error: Option<String>,
     pub mutation_error: Option<String>,
     pub created_page: Option<i64>,
+    pub skills_sync_message: Option<String>,
     pub failed_writes: Vec<FailedWrite>,
 }
 
-#[derive(Default)]
-struct FilesRefresh {
-    project: Option<i64>,
-    scanned_at: Option<Instant>,
-    published: Option<(Instant, WorkingTree)>,
+fn failed_write(op: WriteOp) -> Option<FailedWrite> {
+    match op {
+        WriteOp::Brief { id, body } => Some(FailedWrite::Brief { project_id: id, body }),
+        WriteOp::Edit { id, body } => Some(FailedWrite::EditUpdate { update_id: id, body }),
+        WriteOp::Reply { update_id, body } => Some(FailedWrite::Reply { update_id, body }),
+        WriteOp::Notebook(NotebookOp::Create(draft)) => Some(FailedWrite::CreatePage(draft)),
+        WriteOp::Notebook(NotebookOp::Revise(id, draft)) => Some(FailedWrite::RevisePage { id, draft }),
+        _ => None,
+    }
 }
 
-impl FilesRefresh {
-    fn select(&mut self, want: Want) {
-        let project = want.project.filter(|_| want.files);
-        if self.project != project {
-            *self = Self { project, ..Self::default() };
-        }
-    }
-
-    fn poll(&mut self, now: Instant, read: impl FnOnce(i64) -> Option<WorkingTree>) -> Option<(i64, WorkingTree)> {
-        let id = self.project?;
-        if self.scanned_at.is_some_and(|last| now.duration_since(last) < Duration::from_secs(2)) {
-            return None;
-        }
-        self.scanned_at = Some(now);
-        let mut tree = read(id)?;
-        if let Some((last, previous)) = &self.published
-            && now.duration_since(*last) < Duration::from_secs(30)
-        {
-            let read_at = tree.read_at;
-            tree.read_at = previous.read_at;
-            if tree == *previous {
-                return None;
+fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &mut Option<i64>) -> Option<String> {
+    match op {
+        WriteOp::Rename { id, name } => s.rename_project(id, &name).err().map(|e| format!("Rename failed: {e}")),
+        WriteOp::Brief { id, body } => match s.set_project_brief(id, body.as_deref()) {
+            Ok(()) => None,
+            Err(e) => {
+                failed.push(FailedWrite::Brief { project_id: id, body });
+                Some(format!("Brief update failed: {e}"))
             }
-            tree.read_at = read_at;
+        },
+        WriteOp::Archived { id, archived } => s.set_archived(id, archived).err().map(|e| format!("Archive failed: {e}")),
+        WriteOp::Pinned { id, pinned } => s.set_pinned(id, pinned).err().map(|e| format!("Pin failed: {e}")),
+        WriteOp::Seen(id) => s.mark_seen(id).err().map(|e| format!("Mark read failed: {e}")),
+        WriteOp::AllSeen => s.mark_all_seen().err().map(|e| format!("Mark read failed: {e}")),
+        WriteOp::Attention { id, dismissed } => {
+            let result = if dismissed { s.dismiss_attention(id) } else { s.undismiss_attention(id) };
+            result.err().map(|e| format!("Dismiss failed: {e}"))
         }
-        self.published = Some((now, tree.clone()));
-        Some((id, tree))
+        WriteOp::Edit { id, body } => match s.edit_update(id, &body) {
+            Ok(_) => None,
+            Err(e) => {
+                failed.push(FailedWrite::EditUpdate { update_id: id, body });
+                Some(format!("Edit failed: {e}"))
+            }
+        },
+        WriteOp::Delete(id) => s.delete_update(id).err().map(|e| format!("Delete failed: {e}")),
+        WriteOp::Reply { update_id, body } => match s.add_reply(update_id, "You", true, &body) {
+            Ok(_) => None,
+            Err(e) => {
+                failed.push(FailedWrite::Reply { update_id, body });
+                Some(format!("Reply failed: {e}"))
+            }
+        },
+        WriteOp::Notebook(op) => {
+            let result = match op {
+                NotebookOp::Create(draft) => match s.create_page(draft.clone(), "You", None, OnSimilar::Allow) {
+                    Ok(page) => {
+                        *created = Some(page.id);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        failed.push(FailedWrite::CreatePage(draft));
+                        Err(e)
+                    }
+                },
+                NotebookOp::Revise(id, draft) => match s.revise_page(id, draft.clone(), "You") {
+                    Ok(_) => Ok(()),
+                    Err(e) => {
+                        failed.push(FailedWrite::RevisePage { id, draft });
+                        Err(e)
+                    }
+                },
+                NotebookOp::ToggleTask(id, task_index, checked) => s.toggle_page_task(id, task_index, checked).map(|_| ()),
+                NotebookOp::SetStanding(id, standing) => s.set_page_standing(id, standing),
+                NotebookOp::Delete(id) => s.delete_page(id),
+                NotebookOp::Revert(id) => s.revert_change(id, HUMAN_AUTHOR).map(|_| ()),
+                NotebookOp::ApplyProposal(id) => s.apply_curator_proposal(id).map(|_| ()),
+                NotebookOp::DismissProposal(id) => s.dismiss_curator_proposal(id).map(|_| ()),
+                NotebookOp::FlagUpdate(update_id) => s.flag_update_for_notebook(update_id, HUMAN_AUTHOR).map(|_| ()),
+                NotebookOp::DeleteChat(run_id) => s.delete_curator_chat(run_id),
+            };
+            result.err().map(|e| format!("Library change failed: {e}"))
+        }
     }
 }
 
@@ -169,321 +246,208 @@ impl FilesRefresh {
 pub struct Watcher {
     tx: Sender<Msg>,
     latest: Arc<Mutex<Option<Snapshot>>>,
-    files: Arc<Mutex<Option<(i64, WorkingTree)>>>,
 }
 
 impl Watcher {
-    pub fn start(wake: rune::Waker) -> Watcher {
+    pub fn start(wake: rune::Waker) -> std::io::Result<Watcher> {
         let (tx, rx) = mpsc::channel::<Msg>();
         let latest = Arc::new(Mutex::new(None));
         let slot = latest.clone();
-        let files = Arc::new(Mutex::new(None));
-        let files_slot = files.clone();
-        std::thread::Builder::new()
-            .name("feeder-watch".into())
-            .spawn(move || {
-                let mut store = None;
-                let mut want = Want::default();
-                let mut files_refresh = FilesRefresh::default();
-                let mut search_query = String::new();
-                let mut timeline_limit = TIMELINE_PAGE;
-                let mut curator_chat: Option<i64> = None;
-                let mut apps: HashMap<String, Option<PathBuf>> = Default::default();
-                let mut seen: Option<i64> = None;
-                let mut last_notebook_stamp: Option<(i64, i64, i64, i64)> = None;
-                let mut next_pulse_expiry: Option<i64> = None;
-                let mut dirty = true;
-                let mut backends = Backend::installed();
-                loop {
-                    let mut renames = Vec::new();
-                    let mut briefs = Vec::new();
-                    let mut archives = Vec::new();
-                    let mut pins = Vec::new();
-                    let mut seens = Vec::new();
-                    let mut mark_all = false;
-                    let mut dismissals = Vec::new();
-                    let mut edits = Vec::new();
-                    let mut deletes = Vec::new();
-                    let mut new_replies = Vec::new();
-                    let mut notebook_ops = Vec::new();
-                    let mut mutation_error: Option<String> = None;
-                    let mut created_page: Option<i64> = None;
-                    let mut failed_writes = Vec::new();
-                    let poll_interval = if want.visible { Duration::from_millis(400) } else { Duration::from_secs(2) };
-                    match rx.recv_timeout(poll_interval) {
-                        Ok(first) => {
-                            for msg in std::iter::once(first).chain(rx.try_iter()) {
-                                match msg {
-                                    Msg::Want(w) => {
-                                        want = w;
-                                        files_refresh.select(w);
-                                    }
-                                    Msg::Search(q) => search_query = q,
-                                    Msg::Timeline(n) => timeline_limit = timeline_limit.max(n),
-                                    Msg::CuratorChat(run_id) => curator_chat = run_id,
-                                    Msg::SetBackends(next) => backends = next,
-                                    Msg::Rename(id, name) => renames.push((id, name)),
-                                    Msg::SetBrief(id, brief) => briefs.push((id, brief)),
-                                    Msg::SetArchived(id, archived) => archives.push((id, archived)),
-                                    Msg::SetPinned(id, pinned) => pins.push((id, pinned)),
-                                    Msg::MarkSeen(id) => seens.push(id),
-                                    Msg::MarkAllSeen => mark_all = true,
-                                    Msg::SetAttentionDismissed(id, dismissed) => dismissals.push((id, dismissed)),
-                                    Msg::EditUpdate(id, body) => edits.push((id, body)),
-                                    Msg::DeleteUpdate(id) => deletes.push(id),
-                                    Msg::AddReply(update_id, body) => new_replies.push((update_id, body)),
-                                    Msg::Notebook(op) => notebook_ops.push(op),
-                                    Msg::SaveSettings(settings) => {
-                                        if let Err(e) = settings.save(&feeder_core::data_dir()) {
-                                            mutation_error = Some(format!("Couldn't save settings: {e}"));
-                                        }
+        std::thread::Builder::new().name("feeder-watch".into()).spawn(move || {
+            let mut store = None;
+            let mut want = Want::default();
+            let mut search_query = String::new();
+            let mut timeline_limit = TIMELINE_PAGE;
+            let mut curator_chat: Option<i64> = None;
+            let mut apps: HashMap<String, Option<PathBuf>> = Default::default();
+            let mut seen: Option<i64> = None;
+            let mut last_notebook_stamp: Option<feeder_core::NotebookStamp> = None;
+            let mut next_pulse_expiry: Option<i64> = None;
+            let mut dirty = true;
+            let mut backends = Backend::installed();
+            loop {
+                let mut writes = Vec::new();
+                let mut mutation_error: Option<String> = None;
+                let mut created_page: Option<i64> = None;
+                let mut skills_sync_message: Option<String> = None;
+                let mut sync_skills_now = false;
+                let mut clear_skill_activity = false;
+                let mut failed_writes = Vec::new();
+                let poll_interval = if want.visible { Duration::from_millis(400) } else { Duration::from_secs(2) };
+                match rx.recv_timeout(poll_interval) {
+                    Ok(first) => {
+                        for msg in std::iter::once(first).chain(rx.try_iter()) {
+                            match msg {
+                                Msg::Want(w) => want = w,
+                                Msg::Search(q) => search_query = q,
+                                Msg::Timeline(n) => timeline_limit = timeline_limit.max(n),
+                                Msg::CuratorChat(run_id) => curator_chat = run_id,
+                                Msg::SetBackends(next) => backends = next,
+                                Msg::SyncSkills => sync_skills_now = true,
+                                Msg::ClearSkillActivity => clear_skill_activity = true,
+                                Msg::Rename(id, name) => writes.push(WriteOp::Rename { id, name }),
+                                Msg::SetBrief(id, body) => writes.push(WriteOp::Brief { id, body }),
+                                Msg::SetArchived(id, archived) => writes.push(WriteOp::Archived { id, archived }),
+                                Msg::SetPinned(id, pinned) => writes.push(WriteOp::Pinned { id, pinned }),
+                                Msg::MarkSeen(id) => writes.push(WriteOp::Seen(id)),
+                                Msg::MarkAllSeen => writes.push(WriteOp::AllSeen),
+                                Msg::SetAttentionDismissed(id, dismissed) => writes.push(WriteOp::Attention { id, dismissed }),
+                                Msg::EditUpdate(id, body) => writes.push(WriteOp::Edit { id, body }),
+                                Msg::DeleteUpdate(id) => writes.push(WriteOp::Delete(id)),
+                                Msg::AddReply(update_id, body) => writes.push(WriteOp::Reply { update_id, body }),
+                                Msg::Notebook(op) => writes.push(WriteOp::Notebook(op)),
+                                Msg::SaveSettings(settings) => {
+                                    if let Err(e) = settings.save(&feeder_core::data_dir()) {
+                                        mutation_error = Some(format!("Couldn't save settings: {e}"));
                                     }
                                 }
                             }
-                            dirty = true;
                         }
-                        Err(RecvTimeoutError::Timeout) => {}
-                        Err(RecvTimeoutError::Disconnected) => return,
+                        dirty = true;
                     }
-                    if store.is_none() {
-                        match Store::open_default() {
-                            Ok(s) => store = Some(s),
-                            Err(e) => {
-                                for (project_id, body) in briefs {
-                                    failed_writes.push(FailedWrite::Brief { project_id, body });
-                                }
-                                for (update_id, body) in edits {
-                                    failed_writes.push(FailedWrite::EditUpdate { update_id, body });
-                                }
-                                for (update_id, body) in new_replies {
-                                    failed_writes.push(FailedWrite::Reply { update_id, body });
-                                }
-                                for op in notebook_ops {
-                                    match op {
-                                        NotebookOp::Create(draft) => failed_writes.push(FailedWrite::CreatePage(draft)),
-                                        NotebookOp::Revise(id, draft) => failed_writes.push(FailedWrite::RevisePage { id, draft }),
-                                        _ => {}
-                                    }
-                                }
-                                publish(
-                                    &slot,
-                                    &wake,
-                                    Snapshot {
-                                        projects: vec![],
-                                        want,
-                                        feed: vec![],
-                                        timeline: vec![],
-                                        timeline_limit,
-                                        replies: HashMap::new(),
-                                        review_statuses: HashMap::new(),
-                                        search_query: search_query.clone(),
-                                        search_hits: vec![],
-                                        pages: None,
-                                        gardener: None,
-                                        agent_apps: vec![],
-                                        error: Some(e.to_string()),
-                                        mutation_error,
-                                        created_page,
-                                        failed_writes,
-                                    },
-                                );
-                                std::thread::sleep(Duration::from_secs(2));
-                                continue;
-                            }
-                        }
-                    }
-                    let Some(s) = store.as_ref() else { continue };
-                    for (id, name) in renames {
-                        if let Err(e) = s.rename_project(id, &name) {
-                            mutation_error = Some(format!("Rename failed: {e}"));
-                        }
-                    }
-                    for (id, brief) in briefs {
-                        if let Err(e) = s.set_project_brief(id, brief.as_deref()) {
-                            mutation_error = Some(format!("Brief update failed: {e}"));
-                            failed_writes.push(FailedWrite::Brief { project_id: id, body: brief });
-                        }
-                    }
-                    for (id, archived) in archives {
-                        if let Err(e) = s.set_archived(id, archived) {
-                            mutation_error = Some(format!("Archive failed: {e}"));
-                        }
-                    }
-                    for (id, pinned) in pins {
-                        if let Err(e) = s.set_pinned(id, pinned) {
-                            mutation_error = Some(format!("Pin failed: {e}"));
-                        }
-                    }
-                    if mark_all {
-                        if let Err(e) = s.mark_all_seen() {
-                            mutation_error = Some(format!("Mark read failed: {e}"));
-                        }
-                    } else {
-                        for id in seens {
-                            if let Err(e) = s.mark_seen(id) {
-                                mutation_error = Some(format!("Mark read failed: {e}"));
-                            }
-                        }
-                    }
-                    for (id, dismissed) in dismissals {
-                        let res = if dismissed { s.dismiss_attention(id) } else { s.undismiss_attention(id) };
-                        if let Err(e) = res {
-                            mutation_error = Some(format!("Dismiss failed: {e}"));
-                        }
-                    }
-                    for (id, body) in edits {
-                        if let Err(e) = s.edit_update(id, &body) {
-                            mutation_error = Some(format!("Edit failed: {e}"));
-                            failed_writes.push(FailedWrite::EditUpdate { update_id: id, body });
-                        }
-                    }
-                    for id in deletes {
-                        if let Err(e) = s.delete_update(id) {
-                            mutation_error = Some(format!("Delete failed: {e}"));
-                        }
-                    }
-                    for (update_id, body) in new_replies {
-                        if let Err(e) = s.add_reply(update_id, "You", true, &body) {
-                            mutation_error = Some(format!("Reply failed: {e}"));
-                            failed_writes.push(FailedWrite::Reply { update_id, body });
-                        }
-                    }
-                    for op in notebook_ops {
-                        let res = match op {
-                            NotebookOp::Create(draft) => match s.create_page(draft.clone(), "You", None, OnSimilar::Allow) {
-                                Ok(page) => {
-                                    created_page = Some(page.id);
-                                    Ok(())
-                                }
-                                Err(e) => {
-                                    failed_writes.push(FailedWrite::CreatePage(draft));
-                                    Err(e)
-                                }
-                            },
-                            NotebookOp::Revise(id, draft) => match s.revise_page(id, draft.clone(), "You") {
-                                Ok(_) => Ok(()),
-                                Err(e) => {
-                                    failed_writes.push(FailedWrite::RevisePage { id, draft });
-                                    Err(e)
-                                }
-                            },
-                            NotebookOp::ToggleTask(id, task_index, checked) => s.toggle_page_task(id, task_index, checked).map(|_| ()),
-                            NotebookOp::SetStanding(id, standing) => s.set_page_standing(id, standing),
-                            NotebookOp::Delete(id) => s.delete_page(id),
-                            NotebookOp::Revert(id) => s.revert_change(id, HUMAN_AUTHOR).map(|_| ()),
-                            NotebookOp::ApplyProposal(id) => s.apply_curator_proposal(id).map(|_| ()),
-                            NotebookOp::DismissProposal(id) => s.dismiss_curator_proposal(id).map(|_| ()),
-                            NotebookOp::FlagUpdate(update_id) => s.flag_update_for_notebook(update_id, HUMAN_AUTHOR).map(|_| ()),
-                            NotebookOp::DeleteChat(run_id) => s.delete_curator_chat(run_id),
-                        };
-                        if let Err(e) = res {
-                            mutation_error = Some(format!("Library change failed: {e}"));
-                        }
-                    }
-
-                    let version = s.data_version().ok();
-                    let pulse_expired = next_pulse_expiry.is_some_and(|exp| now_ms() >= exp);
-                    if !dirty && !pulse_expired && mutation_error.is_none() && version == seen {
-                        publish_files(&files_slot, &wake, &mut files_refresh, s);
-                        continue;
-                    }
-                    seen = version;
-                    dirty = false;
-                    let nb_stamp = s.notebook_stamp().ok();
-                    let need_pages = nb_stamp.is_none() || nb_stamp != last_notebook_stamp;
-                    let loaded = s.projects().and_then(|projects| {
-                        let feed = match (want.project, want.through_update) {
-                            (Some(id), Some(target)) => s.feed_through_update(id, want.limit, target)?,
-                            (Some(id), None) => s.feed(id, want.limit, None)?,
-                            (None, _) => vec![],
-                        };
-                        let timeline = s.timeline(timeline_limit)?;
-                        let search_hits =
-                            if search_query.trim().is_empty() { vec![] } else { s.search_updates(&search_query, None, true, 50)? };
-                        let mut ids: Vec<i64> = feed.iter().chain(&timeline).chain(&search_hits).map(|u| u.id).collect();
-                        ids.sort_unstable();
-                        ids.dedup();
-                        let flat_replies = s.replies_for_updates(&ids)?;
-                        let review_statuses = s.feed_review_statuses(&ids)?;
-                        let mut replies: HashMap<i64, Vec<Reply>> = HashMap::new();
-                        for r in flat_replies {
-                            replies.entry(r.update_id).or_default().push(r);
-                        }
-                        let pages =
-                            if need_pages { Some(s.pages(&PageFilter { include_archived: true, ..PageFilter::default() })?) } else { None };
-                        let gardener = gardener_view(s, &backends, curator_chat)?;
-                        Ok((projects, feed, timeline, replies, review_statuses, search_hits, pages, gardener))
-                    });
-                    let snapshot = match loaded {
-                        Ok((projects, feed, timeline, replies, review_statuses, search_hits, pages, gardener)) => {
-                            if pages.is_some() {
-                                last_notebook_stamp = nb_stamp;
-                            }
-                            next_pulse_expiry = projects.iter().filter_map(|p| p.active_pulse.as_ref().map(|pu| pu.expires_at)).min();
-                            let agents = projects
-                                .iter()
-                                .filter_map(|p| p.last_agent.clone())
-                                .chain(projects.iter().filter_map(|p| p.last_via.clone()))
-                                .chain(feed.iter().chain(&timeline).chain(&search_hits).map(|u| u.agent.clone()))
-                                .chain(feed.iter().chain(&timeline).chain(&search_hits).filter_map(|u| u.via.clone()))
-                                .chain(pages.iter().flatten().map(|pg| pg.agent.clone()))
-                                .chain(backends.iter().map(|b| b.label().to_string()));
-                            for agent in agents {
-                                apps.entry(agent.clone()).or_insert_with(|| {
-                                    if crate::agents::has_logo(&agent) {
-                                        return None;
-                                    }
-                                    crate::agents::app_candidates(&agent).into_iter().find(|p| p.exists())
-                                });
-                            }
-                            let agent_apps = apps.iter().filter_map(|(a, p)| Some((a.clone(), p.clone()?))).collect();
-                            Snapshot {
-                                projects,
-                                want,
-                                feed,
-                                timeline,
-                                timeline_limit,
-                                replies,
-                                review_statuses,
-                                search_query: search_query.clone(),
-                                search_hits,
-                                pages,
-                                gardener: Some(gardener),
-                                agent_apps,
-                                error: None,
-                                mutation_error,
-                                created_page,
-                                failed_writes,
-                            }
-                        }
-                        Err(e) => {
-                            next_pulse_expiry = None;
-                            Snapshot {
-                                projects: vec![],
-                                want,
-                                feed: vec![],
-                                timeline: vec![],
-                                timeline_limit,
-                                replies: HashMap::new(),
-                                review_statuses: HashMap::new(),
-                                search_query: search_query.clone(),
-                                search_hits: vec![],
-                                pages: None,
-                                gardener: None,
-                                agent_apps: vec![],
-                                error: Some(e.to_string()),
-                                mutation_error,
-                                created_page,
-                                failed_writes,
-                            }
-                        }
-                    };
-                    publish(&slot, &wake, snapshot);
-                    publish_files(&files_slot, &wake, &mut files_refresh, s);
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
-            })
-            .expect("spawn watcher");
-        Watcher { tx, latest, files }
+                if store.is_none() {
+                    match Store::open_default().and_then(|s| feeder_gardener::migrate(&s).map(|_| s)) {
+                        Ok(s) => store = Some(s),
+                        Err(e) => {
+                            failed_writes.extend(writes.into_iter().filter_map(failed_write));
+                            publish(
+                                &slot,
+                                &wake,
+                                Snapshot {
+                                    want,
+                                    timeline_limit,
+                                    search_query: search_query.clone(),
+                                    error: Some(e.to_string()),
+                                    mutation_error,
+                                    created_page,
+                                    failed_writes,
+                                    ..Snapshot::default()
+                                },
+                            );
+                            std::thread::sleep(Duration::from_secs(2));
+                            continue;
+                        }
+                    }
+                }
+                let Some(s) = store.as_ref() else { continue };
+                if sync_skills_now {
+                    match run_skills_sync(s) {
+                        Ok(summary) => skills_sync_message = Some(summary),
+                        Err(e) => mutation_error = Some(format!("Skill sync failed: {e}")),
+                    }
+                    dirty = true;
+                }
+                if clear_skill_activity && let Err(e) = s.clear_skill_events() {
+                    mutation_error = Some(format!("Couldn't clear the skill log: {e}"));
+                }
+                for op in writes {
+                    if let Some(error) = apply_write(s, op, &mut failed_writes, &mut created_page) {
+                        mutation_error = Some(error);
+                    }
+                }
+
+                let version = s.data_version().ok();
+                let pulse_expired = next_pulse_expiry.is_some_and(|exp| now_ms() >= exp);
+                if !dirty && !pulse_expired && mutation_error.is_none() && version.is_some() && version == seen {
+                    continue;
+                }
+                seen = version;
+                dirty = false;
+                let nb_stamp = s.notebook_stamp().ok();
+                let need_pages = nb_stamp.is_none() || nb_stamp != last_notebook_stamp;
+                let loaded = s.projects().and_then(|projects| {
+                    let feed = match (want.project, want.through_update) {
+                        (Some(id), Some(target)) => s.feed_through_update(id, want.limit, target)?,
+                        (Some(id), None) => s.feed(id, want.limit, None)?,
+                        (None, _) => vec![],
+                    };
+                    let timeline = s.timeline(timeline_limit)?;
+                    let search_hits =
+                        if search_query.trim().is_empty() { vec![] } else { s.search_updates(&search_query, None, true, 50)? };
+                    let mut ids: Vec<i64> = feed.iter().chain(&timeline).chain(&search_hits).map(|u| u.id).collect();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let flat_replies = s.replies_for_updates(&ids)?;
+                    let review_statuses = s.feed_review_statuses(&ids)?;
+                    let mut replies: HashMap<i64, Vec<Reply>> = HashMap::new();
+                    for r in flat_replies {
+                        replies.entry(r.update_id).or_default().push(r);
+                    }
+                    let pages =
+                        if need_pages { Some(s.pages(&PageFilter { include_archived: true, ..PageFilter::default() })?) } else { None };
+                    let gardener = gardener_view(s, &backends, curator_chat)?;
+                    let skills = s.skills()?;
+                    let skill_activity = s.skill_events(SKILL_ACTIVITY_SHOWN)?;
+                    Ok(Loaded { projects, feed, timeline, replies, review_statuses, search_hits, pages, skills, skill_activity, gardener })
+                });
+                let snapshot = match loaded {
+                    Ok(loaded) => {
+                        if loaded.pages.is_some() {
+                            last_notebook_stamp = nb_stamp;
+                        }
+                        next_pulse_expiry = loaded.projects.iter().filter_map(|p| p.active_pulse.as_ref().map(|pu| pu.expires_at)).min();
+                        let agents = loaded
+                            .projects
+                            .iter()
+                            .filter_map(|p| p.last_agent.clone())
+                            .chain(loaded.projects.iter().filter_map(|p| p.last_via.clone()))
+                            .chain(loaded.feed.iter().chain(&loaded.timeline).chain(&loaded.search_hits).map(|u| u.agent.clone()))
+                            .chain(loaded.feed.iter().chain(&loaded.timeline).chain(&loaded.search_hits).filter_map(|u| u.via.clone()))
+                            .chain(loaded.pages.iter().flatten().map(|pg| pg.agent.clone()))
+                            .chain(backends.iter().map(|b| b.label().to_string()));
+                        for agent in agents {
+                            apps.entry(agent.clone()).or_insert_with(|| {
+                                if crate::agents::has_logo(&agent) {
+                                    return None;
+                                }
+                                crate::agents::app_candidates(&agent).into_iter().find(|p| p.exists())
+                            });
+                        }
+                        let agent_apps = apps.iter().filter_map(|(a, p)| Some((a.clone(), p.clone()?))).collect();
+                        Snapshot {
+                            projects: loaded.projects,
+                            feed: loaded.feed,
+                            timeline: loaded.timeline,
+                            replies: loaded.replies,
+                            review_statuses: loaded.review_statuses,
+                            search_hits: loaded.search_hits,
+                            pages: loaded.pages,
+                            skills: Some(loaded.skills),
+                            skill_activity: Some(loaded.skill_activity),
+                            gardener: Some(loaded.gardener),
+                            agent_apps,
+                            want,
+                            timeline_limit,
+                            search_query: search_query.clone(),
+                            mutation_error,
+                            created_page,
+                            skills_sync_message,
+                            failed_writes,
+                            ..Snapshot::default()
+                        }
+                    }
+                    Err(e) => {
+                        next_pulse_expiry = None;
+                        Snapshot {
+                            want,
+                            timeline_limit,
+                            search_query: search_query.clone(),
+                            error: Some(e.to_string()),
+                            mutation_error,
+                            created_page,
+                            skills_sync_message,
+                            failed_writes,
+                            ..Snapshot::default()
+                        }
+                    }
+                };
+                publish(&slot, &wake, snapshot);
+            }
+        })?;
+        Ok(Watcher { tx, latest })
     }
 
     pub fn want(&self, want: Want) {
@@ -550,6 +514,14 @@ impl Watcher {
         self.tx.send(Msg::SetBackends(backends)).ok();
     }
 
+    pub fn sync_skills(&self) {
+        self.tx.send(Msg::SyncSkills).ok();
+    }
+
+    pub fn clear_skill_activity(&self) {
+        self.tx.send(Msg::ClearSkillActivity).ok();
+    }
+
     pub fn notebook(&self, op: NotebookOp) {
         self.tx.send(Msg::Notebook(op)).ok();
     }
@@ -561,10 +533,6 @@ impl Watcher {
     pub fn take(&self) -> Option<Snapshot> {
         self.latest.lock().ok()?.take()
     }
-
-    pub fn take_files(&self) -> Option<(i64, WorkingTree)> {
-        self.files.lock().ok()?.take()
-    }
 }
 
 fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Snapshot) {
@@ -573,11 +541,20 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             if snapshot.pages.is_none() {
                 snapshot.pages = prev.pages;
             }
+            if snapshot.skills.is_none() {
+                snapshot.skills = prev.skills;
+            }
+            if snapshot.skill_activity.is_none() {
+                snapshot.skill_activity = prev.skill_activity;
+            }
             if snapshot.mutation_error.is_none() {
                 snapshot.mutation_error = prev.mutation_error;
             }
             if snapshot.created_page.is_none() {
                 snapshot.created_page = prev.created_page;
+            }
+            if snapshot.skills_sync_message.is_none() {
+                snapshot.skills_sync_message = prev.skills_sync_message;
             }
             if !prev.failed_writes.is_empty() {
                 let mut merged = prev.failed_writes;
@@ -590,18 +567,31 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
     wake();
 }
 
-fn publish_files(slot: &Mutex<Option<(i64, WorkingTree)>>, wake: &rune::Waker, refresh: &mut FilesRefresh, store: &Store) {
-    let tree = refresh.poll(Instant::now(), |id| {
-        let project = store.project(id).ok().flatten()?;
-        Some(read_working_tree(project.path.as_deref()))
-    });
-    if let Some(tree) = tree
-        && let Ok(mut pending) = slot.lock()
-    {
-        *pending = Some(tree);
-        drop(pending);
-        wake();
+fn run_skills_sync(s: &Store) -> feeder_core::Result<String> {
+    let imported = s.import_default_skills(false)?;
+    let synced = s.sync_skills(None, false)?;
+    Ok(format_skills_sync(&imported, &synced))
+}
+
+fn format_skills_sync(imported: &feeder_core::skills::ImportReport, synced: &[feeder_core::skills::SyncReport]) -> String {
+    let added = imported.imported.len();
+    let updated = imported.updated.len() + synced.iter().filter(|r| matches!(r.outcome, feeder_core::skills::SyncOutcome::Updated)).count();
+    let edited =
+        imported.conflicts.len() + synced.iter().filter(|r| matches!(r.outcome, feeder_core::skills::SyncOutcome::Diverged)).count();
+    if added == 0 && updated == 0 {
+        return if edited > 0 { format!("Up to date · {edited} edited locally") } else { "All skills up to date".to_string() };
     }
+    let mut parts = Vec::new();
+    if added > 0 {
+        parts.push(format!("{added} added"));
+    }
+    if updated > 0 {
+        parts.push(format!("{updated} updated"));
+    }
+    if edited > 0 {
+        parts.push(format!("{edited} edited locally"));
+    }
+    parts.join(" · ")
 }
 
 #[cfg(test)]
@@ -609,69 +599,40 @@ mod tests {
     use super::*;
 
     #[test]
-    fn files_refresh_is_scoped_throttled_and_suppresses_timestamp_only_changes() {
-        let mut files = FilesRefresh::default();
-        let start = Instant::now();
-        let sample = read_working_tree(None);
-        let at = |seconds| start + Duration::from_secs(seconds);
-        let read = |id| {
-            assert_eq!(id, 1);
-            Some(sample.clone())
-        };
-        files.select(Want { project: Some(1), ..Want::default() });
-        assert!(files.poll(start, |_| panic!("closed view read Git")).is_none());
-        files.select(Want { project: Some(1), files: true, ..Want::default() });
-        assert_eq!(files.poll(start, read), Some((1, sample.clone())));
-        assert!(files.poll(at(1), |_| panic!("read too early")).is_none());
-        assert!(
-            files
-                .poll(at(2), |id| {
-                    let mut tree = read(id)?;
-                    tree.read_at += 2_000;
-                    Some(tree)
-                })
-                .is_none()
-        );
-        assert!(files.poll(at(30), read).is_some());
-        assert!(
-            files
-                .poll(at(32), |id| {
-                    let mut tree = read(id)?;
-                    tree.branch = Some("new-branch".into());
-                    Some(tree)
-                })
-                .is_some()
-        );
-        files.select(Want { project: Some(2), files: true, ..Want::default() });
-        assert_eq!(files.poll(at(32), |_| Some(sample.clone())), Some((2, sample)));
+    fn failed_writes_keep_the_draft_that_could_not_be_saved() {
+        let brief = failed_write(WriteOp::Brief { id: 3, body: Some("keep me".into()) });
+        assert!(matches!(brief, Some(FailedWrite::Brief { project_id: 3, body: Some(body) }) if body == "keep me"));
+        let reply = failed_write(WriteOp::Reply { update_id: 4, body: "keep this too".into() });
+        assert!(matches!(reply, Some(FailedWrite::Reply { update_id: 4, body }) if body == "keep this too"));
+        assert!(failed_write(WriteOp::Seen(9)).is_none());
+    }
+
+    #[test]
+    fn apply_write_reports_failures_and_queues_only_writes_with_drafts() {
+        let dir = std::env::temp_dir().join(format!("feeder-watch-writes-{}-{}", std::process::id(), now_ms()));
+        let store = Store::open(&dir).expect("store opens");
+        let mut failed = Vec::new();
+        let mut created = None;
+        assert_eq!(apply_write(&store, WriteOp::AllSeen, &mut failed, &mut created), None);
+        let edit = apply_write(&store, WriteOp::Edit { id: 999, body: "Done: missing".into() }, &mut failed, &mut created);
+        assert!(edit.is_some_and(|e| e.starts_with("Edit failed:")));
+        assert!(matches!(failed.as_slice(), [FailedWrite::EditUpdate { update_id: 999, .. }]));
+        let rename = apply_write(&store, WriteOp::Rename { id: 999, name: "Nope".into() }, &mut failed, &mut created);
+        assert!(rename.is_some_and(|e| e.starts_with("Rename failed:")));
+        assert!(created.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn publish_merges_unconsumed_pages_errors_created_page_and_failed_writes() {
         let slot = Mutex::new(None);
         let wake: rune::Waker = Arc::new(|| {});
-        let make = || Snapshot {
-            projects: vec![],
-            want: Want::default(),
-            feed: vec![],
-            timeline: vec![],
-            timeline_limit: TIMELINE_PAGE,
-            replies: HashMap::new(),
-            review_statuses: HashMap::new(),
-            search_query: String::new(),
-            search_hits: vec![],
-            pages: None,
-            gardener: None,
-            agent_apps: vec![],
-            error: None,
-            mutation_error: None,
-            created_page: None,
-            failed_writes: vec![],
-        };
+        let make = || Snapshot { timeline_limit: TIMELINE_PAGE, ..Snapshot::default() };
         let mut first = make();
         first.pages = Some(vec![]);
         first.mutation_error = Some("oops".into());
         first.created_page = Some(42);
+        first.skills_sync_message = Some("2 added".into());
         first.failed_writes.push(FailedWrite::CreatePage(PageDraft::new("T", "B")));
         publish(&slot, &wake, first);
 
@@ -683,6 +644,21 @@ mod tests {
         assert!(merged.pages.is_some());
         assert_eq!(merged.mutation_error.as_deref(), Some("oops"));
         assert_eq!(merged.created_page, Some(42));
+        assert_eq!(merged.skills_sync_message.as_deref(), Some("2 added"));
         assert_eq!(merged.failed_writes.len(), 2);
+    }
+
+    #[test]
+    fn format_skills_sync_summarizes_counts() {
+        use feeder_core::skills::{ImportReport, SkillConflict, SyncOutcome, SyncReport};
+        assert_eq!(format_skills_sync(&ImportReport::default(), &[]), "All skills up to date");
+        let imported = ImportReport {
+            imported: vec!["a".into(), "b".into()],
+            updated: vec!["c".into()],
+            conflicts: vec![SkillConflict { name: "d".into(), existing: PathBuf::from("/tmp/a"), incoming: PathBuf::from("/tmp/b") }],
+            ..ImportReport::default()
+        };
+        let synced = vec![SyncReport { name: "e".into(), outcome: SyncOutcome::Updated }];
+        assert_eq!(format_skills_sync(&imported, &synced), "2 added · 2 updated · 1 edited locally");
     }
 }

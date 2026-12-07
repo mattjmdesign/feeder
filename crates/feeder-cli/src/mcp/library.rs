@@ -1,12 +1,13 @@
 use std::collections::HashSet;
 
-use feeder_core::{FLAG_NOTE_CHARS, FLAG_SUGGESTION_MAX_CHARS, FlagKind, Kind, NewFlag, PageFilter, Store, now_ms, secret_in};
+use feeder_core::{FlagKind, Kind, NewFlag, PageFilter, Store, now_ms};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::protocol::{ann_local_write, ann_read_only, decode_args, non_empty, project_path_schema, project_schema};
 use super::{Server, ToolOutput};
 use crate::notebook::{page_json_with, page_summaries_json, project_name};
+use std::fmt::Write as _;
 
 pub(super) const TOOLS: [&str; 6] =
     ["search_library", "read_library", "flag_knowledge", "search_notebook", "read_page", "mark_page_helped"];
@@ -85,23 +86,7 @@ pub(super) fn validate_flag_fields(
     suggestion_raw: Option<&str>,
 ) -> Result<(FlagKind, String, Option<String>), String> {
     let kind: FlagKind = kind_raw.unwrap_or("missing").parse().map_err(|e: feeder_core::Error| e.to_string())?;
-    let note = note_raw.trim().to_string();
-    let count = note.chars().count();
-    if !FLAG_NOTE_CHARS.contains(&count) {
-        return Err(format!("`note` must be {}-{} characters (got {count})", FLAG_NOTE_CHARS.start(), FLAG_NOTE_CHARS.end()));
-    }
-    if let Some(what) = secret_in(&note) {
-        return Err(format!("`note` looks like it contains {what}; leave secrets out"));
-    }
-    let suggestion = suggestion_raw.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    if let Some(s) = &suggestion {
-        if s.chars().count() > FLAG_SUGGESTION_MAX_CHARS {
-            return Err(format!("`suggestion` must be under {FLAG_SUGGESTION_MAX_CHARS} characters"));
-        }
-        if let Some(what) = secret_in(s) {
-            return Err(format!("`suggestion` looks like it contains {what}; leave secrets out"));
-        }
-    }
+    let (note, suggestion) = feeder_core::normalize_flag_text(note_raw, suggestion_raw).map_err(|e| e.to_string())?;
     if let Some(id) = page_id {
         store.page(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no Library note {id}"))?;
     }
@@ -151,7 +136,7 @@ impl Server {
         } else {
             let mut out = format!("{} note(s), best match first. Open one with read_library:", hits.len());
             for p in &hits {
-                out.push_str(&format!("\n- {}", p.summary_line()));
+                let _ = write!(out, "\n- {}", p.summary_line());
             }
             out
         };
@@ -233,7 +218,7 @@ impl Server {
         }
         let mut text = format!("Flagged #{} ({}) for the next Curator review.", flag.id, flag.kind);
         if !helped_ids.is_empty() {
-            text.push_str(&format!(" Marked {} note(s) helpful.", helped_ids.len()));
+            let _ = write!(text, " Marked {} note(s) helpful.", helped_ids.len());
         }
         Ok(ToolOutput::text(
             text,

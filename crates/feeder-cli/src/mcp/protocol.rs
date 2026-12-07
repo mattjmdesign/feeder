@@ -43,6 +43,15 @@ pub(super) fn ann_destructive() -> Value {
     })
 }
 
+pub(super) fn ann_local_destructive() -> Value {
+    json!({
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+    })
+}
+
 pub(super) fn decode_args<T: DeserializeOwned>(tool: &str, args: &Value) -> Result<T, String> {
     let value = if args.is_null() { json!({}) } else { args.clone() };
     if !value.is_object() {
@@ -58,7 +67,7 @@ pub(super) fn non_empty(val: Option<String>) -> Option<String> {
     })
 }
 
-pub(super) fn rpc_error(id: Value, code: i64, message: &str) -> Value {
+pub(super) fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 

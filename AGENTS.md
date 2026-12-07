@@ -35,10 +35,12 @@ pnpm --dir site dev
 
 | Path | What it is |
 | --- | --- |
-| `crates/feeder-core` | The store (SQLite), Library, knowledge flags/changes, git worktree/file preview, and agent setup (`setup` edits each tool's MCP config) |
-| `crates/feeder-core/src/gardener` | Curator backend: runs the person's own `claude`, `codex`, `opencode`, or `antigravity` in isolated profiles wired to `feeder mcp --gardener`, plus auth checks, prefs, and chat history |
+| `crates/feeder-core` | The store (SQLite), Library, knowledge flags/changes, and agent setup (`setup` edits each tool's MCP config) |
+| `crates/feeder-gardener` | The Curator runtime and storage: provider sessions, ACP, authentication, browser login, profile, preferences, stream parsing, and the run/chat tables |
+| `crates/feeder-core/src/gardener` | Shared Curator types and instructions (`Backend`, `Run`, `SessionMode`, `Event`); the run/chat tables and store methods live in `feeder-gardener` |
+| `crates/feeder-core/src/skills` | The shared Skills hub: `SKILL.md` frontmatter, file manifests and SHA-256 digests, import/sync from upstream folders, and the SQLite metadata. `feeder mcp` serves it as tools plus the official Skills over MCP extension |
 | `crates/feeder-cli` | The `feeder` command, MCP server (`feeder mcp`), Curator CLI (`feeder curator`), and optional local HTTP companion (`feeder serve`) |
-| `crates/feeder-app` | The window, in [Rune](https://github.com/anomalyco/rune). Includes Home, Feed, Project Updates/Files, Library, Curator (`gardener.rs`, `curator_settings.rs`, `curator_sign_in.rs`), scoped media loading (`media.rs`), `updater.m` (Sparkle), and `notify.m` (UserNotifications) |
+| `crates/feeder-app` | The window, in [Rune](https://github.com/anomalyco/rune). Includes Feed (projects sidebar, timeline, project updates), Library, Skills, Curator (`gardener.rs`, `curator_settings.rs`, `curator_sign_in.rs`), scoped media loading (`media.rs`), `updater.m` (Sparkle), and `notify.m` (UserNotifications) |
 | `crates/feeder-app/src/style.rs` | Colours, type roles and corner radii. Use these; don't write sizes or weights inline |
 | `crates/feeder-app/src/main.rs` | App state, the poll loop and the snapshot scenes |
 | `site/` | The Astro website. Pushing `site/**` to `main` deploys it to GitHub Pages (`.github/workflows/pages.yml`) |
@@ -59,13 +61,20 @@ pnpm --dir site dev
 | Function | Why it's sound |
 | --- | --- |
 | `process::start_in_new_session` | `setsid` in `pre_exec`. Only async-signal-safe calls are allowed between fork and exec; `setsid` is one, and the closure doesn't allocate. The shell-PATH probe needs its own session, or an interactive login shell started from a terminal grabs that terminal and stalls. Std's safe `CommandExt::setsid` is still unstable. |
-| `process::is_alive` | `kill(pid, 0)` sends no signal; it only checks the PID. Out-of-range PIDs are rejected before the call. |
+| `process::is_alive` | `kill(pid, 0)` sends no signal; it only checks the PID. Out-of-range and non-positive PIDs are rejected before the call. |
 | `process::wait_without_reaping` | `waitid` writes into a zeroed `siginfo_t` that we own (all-zero is valid for this plain C struct); `si_pid` is read only after a successful call. `WNOWAIT` leaves the child unreaped, so its PID can't be reused before `terminate_group` signals it. |
 | `process::terminate_group` | `kill(-pgid, SIGKILL)` takes no pointers. Callers spawn the child as a group leader (`process_group(0)` or `start_in_new_session`) and check exit only through `has_exited`/`wait_for_exit`, so the group ID is still ours when we signal it. |
-| `file_preview::open_component` | `openat` gets a `BorrowedFd` that outlives the call and a `CStr` with no interior NUL. A non-negative result is a new descriptor nobody else owns, so wrapping it in `OwnedFd` is the single owner. |
 | `time::local_calendar` | `localtime_r` is the thread-safe form and writes into a zeroed `tm` we own (null `tm_zone` is valid). The result is used only when the call returns non-null. |
 | `feeder-cli` `swap_signal_handler` / `restore_signal_action` | `sigaction` reads and writes `sigaction` structs we own. The installed `stop_signal` handler only stores to an `AtomicBool`, which is async-signal-safe. |
 | `feeder-app` `notify::*`, `updater::start`, `updater::native_snapshot`, `updater::advance` | Calls into our own Objective-C (`notify.m`, `updater.m`) with no preconditions beyond valid C strings. `feeder_notify` copies its strings into `NSString`s before returning. `native_snapshot` copies the `UTF8String` buffers right away on the main thread; they stay valid until the autorelease pool drains, and `updater.m` only changes them on the main thread. |
+
+### Vocabulary
+
+- Product names are **Library** and **Curator**. Use them for every new identifier, type, file,
+  CLI arm and user-facing string.
+- Keep the older `notebook` and `gardener` spellings only where renaming would break stored data or
+  published aliases: SQLite tables and columns, migrations, and the MCP tool aliases in
+  `crates/feeder-cli/src/mcp`. Don't add a new alias for a new tool.
 
 ### Privacy
 

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
-use feeder_core::gardener::{AccountStatus, Backend, ConnectionStatus, SessionEnv};
+use feeder_gardener::{AccountStatus, Backend, ConnectionStatus, SessionEnv, account_status, connect_in_browser};
 use rune::{El, Waker, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
@@ -109,7 +109,7 @@ impl SignIn {
                         .copied()
                         .map(|backend| {
                             let data_dir = &data_dir;
-                            scope.spawn(move || (backend, backend.account_status(data_dir)))
+                            scope.spawn(move || (backend, account_status(backend, data_dir)))
                         })
                         .collect();
                     jobs.into_iter().filter_map(|job| job.join().ok()).collect::<Vec<_>>()
@@ -145,9 +145,9 @@ impl SignIn {
             .spawn(move || {
                 let data_dir = feeder_core::data_dir();
                 let result = match action {
-                    Action::Browser => match backend.connect_in_browser(&data_dir, &stop, open_browser) {
+                    Action::Browser => match connect_in_browser(backend, &data_dir, &stop, open_browser) {
                         _ if stop.load(Ordering::Acquire) => Status::Cancelled,
-                        Ok(()) => Status::Connected(backend.account_status(&data_dir).label),
+                        Ok(()) => Status::Connected(account_status(backend, &data_dir).label),
                         Err(error) => Status::Failed(error.to_string()),
                     },
                     Action::Terminal => match open_terminal(backend) {
@@ -155,7 +155,7 @@ impl SignIn {
                         Err(error) => Status::Failed(format!("Couldn’t open Terminal: {error}")),
                     },
                     Action::Check => {
-                        let account = backend.account_status(&data_dir);
+                        let account = account_status(backend, &data_dir);
                         match account.status {
                             ConnectionStatus::Connected => Status::Connected(account.label),
                             ConnectionStatus::Unknown => {
@@ -278,6 +278,14 @@ impl SignIn {
             return true;
         }
         matches!(self.scanned.get(&backend).map(|a| a.status), Some(ConnectionStatus::Connected | ConnectionStatus::Unknown))
+    }
+
+    pub fn account_label(&self, backend: Backend) -> Option<&str> {
+        if let Some(Status::Connected(label)) = self.status.get(&backend) {
+            return label.as_deref();
+        }
+        let account = self.scanned.get(&backend)?;
+        (account.status == ConnectionStatus::Connected).then_some(account.label.as_deref()).flatten()
     }
 }
 
@@ -455,9 +463,28 @@ mod tests {
             sign_in.scanned.get(&Backend::Codex),
             Some(&AccountStatus { status: ConnectionStatus::Connected, label: Some("alex@example.com · Plus".into()) })
         );
+        assert_eq!(sign_in.account_label(Backend::Codex), Some("alex@example.com · Plus"));
 
         sign_in.begin_run();
         assert!(sign_in.status.is_empty());
+        assert_eq!(sign_in.account_label(Backend::Codex), Some("alex@example.com · Plus"));
+    }
+
+    #[test]
+    fn account_label_ignores_signed_out_scans_and_prefers_live_status() {
+        let mut sign_in = SignIn::default();
+        sign_in
+            .scanned
+            .insert(Backend::ClaudeCode, AccountStatus { status: ConnectionStatus::SignedOut, label: Some("stale@example.com".into()) });
+        assert_eq!(sign_in.account_label(Backend::ClaudeCode), None);
+
+        sign_in
+            .scanned
+            .insert(Backend::ClaudeCode, AccountStatus { status: ConnectionStatus::Connected, label: Some("old@example.com".into()) });
+        assert_eq!(sign_in.account_label(Backend::ClaudeCode), Some("old@example.com"));
+
+        sign_in.status.insert(Backend::ClaudeCode, Status::Connected(Some("live@example.com · Team".into())));
+        assert_eq!(sign_in.account_label(Backend::ClaudeCode), Some("live@example.com · Team"));
     }
 
     #[test]

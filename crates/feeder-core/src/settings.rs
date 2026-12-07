@@ -11,6 +11,30 @@ pub enum Theme {
     Dark,
 }
 
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::System => "System",
+            Theme::Light => "Light",
+            Theme::Dark => "Dark",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Theme::System => 0,
+            Theme::Light => 1,
+            Theme::Dark => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Theme> {
+        Self::ALL.get(index).copied()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum OrbSize {
@@ -18,6 +42,30 @@ pub enum OrbSize {
     #[default]
     Medium,
     Large,
+}
+
+impl OrbSize {
+    pub const ALL: [OrbSize; 3] = [OrbSize::Small, OrbSize::Medium, OrbSize::Large];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            OrbSize::Small => "Small",
+            OrbSize::Medium => "Medium",
+            OrbSize::Large => "Large",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            OrbSize::Small => 0,
+            OrbSize::Medium => 1,
+            OrbSize::Large => 2,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<OrbSize> {
+        Self::ALL.get(index).copied()
+    }
 }
 
 impl OrbSize {
@@ -60,6 +108,28 @@ pub enum Order {
     Name,
 }
 
+impl Order {
+    pub const ALL: [Order; 2] = [Order::Recent, Order::Name];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Order::Recent => "Recent",
+            Order::Name => "Name",
+        }
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Order::Recent => 0,
+            Order::Name => 1,
+        }
+    }
+
+    pub fn from_index(index: usize) -> Option<Order> {
+        Self::ALL.get(index).copied()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
@@ -86,26 +156,17 @@ impl Default for Settings {
 
 impl Settings {
     pub fn load(dir: &Path) -> Settings {
-        std::fs::read_to_string(dir.join("settings.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let path = dir.join("settings.json");
+        let Ok(text) = std::fs::read_to_string(&path) else { return Settings::default() };
+        serde_json::from_str(&text).unwrap_or_else(|_| {
+            let _ = std::fs::rename(&path, dir.join("settings.json.bad"));
+            Settings::default()
+        })
     }
 
     pub fn save(&self, dir: &Path) -> std::io::Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!("settings.json.tmp-{}-{:08x}", std::process::id(), fastrand::u32(..)));
         let data = serde_json::to_string_pretty(self).expect("settings serialize");
-        let written = (|| -> std::io::Result<()> {
-            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-            file.write_all(data.as_bytes())?;
-            file.sync_all()
-        })();
-        if let Err(error) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(error);
-        }
-        std::fs::rename(&tmp, dir.join("settings.json")).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        crate::atomic::replace_private(&dir.join("settings.json"), data.as_bytes())
     }
 }
 
@@ -137,6 +198,32 @@ mod tests {
         assert_eq!(Settings::load(&dir), s);
         std::fs::write(dir.join("settings.json"), r#"{"theme":"dark","menubar":true}"#).unwrap();
         assert_eq!(Settings::load(&dir), Settings { theme: Theme::Dark, ..Settings::default() });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn choice_enums_round_trip_through_their_indexes() {
+        for theme in Theme::ALL {
+            assert_eq!(Theme::from_index(theme.index()), Some(theme));
+        }
+        for size in OrbSize::ALL {
+            assert_eq!(OrbSize::from_index(size.index()), Some(size));
+        }
+        for order in Order::ALL {
+            assert_eq!(Order::from_index(order.index()), Some(order));
+        }
+        assert_eq!(Theme::from_index(Theme::ALL.len()), None);
+        assert_eq!(OrbSize::from_index(OrbSize::ALL.len()), None);
+        assert_eq!(Order::from_index(Order::ALL.len()), None);
+    }
+
+    #[test]
+    fn a_corrupt_settings_file_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("feeder-settings-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("settings.json"), "{not json").unwrap();
+        assert_eq!(Settings::load(&dir), Settings::default());
+        assert_eq!(std::fs::read_to_string(dir.join("settings.json.bad")).unwrap(), "{not json");
         std::fs::remove_dir_all(dir).ok();
     }
 }

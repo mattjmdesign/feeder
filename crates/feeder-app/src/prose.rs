@@ -9,7 +9,7 @@ pub fn sections(body: &str) -> Vec<Section> {
         .map(str::trim)
         .map(|p| {
             let (label, rest) = split_label(p);
-            let rest = if label.is_some() { capitalize(rest) } else { rest.to_string() };
+            let rest = if label.is_some() { capitalize_first(rest) } else { rest.to_string() };
             let markdown = if rest.contains(['\n', '`', '[', '*', '_', '<', '>', '~', '\\', '|']) || rest.starts_with('#') {
                 rest
             } else {
@@ -77,12 +77,13 @@ fn split_label(p: &str) -> (Option<String>, &str) {
     (Some(trimmed.to_string()), rest)
 }
 
-fn capitalize(s: &str) -> String {
+pub fn capitalize_first(s: &str) -> String {
     let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_lowercase() => c.to_uppercase().chain(chars).collect(),
-        _ => s.to_string(),
-    }
+    chars.next().map_or_default(|c| c.to_uppercase().chain(chars).collect())
+}
+
+pub fn sentence_case(label: &str) -> String {
+    capitalize_first(&label.to_lowercase())
 }
 
 fn code_tickets(s: &str) -> String {
@@ -251,6 +252,13 @@ fn is_file(w: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capitalization_helpers_keep_the_rest_of_the_text() {
+        assert_eq!(capitalize_first("hello there"), "Hello there");
+        assert_eq!(capitalize_first("1 file"), "1 file");
+        assert_eq!(sentence_case("UPDATED"), "Updated");
+    }
 
     #[test]
     fn leading_labels_become_headings_and_sentences_stay() {

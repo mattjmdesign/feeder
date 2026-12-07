@@ -8,46 +8,18 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::acp::{self, Action as AcpAction};
-use super::chat::{ChatOpening, Recorder, StoredEvent};
-use super::parse::{StreamState, claude_line, codex_line, failure};
-use super::prefs::{self, RunConfig};
-use super::{Backend, Scope, SessionMode, clip, profile};
-use crate::{Error, Result, Store, data_dir, setup};
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", content = "data", rename_all = "snake_case")]
-pub enum Event {
-    Started,
-    Thinking(String),
-    Text(String),
-    ToolStarted(ToolCall),
-    ToolFinished { id: String, output: String, failed: bool },
-    TurnFinished,
-    NeedsSignIn,
-    Failed(String),
-    Ended,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
-    pub id: String,
-    pub name: String,
-    pub input: Value,
-}
-
-impl ToolCall {
-    pub fn text_arg(&self, key: &str) -> Option<&str> {
-        self.input.get(key).and_then(Value::as_str)
-    }
-
-    pub fn int_arg(&self, key: &str) -> Option<i64> {
-        self.input.get(key).and_then(Value::as_i64)
-    }
-}
+use crate::GardenerStoreExt;
+use crate::acp::{self, Action as AcpAction};
+use crate::chat::Recorder;
+use crate::parse::{StreamState, claude_line, codex_line, failure};
+use crate::prefs::{self, RunConfig};
+use crate::profile;
+use crate::{ChatOpening, StoredEvent};
+use feeder_core::gardener::{Backend, Event, Scope, SessionMode, ToolCall, clip};
+use feeder_core::path::{bundled_feeder, feeder_binary};
+use feeder_core::{Error, Result, Store, data_dir};
 
 pub fn demo_events() -> Vec<Event> {
     let call = |id: &str, name: &str, input: Value| Event::ToolStarted(ToolCall { id: id.into(), name: name.into(), input });
@@ -80,13 +52,13 @@ pub struct SessionEnv {
 
 impl SessionEnv {
     pub fn detect() -> SessionEnv {
-        let feeder = std::env::current_exe().ok().and_then(|exe| curator_helper(&exe)).unwrap_or_else(setup::feeder_binary);
+        let feeder = std::env::current_exe().ok().and_then(|exe| curator_helper(&exe)).unwrap_or_else(feeder_binary);
         SessionEnv { feeder, data_dir: data_dir(), run: RunConfig::default() }
     }
 }
 
 fn curator_helper(executable: &Path) -> Option<PathBuf> {
-    if let Some(helper) = setup::bundled_feeder(executable) {
+    if let Some(helper) = bundled_feeder(executable) {
         return Some(helper);
     }
     let sibling = executable.parent()?.join("feeder");
@@ -148,31 +120,6 @@ struct ChildPipes {
 type ProcessMonitor = JoinHandle<std::io::Result<Option<ExitStatus>>>;
 
 impl Session {
-    pub fn start(backend: Backend, env: SessionEnv, opening: &str, sink: impl Fn(Event) + Send + Sync + 'static) -> Result<Session> {
-        Self::start_scoped(backend, env, Scope::Notebook, opening, sink)
-    }
-
-    pub fn start_scoped(
-        backend: Backend,
-        env: SessionEnv,
-        scope: Scope,
-        opening: &str,
-        sink: impl Fn(Event) + Send + Sync + 'static,
-    ) -> Result<Session> {
-        Self::start_curator(backend, env, scope, SessionMode::Review, opening, sink)
-    }
-
-    pub fn start_curator(
-        backend: Backend,
-        env: SessionEnv,
-        scope: Scope,
-        mode: SessionMode,
-        opening: &str,
-        sink: impl Fn(Event) + Send + Sync + 'static,
-    ) -> Result<Session> {
-        Self::start_curator_chat(backend, env, scope, mode, ChatOpening::Message(opening), sink)
-    }
-
     pub fn start_curator_chat(
         backend: Backend,
         mut env: SessionEnv,
@@ -190,7 +137,7 @@ impl Session {
         let scratch = Scratch::new()?;
         let store = Store::open(&env.data_dir)?;
         let prompt = match opening {
-            ChatOpening::Continue { from, message } => super::chat::continuation_prompt(&store.curator_chat_events(from)?, message),
+            ChatOpening::Continue { from, message } => crate::chat::continuation_prompt(&store.curator_chat_events(from)?, message),
             _ => opening.prompt().to_string(),
         };
         let run_id = store.claim_curator_run(backend, scope, mode, Some(opening))?;
@@ -205,7 +152,7 @@ impl Session {
             stdin: Mutex::new(None),
             state: Mutex::new(StreamState::default()),
             acp: Mutex::new(acp::State::default()),
-            recording: Mutex::new(Recorder::new(store, run_id)),
+            recording: Mutex::new(Recorder::new(store, run_id)?),
             send_lock: Mutex::new(()),
             last_reply: Mutex::new(String::new()),
             claude_busy: AtomicBool::new(backend == Backend::ClaudeCode),
@@ -386,7 +333,7 @@ impl Inner {
                 continue;
             }
             let message = serde_json::from_str(&line).map_err(|_| Error::Invalid("The provider returned an invalid ACP message".into()))?;
-            let actions = lock(&self.acp).receive(message, self.mode, self.scratch.path(), servers, opening)?;
+            let actions = lock(&self.acp).receive(&message, self.mode, self.scratch.path(), servers, opening)?;
             for action in actions {
                 match action {
                     AcpAction::Send(message) => self.send_acp(&message)?,
@@ -604,8 +551,8 @@ impl Inner {
             Event::ToolStarted(_) => lock(&self.last_reply).clear(),
             _ => {}
         }
-        if recording.record(StoredEvent::Event(event.clone())).is_err() && !recording.warned {
-            recording.warned = true;
+        if recording.record(StoredEvent::Event(event.clone())).is_err() && !recording.warned() {
+            recording.mark_warned();
             drop(recording);
             (self.sink)(Event::Failed("couldn't save the full Curator chat".into()));
         }
@@ -644,7 +591,7 @@ impl Inner {
     fn monitor(&self, id: u32, timeout: Option<Duration>) -> std::io::Result<Option<ExitStatus>> {
         let Some(limit) = timeout else {
             loop {
-                match crate::process::wait_for_exit(id) {
+                match feeder_core::process::wait_for_exit(id) {
                     Ok(()) => break,
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
                         if self.stopping.load(Ordering::Acquire) {
@@ -657,7 +604,7 @@ impl Inner {
             }
             let mut slot = lock(&self.child);
             let Some(child) = slot.as_mut().filter(|child| child.id() == id) else { return Ok(None) };
-            let status = crate::process::terminate_group(child);
+            let status = feeder_core::process::terminate_group(child);
             *slot = None;
             return status.map(Some);
         };
@@ -667,12 +614,12 @@ impl Inner {
                 let mut slot = lock(&self.child);
                 let Some(child) = slot.as_mut().filter(|child| child.id() == id) else { return Ok(None) };
                 if started.elapsed() >= limit {
-                    let _ = crate::process::terminate_group(child);
+                    let _ = feeder_core::process::terminate_group(child);
                     *slot = None;
                     return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "provider startup timed out"));
                 }
-                if crate::process::has_exited(id)? {
-                    let status = crate::process::terminate_group(child);
+                if feeder_core::process::has_exited(id)? {
+                    let status = feeder_core::process::terminate_group(child);
                     *slot = None;
                     return status.map(Some);
                 }
@@ -685,7 +632,7 @@ impl Inner {
         {
             let mut slot = lock(&self.child);
             if let Some(child) = slot.as_mut() {
-                let _ = crate::process::terminate_group(child);
+                let _ = feeder_core::process::terminate_group(child);
                 *slot = None;
             }
         }
@@ -787,7 +734,7 @@ fn sweep_orphans() {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let owner = name.to_str().and_then(|n| n.strip_prefix(SCRATCH_PREFIX)).and_then(|rest| rest.split('-').next()?.parse::<i64>().ok());
-        if owner.is_some_and(|pid| !crate::process::is_alive(pid)) {
+        if owner.is_some_and(|pid| !feeder_core::process::is_alive(pid)) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }

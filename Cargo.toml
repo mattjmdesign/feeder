@@ -1,9 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/feeder-core", "crates/feeder-cli", "crates/feeder-app"]
+members = ["crates/feeder-core", "crates/feeder-gardener", "crates/feeder-cli", "crates/feeder-app"]
 
 [workspace.package]
-version = "0.5.16"
+version = "0.5.17"
 edition = "2024"
 license = "MIT"
 
@@ -16,9 +16,14 @@ dbg_macro = "warn"
 todo = "warn"
 unimplemented = "warn"
 print_stderr = "allow"
+map_unwrap_or = "warn"
+format_push_string = "warn"
+needless_pass_by_value = "warn"
+too_many_lines = "warn"
 
 [workspace.dependencies]
 feeder-core = { path = "crates/feeder-core" }
+feeder-gardener = { path = "crates/feeder-gardener" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "337a06f38b6347ca47a51cbb24b994677d883ddd", default-features = false, features = [
   "accessibility",
   "metal-backend",
@@ -31,6 +36,8 @@ serde_json = "1"
 clap = { version = "4", features = ["derive"] }
 fastrand = "2"
 dirs = "7"
+sha2 = "0.10"
+serde_yaml_ng = "0.10"
 
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "337a06f38b6347ca47a51cbb24b994677d883ddd" }

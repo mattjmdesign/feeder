@@ -106,7 +106,32 @@ pub const PATH: TextStyle = TextStyle::new(12.0, 400.0).lh(16.0);
 pub fn home_relative(path: &std::path::Path) -> String {
     let full = path.display().to_string();
     match std::env::var("HOME") {
-        Ok(home) if !home.is_empty() && full.starts_with(&home) => format!("~{}", &full[home.len()..]),
+        Ok(home) if !home.is_empty() => shorten_home(&full, &home).unwrap_or(full),
         _ => full,
+    }
+}
+
+fn shorten_home(full: &str, home: &str) -> Option<String> {
+    let prefix = home.strip_suffix('/').unwrap_or(home);
+    if prefix.is_empty() {
+        return None;
+    }
+    if full == prefix {
+        return Some("~".into());
+    }
+    let rest = full.strip_prefix(prefix)?;
+    rest.starts_with('/').then(|| format!("~{rest}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn home_paths_shorten_on_component_boundaries() {
+        assert_eq!(shorten_home("/Users/alex/code/app", "/Users/alex").as_deref(), Some("~/code/app"));
+        assert_eq!(shorten_home("/Users/alex", "/Users/alex/").as_deref(), Some("~"));
+        assert_eq!(shorten_home("/Users/alexander/code", "/Users/alex"), None);
+        assert_eq!(shorten_home("/tmp/app", ""), None);
     }
 }

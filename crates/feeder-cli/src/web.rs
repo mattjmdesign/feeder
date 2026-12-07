@@ -11,6 +11,7 @@ use feeder_core::{FeedUpdate, Project, ProjectSummary, Reply, Store, ago, data_d
 use serde_json::{Value, json};
 
 use crate::todo_json;
+use std::fmt::Write as _;
 
 const MAX_CONNECTIONS: usize = 64;
 const MAX_LINE_BYTES: usize = 8 * 1024;
@@ -278,7 +279,7 @@ fn valid_loopback_host(host: Option<&str>) -> bool {
 }
 
 fn check_csrf(req: &HttpRequest) -> Result<(), &'static str> {
-    let ct = req.headers.get("content-type").map(String::as_str).unwrap_or("");
+    let ct = req.headers.get("content-type").map_or("", String::as_str);
     let media_type = ct.split(';').next().unwrap_or("").trim();
     if !media_type.eq_ignore_ascii_case("application/json") {
         return Err("Content-Type must be application/json");
@@ -295,8 +296,7 @@ fn check_csrf(req: &HttpRequest) -> Result<(), &'static str> {
         let origin_host = origin
             .strip_prefix("http://")
             .or_else(|| origin.strip_prefix("https://"))
-            .map(|rest| rest.split('/').next().unwrap_or(""))
-            .unwrap_or("");
+            .map_or("", |rest| rest.split('/').next().unwrap_or(""));
         if !origin_host.eq_ignore_ascii_case(host.trim()) {
             return Err("cross-origin request blocked");
         }
@@ -309,7 +309,7 @@ fn serve_events(stream: &mut TcpStream, store: &Store, set_cookie: Option<&str>)
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: keep-alive\r\n",
     );
     if let Some(cookie) = set_cookie {
-        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+        let _ = write!(head, "Set-Cookie: {cookie}\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -454,8 +454,8 @@ fn build_state_json(store: &Store, project_slug: Option<&str>) -> Result<Value, 
             json!({
                 "id": u.id,
                 "project_id": u.project_id,
-                "project_name": proj.map(|p| p.name.as_str()).unwrap_or("Project"),
-                "project_slug": proj.map(|p| p.slug.as_str()).unwrap_or(""),
+                "project_name": proj.map_or("Project", |p| p.name.as_str()),
+                "project_slug": proj.map_or("", |p| p.slug.as_str()),
                 "agent": u.agent,
                 "body": u.body,
                 "branch": u.branch,
@@ -803,7 +803,7 @@ fn write_response(
         body.len()
     );
     for (k, v) in extra_headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
@@ -986,8 +986,9 @@ async function sendReply(uid, input){
     });
   }
 }
-function editBrief(pid, serverVal, el){
-  briefDrafts.set(pid, { text: el.value, dirty: el.value !== (serverVal || ''), error: '' });
+function editBrief(pid, el){
+  const serverVal = el.dataset.server || '';
+  briefDrafts.set(pid, { text: el.value, dirty: el.value !== serverVal, error: '' });
 }
 async function dismissAttention(uid){
   try {
@@ -1099,7 +1100,7 @@ function render(){
       const briefErr = bDraft?.error || '';
       const todoErr = todoErrors.get(proj.id) || '';
       html += `<div class="card"><div class="meta"><strong>${esc(proj.name)}</strong>${proj.pulse?`<span class="pill">${esc(proj.pulse.agent)}: ${esc(proj.pulse.status)}</span>`:''}</div>`;
-      html += `<div style="margin-top:8px"><textarea id="brief-input" rows="2" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:transparent" placeholder="Pinned project brief (Goal / Focus / Commands)…" oninput="editBrief(${proj.id},${JSON.stringify(proj.brief||'')},this)">${esc(briefVal)}</textarea><div style="margin-top:6px;display:flex;gap:8px;align-items:center"><button class="btn" onclick="saveBrief(${proj.id})">Save brief</button>${showTodoCard?'':`<button class="btn" onclick="openTodos()">+ To-do</button>`}<p class="reply-error" role="status">${esc(briefErr)}</p></div></div></div>`;
+      html += `<div style="margin-top:8px"><textarea id="brief-input" rows="2" style="width:100%;padding:8px;border-radius:8px;border:1px solid var(--line);background:transparent" placeholder="Pinned project brief (Goal / Focus / Commands)…" data-server="${esc(proj.brief||'')}" oninput="editBrief(${proj.id},this)">${esc(briefVal)}</textarea><div style="margin-top:6px;display:flex;gap:8px;align-items:center"><button class="btn" onclick="saveBrief(${proj.id})">Save brief</button>${showTodoCard?'':`<button class="btn" onclick="openTodos()">+ To-do</button>`}<p class="reply-error" role="status">${esc(briefErr)}</p></div></div></div>`;
       if(showTodoCard){
         const openCount = todos.filter(t => !t.done).length;
         const doneCount = todos.length - openCount;
@@ -1167,6 +1168,12 @@ mod tests {
             assert!(require_remote_auth(ip, None).is_err());
             assert!(require_remote_auth(ip, Some("test-only")).is_ok());
         }
+    }
+
+    #[test]
+    fn brief_editor_keeps_data_out_of_inline_handlers() {
+        assert!(INDEX_HTML.contains(r#"data-server="${esc(proj.brief||'')}" oninput="editBrief(${proj.id},this)""#));
+        assert!(!INDEX_HTML.contains("JSON.stringify(proj.brief"));
     }
 
     #[test]
@@ -1293,6 +1300,25 @@ mod tests {
         let cleared_all = handle_todo_post(&store, &json!({ "action": "clear_all", "project_id": p.id })).unwrap();
         assert_eq!(cleared_all.pointer("/removed"), Some(&json!(1)));
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn companion_state_works_without_curator_tables() {
+        let dir = std::env::temp_dir().join(format!("feeder-web-state-{}-{}", std::process::id(), now_ms()));
+        let store = Store::open(&dir).unwrap();
+        store.project_named("Companion", None).unwrap();
+        let curator_tables: i64 = store
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'table' AND name IN ('gardener_runs', 'curator_chats', 'curator_flag_dismissals')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(curator_tables, 0, "the companion never creates Curator tables");
+        assert!(build_state_json(&store, None).is_ok());
         std::fs::remove_dir_all(dir).ok();
     }
 
