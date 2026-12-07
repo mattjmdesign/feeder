@@ -3,6 +3,15 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.19
+
+- **Manage your skills from the Skills tab.** Each skill now lists every place it's installed: Feeder, plus each agent folder that has a copy or a link, and which other tools read that folder.
+- **Disable or delete a skill everywhere at once.** Disable and Delete sit on every skill and package, behind a review that says exactly what will change. Disable keeps the files so you can restore them. Delete removes the skill from Feeder and every tool folder for good, and Feeder won't import it again. Deleting a package keeps every skill from that repository out.
+- **Skills → Removed** lists disabled skills with Restore and Delete, and deleted skills and packages with Allow Again.
+- **Curator can suggest a cleanup.** Review with Curator looks over your skills and suggests which to disable, with a reason for each. Untick any you want to keep, then apply or dismiss it. Curator never changes anything on its own.
+- **New `feeder skills` commands:** `where`, `disable`, `restore`, `delete` (with `--package`), `blocked` and `allow`. `disable` and `delete` show what would change until you add `--yes`.
+- Claude Desktop is no longer mistaken for Claude Code when Feeder decides which skills a tool already has.
+
 ## 0.5.18
 
 - **Skills show where they came from.** A skill gathered from a GitHub checkout now shows its repository, like `github.com/emilkowalski/skills`, so you can tell your own notes apart from upstream packages.
