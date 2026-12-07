@@ -1,0 +1,366 @@
+use feeder_core::ago;
+use feeder_core::skills::{DisabledSkill, InstallKind, Moved, SkillInstall, agents_reached, and_list};
+use rune::{El, Icon, col, row, text};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Kit};
+
+use super::{INDEX_MAX_W, SkillReview, SkillShelf};
+use crate::State;
+use crate::style::{self, Palette, home_relative};
+use crate::watch::SkillOp;
+
+pub(super) static DISABLED_ICON: Icon = Icon {
+    name: "skills-disabled",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M4.1 11.9l7.8-7.8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};
+
+const TOOL_COLUMN_W: f32 = 132.0;
+const FEEDER_REACH: &str = "Served to every agent connected to Feeder";
+
+impl State {
+    pub fn skills_review_skill(&mut self, name: &str) {
+        self.skills.review_skill(name);
+    }
+
+    pub fn skills_review_package(&mut self, id: &str) {
+        self.skills.review_package(id);
+    }
+
+    pub fn skills_cancel_review(&mut self) {
+        self.skills.review = None;
+    }
+
+    pub fn skills_disable(&mut self, review: &SkillReview) {
+        let Some(watcher) = &self.watcher else { return };
+        watcher.skills(SkillOp::Disable(review.names.clone()));
+        let leaving_package = review.package.is_some() && matches!(self.skills.shelf, SkillShelf::Source(_));
+        let next = if leaving_package { SkillShelf::All } else { self.skills.shelf.clone() };
+        self.skills.set_shelf(next);
+    }
+
+    pub fn skills_restore(&mut self, name: &str) {
+        if let Some(watcher) = &self.watcher {
+            watcher.skills(SkillOp::Restore(name.to_string()));
+        }
+    }
+
+    pub fn skills_confirm_delete(&mut self, name: Option<&str>) {
+        self.skills.confirm_delete = name.map(str::to_string);
+    }
+
+    pub fn skills_delete_disabled(&mut self, name: &str) {
+        self.skills.confirm_delete = None;
+        if let Some(watcher) = &self.watcher {
+            watcher.skills(SkillOp::Delete(name.to_string()));
+        }
+    }
+}
+
+pub(super) fn disable_button(name: &str, k: &Kit) -> El {
+    let name = name.to_string();
+    Button::new("Disable")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| s.skills_review_skill(&name))
+        .build(k)
+        .key("skill-detail-disable")
+}
+
+pub(super) fn disable_package_button(source_id: &str, k: &Kit) -> El {
+    let id = source_id.to_string();
+    Button::new("Disable Package")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut State| s.skills_review_package(&id))
+        .build(k)
+        .key("skills-disable-package")
+}
+
+pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> El {
+    let sk = &s.skills;
+    let installs = sk.installs_for(name);
+    let review = sk.review.as_ref().filter(|_| sk.reviewing_skill(name));
+    let mut list = card(p, review.is_some()).child(install_row(
+        "Feeder",
+        FEEDER_REACH.to_string(),
+        None,
+        review.map(|_| "Feeder stops serving it and keeps a saved copy."),
+        p,
+    ));
+    for install in installs {
+        list = list.child(divider(p)).child(install_row(
+            install.tool,
+            home_relative(&install.path),
+            install_note(install),
+            review.map(|_| install.effect(installs)),
+            p,
+        ));
+    }
+    let mut section = col().key("skill-installed").w_full().mt(28.0).gap(12.0);
+    match review {
+        Some(review) => {
+            let tools = agents_reached(installs);
+            section = section
+                .child(text(format!("Disable {name}?")).font(style::SECTION_TITLE).color(p.text))
+                .child(text(review_summary(&tools, 1)).font(style::BODY).color(p.text_2).wrap())
+                .child(list)
+                .child(review_actions(review, "Disable Skill".to_string(), k));
+        }
+        None => {
+            section = section.child(text("Installed in").font(style::SECTION_TITLE).color(p.text)).child(list);
+            if installs.is_empty() {
+                section = section.child(
+                    text("No agent folder has its own copy, so agents only get it through Feeder.")
+                        .font(style::META)
+                        .color(p.text_3)
+                        .wrap(),
+                );
+            }
+        }
+    }
+    section
+}
+
+pub(super) fn package_review(s: &State, review: &SkillReview, p: &Palette, k: &Kit) -> El {
+    let sk = &s.skills;
+    let installs: Vec<&SkillInstall> = review.names.iter().flat_map(|name| sk.installs_for(name)).collect();
+    let count = review.names.len();
+    let package = review.package.clone().unwrap_or_default();
+    let mut list = card(p, true).child(install_row(
+        "Feeder",
+        format!("{count} {}", plural(count, "skill", "skills")),
+        Some(FEEDER_REACH.to_string()),
+        Some("Feeder stops serving them and keeps saved copies."),
+        p,
+    ));
+    let owned: Vec<SkillInstall> = installs.iter().map(|install| (*install).clone()).collect();
+    let mut tools: Vec<&'static str> = Vec::new();
+    for install in &installs {
+        if !tools.contains(&install.tool) {
+            tools.push(install.tool);
+        }
+    }
+    for tool in tools {
+        let of_tool: Vec<&&SkillInstall> = installs.iter().filter(|install| install.tool == tool).collect();
+        let links = of_tool.iter().filter(|install| install.is_link()).count();
+        let folders = of_tool.len() - links;
+        let mut counts = Vec::new();
+        if folders > 0 {
+            counts.push(format!("{folders} {}", plural(folders, "folder", "folders")));
+        }
+        if links > 0 {
+            counts.push(format!("{links} {}", plural(links, "link", "links")));
+        }
+        let targets_stay = of_tool.iter().any(|install| install.is_link() && !install.points_into(&owned));
+        let effect = match (folders, links, targets_stay) {
+            (_, 0, _) => "Folders move to Feeder's saved copies.",
+            (0, _, true) => "Links are removed. The folders they point to stay.",
+            (0, _, false) => "Links are removed.",
+            _ => "Folders move to saved copies. Links are removed.",
+        };
+        let note = of_tool.first().and_then(|install| install.also_read_by());
+        list = list.child(divider(p)).child(install_row(tool, counts.join(", "), note, Some(effect), p));
+    }
+    let tools = agents_reached(installs.iter().copied());
+    let label = format!("Disable {count} {}", plural(count, "Skill", "Skills"));
+    col()
+        .key("skills-package-review")
+        .w_full()
+        .gap(12.0)
+        .child(text(format!("Disable everything in {package}?")).font(style::SECTION_TITLE).color(p.text))
+        .child(text(review_summary(&tools, count)).font(style::BODY).color(p.text_2).wrap())
+        .child(list)
+        .child(text(review.names.join(", ")).font(style::META).color(p.text_3).wrap())
+        .child(review_actions(review, label, k))
+}
+
+fn review_summary(tools: &[&str], count: usize) -> String {
+    let what = if count == 1 { "this skill" } else { "these skills" };
+    let restore = if count == 1 { "it" } else { "them" };
+    let who = if tools.is_empty() {
+        "Agents connected to Feeder".to_string()
+    } else {
+        format!("Agents connected to Feeder and new sessions in {}", and_list(tools))
+    };
+    format!("{who} won't get {what}. Feeder keeps the files, so you can restore {restore} from Disabled.")
+}
+
+fn review_actions(review: &SkillReview, label: String, k: &Kit) -> El {
+    let review = review.clone();
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(label)
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.skills_disable(&review))
+                .build(k)
+                .key("skills-review-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.skills_cancel_review())
+                .build(k)
+                .key("skills-review-cancel"),
+        )
+}
+
+fn install_note(install: &SkillInstall) -> Option<String> {
+    let link = match &install.kind {
+        InstallKind::Link(target) => Some(format!("Link to {}", home_relative(target))),
+        InstallKind::Folder => None,
+    };
+    let parts: Vec<String> = link.into_iter().chain(install.also_read_by()).collect();
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+fn card(p: &Palette, reviewing: bool) -> El {
+    let border = if reviewing { p.amber.alpha(0.55) } else { p.hairline };
+    col().w_full().radius(12.0).fill(p.card).border(1.0, border)
+}
+
+fn divider(p: &Palette) -> El {
+    rune::el().w_full().h(1.0).fill(p.hairline)
+}
+
+fn install_row(tool: &str, detail: String, note: Option<String>, effect: Option<&str>, p: &Palette) -> El {
+    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(text(detail).font(style::PATH).color(p.text_2).truncate());
+    if let Some(note) = note {
+        body = body.child(text(note).font(style::META).color(p.text_3).wrap());
+    }
+    if let Some(effect) = effect {
+        body = body.child(text(effect.to_string()).font(style::META).color(p.text).wrap());
+    }
+    row()
+        .w_full()
+        .px(14.0)
+        .py(10.0)
+        .gap(12.0)
+        .child(col().w(TOOL_COLUMN_W).child(text(tool.to_string()).font(style::CONTROL).color(p.text)))
+        .child(body)
+}
+
+pub(super) fn disabled_view(s: &State, p: &Palette, k: &Kit) -> El {
+    let sk = &s.skills;
+    let page =
+        col().key("skills-disabled").w_full().max_w(INDEX_MAX_W).gap(20.0).child(text("Disabled").font(style::DISPLAY).color(p.text));
+    if sk.disabled.is_empty() {
+        return page.child(
+            text("Skills you disable land here. Agents don't get them, and you can restore them where they were.")
+                .font(style::BODY)
+                .color(p.text_2)
+                .wrap(),
+        );
+    }
+    let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
+    for (index, skill) in sk.disabled.iter().enumerate() {
+        if index > 0 {
+            list = list.child(divider(p));
+        }
+        list = list.child(disabled_row(s, skill, p, k));
+    }
+    page.child(list)
+}
+
+fn disabled_row(s: &State, skill: &DisabledSkill, p: &Palette, k: &Kit) -> El {
+    let name = skill.name.clone();
+    let confirming = s.skills.confirm_delete.as_deref() == Some(skill.name.as_str());
+    let mut places: Vec<&str> = Vec::new();
+    if skill.was_in_hub() {
+        places.push("Feeder");
+    }
+    places.extend(skill.tools());
+    let mut meta = format!("Was in {} · disabled {}", and_list(&places), ago(skill.disabled_at, s.now));
+    if let Some(repo) = &skill.source_repo {
+        meta = format!("{repo} · {meta}");
+    }
+    let mut info = col().grow(1.0).min_w(0.0).gap(3.0).child(text(skill.name.clone()).font(style::NAME).color(p.text).truncate());
+    if !skill.description.is_empty() {
+        info = info.child(text(skill.description.clone()).font(style::META).color(p.text_2).wrap().max_lines(2));
+    }
+    info = info.child(text(meta).font(style::META).color(p.text_3).wrap());
+    let actions = if confirming {
+        let delete_name = name.clone();
+        row()
+            .gap(8.0)
+            .center_y()
+            .child(
+                Button::new("Delete for Good")
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.skills_delete_disabled(&delete_name))
+                    .build(k)
+                    .key(format!("skills-disabled-delete-confirm-{name}")),
+            )
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(|s: &mut State| s.skills_confirm_delete(None))
+                    .build(k)
+                    .key(format!("skills-disabled-delete-cancel-{name}")),
+            )
+    } else {
+        let restore_name = name.clone();
+        let delete_name = name.clone();
+        let mut buttons = row().gap(8.0).center_y();
+        if has_links_only(skill) {
+            buttons = buttons.child(Badge::new("Links only").variant(BadgeVariant::Subtle).build(k));
+        }
+        buttons
+            .child(
+                Button::new("Restore")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.skills_restore(&restore_name))
+                    .build(k)
+                    .key(format!("skills-disabled-restore-{name}")),
+            )
+            .child(
+                Button::new("Delete")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut State| s.skills_confirm_delete(Some(&delete_name)))
+                    .build(k)
+                    .key(format!("skills-disabled-delete-{name}")),
+            )
+    };
+    row().key(format!("skills-disabled-row-{}", skill.name)).w_full().px(16.0).py(12.0).gap(16.0).center_y().child(info).child(actions)
+}
+
+fn has_links_only(skill: &DisabledSkill) -> bool {
+    !skill.moved.is_empty() && skill.moved.iter().all(|item| matches!(item, Moved::Link { .. }))
+}
+
+fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
+    if count == 1 { one } else { many }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn install(tool: &'static str, read_by: Vec<&'static str>, link: bool) -> SkillInstall {
+        let kind = if link { InstallKind::Link(PathBuf::from("/u/.agents/skills/x")) } else { InstallKind::Folder };
+        SkillInstall { tool, read_by, path: PathBuf::from("/u/x"), kind }
+    }
+
+    #[test]
+    fn reach_names_each_agent_once_and_skips_the_shared_folder_label() {
+        let installs = [install("Shared agents", vec!["Codex", "OpenCode"], false), install("Claude Code", vec!["OpenCode"], true)];
+        assert_eq!(agents_reached(&installs), ["Codex", "OpenCode", "Claude Code"]);
+    }
+
+    #[test]
+    fn review_summary_says_who_loses_the_skill() {
+        assert_eq!(
+            review_summary(&["Claude Code", "Codex"], 1),
+            "Agents connected to Feeder and new sessions in Claude Code and Codex won't get this skill. Feeder keeps the files, so you can restore it from Disabled."
+        );
+        assert!(review_summary(&[], 3).starts_with("Agents connected to Feeder won't get these skills."));
+    }
+}

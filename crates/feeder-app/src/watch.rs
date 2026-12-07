@@ -1,11 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
-use feeder_core::skills::SkillEvent;
+use feeder_core::skills::{DisabledSkill, SkillEvent, SkillInstall};
 use feeder_core::{
     Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter, ProjectSummary,
     Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
@@ -42,6 +42,22 @@ enum Msg {
     SetBackends(Vec<Backend>),
     SyncSkills,
     ClearSkillActivity,
+    Skills(SkillOp),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SkillOp {
+    Disable(Vec<String>),
+    Restore(String),
+    Delete(String),
+}
+
+pub type SkillInstalls = BTreeMap<String, Vec<SkillInstall>>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillNotice {
+    pub title: String,
+    pub description: String,
 }
 
 #[derive(Clone, Debug)]
@@ -94,6 +110,7 @@ pub struct GardenerView {
 
 const GARDENER_LIST: usize = 30;
 const SKILL_ACTIVITY_SHOWN: usize = 300;
+const INSTALL_RESCAN: Duration = Duration::from_secs(20);
 
 fn gardener_view(s: &Store, backends: &[Backend], chat_run: Option<i64>) -> feeder_core::Result<GardenerView> {
     let mut changes = s.changes(Some(GARDENER), None, GARDENER_LIST)?;
@@ -139,6 +156,7 @@ struct Loaded {
     pages: Option<Vec<Page>>,
     skills: Vec<Skill>,
     skill_activity: Vec<SkillEvent>,
+    disabled_skills: Vec<DisabledSkill>,
     gardener: GardenerView,
 }
 
@@ -156,6 +174,9 @@ pub struct Snapshot {
     pub pages: Option<Vec<Page>>,
     pub skills: Option<Vec<Skill>>,
     pub skill_activity: Option<Vec<SkillEvent>>,
+    pub skill_installs: Option<SkillInstalls>,
+    pub disabled_skills: Option<Vec<DisabledSkill>>,
+    pub skills_notice: Option<SkillNotice>,
     pub gardener: Option<GardenerView>,
     pub agent_apps: Vec<(String, PathBuf)>,
     pub error: Option<String>,
@@ -265,6 +286,7 @@ impl Watcher {
             let mut next_pulse_expiry: Option<i64> = None;
             let mut dirty = true;
             let mut backends = Backend::installed();
+            let mut installs_scanned_at: Option<Instant> = None;
             loop {
                 let mut writes = Vec::new();
                 let mut mutation_error: Option<String> = None;
@@ -272,6 +294,8 @@ impl Watcher {
                 let mut skills_sync_message: Option<String> = None;
                 let mut sync_skills_now = false;
                 let mut clear_skill_activity = false;
+                let mut skill_ops = Vec::new();
+                let mut skills_notice: Option<SkillNotice> = None;
                 let mut failed_writes = Vec::new();
                 let poll_interval = if want.visible { Duration::from_millis(400) } else { Duration::from_secs(2) };
                 match rx.recv_timeout(poll_interval) {
@@ -285,6 +309,7 @@ impl Watcher {
                                 Msg::SetBackends(next) => backends = next,
                                 Msg::SyncSkills => sync_skills_now = true,
                                 Msg::ClearSkillActivity => clear_skill_activity = true,
+                                Msg::Skills(op) => skill_ops.push(op),
                                 Msg::Rename(id, name) => writes.push(WriteOp::Rename { id, name }),
                                 Msg::SetBrief(id, body) => writes.push(WriteOp::Brief { id, body }),
                                 Msg::SetArchived(id, archived) => writes.push(WriteOp::Archived { id, archived }),
@@ -343,6 +368,15 @@ impl Watcher {
                 if clear_skill_activity && let Err(e) = s.clear_skill_events() {
                     mutation_error = Some(format!("Couldn't clear the skill log: {e}"));
                 }
+                if sync_skills_now || !skill_ops.is_empty() {
+                    installs_scanned_at = None;
+                }
+                for op in skill_ops {
+                    match apply_skill_op(s, &op) {
+                        Ok(notice) => skills_notice = Some(notice),
+                        Err(e) => mutation_error = Some(e),
+                    }
+                }
                 for op in writes {
                     if let Some(error) = apply_write(s, op, &mut failed_writes, &mut created_page) {
                         mutation_error = Some(error);
@@ -381,8 +415,27 @@ impl Watcher {
                     let gardener = gardener_view(s, &backends, curator_chat)?;
                     let skills = s.skills()?;
                     let skill_activity = s.skill_events(SKILL_ACTIVITY_SHOWN)?;
-                    Ok(Loaded { projects, feed, timeline, replies, review_statuses, search_hits, pages, skills, skill_activity, gardener })
+                    let disabled_skills = s.disabled_skills()?;
+                    Ok(Loaded {
+                        projects,
+                        feed,
+                        timeline,
+                        replies,
+                        review_statuses,
+                        search_hits,
+                        pages,
+                        skills,
+                        skill_activity,
+                        disabled_skills,
+                        gardener,
+                    })
                 });
+                let skill_installs = if installs_scanned_at.is_none_or(|at| at.elapsed() >= INSTALL_RESCAN) {
+                    installs_scanned_at = Some(Instant::now());
+                    Some(feeder_core::skills::scan_skill_installs(&feeder_core::default_skill_roots()))
+                } else {
+                    None
+                };
                 let snapshot = match loaded {
                     Ok(loaded) => {
                         if loaded.pages.is_some() {
@@ -417,6 +470,9 @@ impl Watcher {
                             pages: loaded.pages,
                             skills: Some(loaded.skills),
                             skill_activity: Some(loaded.skill_activity),
+                            skill_installs,
+                            disabled_skills: Some(loaded.disabled_skills),
+                            skills_notice,
                             gardener: Some(loaded.gardener),
                             agent_apps,
                             want,
@@ -439,6 +495,7 @@ impl Watcher {
                             mutation_error,
                             created_page,
                             skills_sync_message,
+                            skills_notice,
                             failed_writes,
                             ..Snapshot::default()
                         }
@@ -522,6 +579,10 @@ impl Watcher {
         self.tx.send(Msg::ClearSkillActivity).ok();
     }
 
+    pub fn skills(&self, op: SkillOp) {
+        self.tx.send(Msg::Skills(op)).ok();
+    }
+
     pub fn notebook(&self, op: NotebookOp) {
         self.tx.send(Msg::Notebook(op)).ok();
     }
@@ -547,6 +608,15 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             if snapshot.skill_activity.is_none() {
                 snapshot.skill_activity = prev.skill_activity;
             }
+            if snapshot.skill_installs.is_none() {
+                snapshot.skill_installs = prev.skill_installs;
+            }
+            if snapshot.disabled_skills.is_none() {
+                snapshot.disabled_skills = prev.disabled_skills;
+            }
+            if snapshot.skills_notice.is_none() {
+                snapshot.skills_notice = prev.skills_notice;
+            }
             if snapshot.mutation_error.is_none() {
                 snapshot.mutation_error = prev.mutation_error;
             }
@@ -565,6 +635,27 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
         *s = Some(snapshot);
     }
     wake();
+}
+
+fn apply_skill_op(s: &Store, op: &SkillOp) -> Result<SkillNotice, String> {
+    match op {
+        SkillOp::Disable(names) => {
+            let disabled = s.disable_skills(names).map_err(|e| format!("Couldn't disable: {e}"))?;
+            let title = match disabled.as_slice() {
+                [one] => format!("Disabled {}", one.name),
+                many => format!("Disabled {} skills", many.len()),
+            };
+            Ok(SkillNotice { title, description: "New agent sessions won't get it. Restore it from Disabled.".into() })
+        }
+        SkillOp::Restore(name) => {
+            s.restore_skill(name).map_err(|e| format!("Couldn't restore: {e}"))?;
+            Ok(SkillNotice { title: format!("Restored {name}"), description: "It's back where it was for every tool.".into() })
+        }
+        SkillOp::Delete(name) => {
+            s.delete_disabled_skill(name).map_err(|e| format!("Couldn't delete: {e}"))?;
+            Ok(SkillNotice { title: format!("Deleted {name}"), description: "Its saved files are gone.".into() })
+        }
+    }
 }
 
 fn run_skills_sync(s: &Store) -> feeder_core::Result<String> {

@@ -1,4 +1,5 @@
 mod activity;
+mod manage;
 pub mod model;
 
 use std::path::Path;
@@ -144,6 +145,8 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, _
         missing_skill_view(s, p, k)
     } else if sk.shelf == SkillShelf::Activity {
         activity::activity_view(s, p, k)
+    } else if sk.shelf == SkillShelf::Disabled {
+        manage::disabled_view(s, p, k)
     } else {
         index_view(s, p, k)
     };
@@ -154,6 +157,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, _
         (None, SkillShelf::Collection(id)) => format!("skills-scroll-col-{id}"),
         (None, SkillShelf::Source(id)) => format!("skills-scroll-src-{id}"),
         (None, SkillShelf::Activity) => "skills-scroll-activity".to_string(),
+        (None, SkillShelf::Disabled) => "skills-scroll-disabled".to_string(),
     };
     let viewport = col()
         .w_full()
@@ -248,12 +252,17 @@ fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
                 .child(sep())
                 .child(text(label.to_string()).font(style::CONTROL).color(p.text).truncate().px(CRUMB_PAD))
         }
-        SkillShelf::Activity => row_el
+        SkillShelf::Activity | SkillShelf::Disabled => row_el
             .child(crumb_btn("skills-crumb-root", "Skills", false).on_press(|s: &mut State| {
                 s.skills_shelf(SkillShelf::All);
             }))
             .child(sep())
-            .child(text("Activity").font(style::CONTROL).color(p.text).px(CRUMB_PAD)),
+            .child(
+                text(if sk.shelf == SkillShelf::Activity { "Activity" } else { "Disabled" })
+                    .font(style::CONTROL)
+                    .color(p.text)
+                    .px(CRUMB_PAD),
+            ),
         SkillShelf::Source(src_id) => {
             let label = sk.source_by_id(src_id).map_or("Source", |src| src.label.as_str());
             row_el
@@ -304,15 +313,29 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .build(k)
         .key("skills-shelf-activity");
 
-    let header = col()
-        .key("skills-sidebar-header")
-        .w_full()
-        .px(10.0)
-        .pt(4.0)
-        .pb(8.0)
-        .gap(8.0)
-        .child(search)
-        .child(col().w_full().gap(2.0).role("list").label("Skills library").child(sync_row).child(all_row).child(activity_row));
+    let show_disabled = !sk.disabled.is_empty() || sk.shelf == SkillShelf::Disabled;
+    let disabled_row = show_disabled.then(|| {
+        let mut row_el = SidebarRow::new("Disabled")
+            .icon(&manage::DISABLED_ICON)
+            .selected(sk.open.is_none() && sk.shelf == SkillShelf::Disabled)
+            .on_select(|s: &mut State, _| s.skills_shelf(SkillShelf::Disabled));
+        if !sk.disabled.is_empty() {
+            row_el = row_el.badge(sk.disabled.len().to_string());
+        }
+        row_el.build(k).key("skills-shelf-disabled")
+    });
+
+    let header = col().key("skills-sidebar-header").w_full().px(10.0).pt(4.0).pb(8.0).gap(8.0).child(search).child(
+        col()
+            .w_full()
+            .gap(2.0)
+            .role("list")
+            .label("Skills library")
+            .child(sync_row)
+            .child(all_row)
+            .child(activity_row)
+            .children(disabled_row),
+    );
 
     let mut sb = col().key("skills-sidebar").w_full().h_full().gap(4.0).child(header);
 
@@ -367,15 +390,32 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
         SkillShelf::Collection(id) => sk.collection_by_id(id).map_or("Collection", |c| c.label.as_str()).to_string(),
         SkillShelf::Source(id) => sk.source_by_id(id).map_or("Source", |src| src.label.as_str()).to_string(),
         SkillShelf::Activity => "Activity".to_string(),
+        SkillShelf::Disabled => "Disabled".to_string(),
     };
 
     let mut page = col().key("skills-index").w_full().max_w(max_w).gap(20.0);
 
     let mut top = row().w_full().gap(12.0).center_y().child(text(heading_title).font(style::DISPLAY).color(p.text));
-    if let Some(status_strip) = status_filter_strip(sk, p, k) {
-        top = top.child(rune::spacer()).child(status_strip);
+    let status_strip = status_filter_strip(sk, p, k);
+    let package_id = match &sk.shelf {
+        SkillShelf::Source(id) if !query_active && sk.source_by_id(id).is_some() => Some(id.clone()),
+        _ => None,
+    };
+    if status_strip.is_some() || package_id.is_some() {
+        top = top.child(rune::spacer());
+    }
+    if let Some(status_strip) = status_strip {
+        top = top.child(status_strip);
+    }
+    if let Some(id) = &package_id
+        && sk.review.is_none()
+    {
+        top = top.child(manage::disable_package_button(id, k));
     }
     page = page.child(top);
+    if let Some(review) = sk.review.as_ref().filter(|review| review.package.is_some() && package_id.is_some()) {
+        page = page.child(manage::package_review(s, review, p, k));
+    }
 
     if sk.list.is_empty() {
         return page.child(empty_library_view(sk.syncing, p, k));
@@ -582,7 +622,7 @@ fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .gap(12.0)
         .center_y()
         .child(text(name.clone()).font(style::DISPLAY).color(p.text).wrap().grow(1.0).min_w(0.0))
-        .child(row().gap(8.0).center_y().child(copy_btn).child(reveal_btn));
+        .child(row().gap(8.0).center_y().child(copy_btn).child(reveal_btn).child(manage::disable_button(&name, k)));
 
     let mut doc = col()
         .key(format!("skill-detail-{name}"))
@@ -590,7 +630,9 @@ fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .max_w(DOC_MAX_W)
         .child(header)
         .child(text(skill.description.clone()).font(style::PROSE).color(p.text_2).wrap().mt(8.0))
-        .child(metadata_strip(s, skill, detail, p, k));
+        .child(metadata_strip(s, skill, detail, p, k))
+        .child(manage::installed_section(s, &name, p, k))
+        .child(Divider::horizontal().build(k).mt(28.0));
 
     if let Some(d) = detail {
         if d.files.len() > 1 {

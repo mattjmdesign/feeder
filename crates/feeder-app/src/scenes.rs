@@ -22,6 +22,21 @@ fn skills_detail_demo(s: &mut State, file: Option<&str>) {
     s.skills.select_scene_skill(&["emil-design-eng", "rust-best-practices"], file);
 }
 
+fn skills_review_demo(s: &mut State) {
+    s.skills.set_scene_review(crate::skills::SceneReview::Skill);
+    skills_detail_demo(s, None);
+}
+
+fn skills_package_review_demo(s: &mut State) {
+    s.nav.tab = Tab::Skills;
+    s.skills.set_scene_review(crate::skills::SceneReview::Package("repo:example/coss-ui".into()));
+}
+
+fn skills_disabled_demo(s: &mut State) {
+    s.nav.tab = Tab::Skills;
+    s.skills.set_shelf(crate::skills::SkillShelf::Disabled);
+}
+
 fn skills_design_demo(s: &mut State) {
     s.nav.tab = Tab::Skills;
     s.skills.set_shelf(crate::skills::SkillShelf::Collection("domain:design-motion".into()));
@@ -82,7 +97,9 @@ pub fn scenes() -> &'static [Scene] {
             s.skills.set_shelf(crate::skills::SkillShelf::Activity);
         }),
         ("skills-detail", |s| skills_detail_demo(s, None)),
-        ("skills-detail-file", |s| skills_detail_demo(s, Some("references/spring-physics.md"))),
+        ("skills-review", skills_review_demo),
+        ("skills-package-review", skills_package_review_demo),
+        ("skills-disabled", skills_disabled_demo),
         ("notebook-gardener", |s| s.nav.tab = Tab::Curator),
         ("notebook-gardener-session", |s| {
             s.nav.tab = Tab::Curator;

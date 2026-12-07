@@ -1,10 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use feeder_core::skills::{
-    SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillState, package_rank, parse_frontmatter, read_file, read_tree,
-    skill_package,
+    DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillEvent, SkillFile, SkillInstall, SkillState, package_rank,
+    parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
 use rune_kit::{PaneState, TreeModel};
@@ -105,6 +105,19 @@ pub enum SkillShelf {
     Collection(String),
     Source(String),
     Activity,
+    Disabled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillReview {
+    pub names: Vec<String>,
+    pub package: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SceneReview {
+    Skill,
+    Package(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,7 +187,12 @@ pub struct Skills {
     pub root_override: Option<PathBuf>,
     pub activity: Vec<SkillEvent>,
     pub activity_summary: SkillActivitySummary,
+    pub installs: BTreeMap<String, Vec<SkillInstall>>,
+    pub disabled: Vec<DisabledSkill>,
+    pub review: Option<SkillReview>,
+    pub confirm_delete: Option<String>,
     scene_candidates: Vec<String>,
+    scene_review: Option<SceneReview>,
     generation: u64,
     in_flight: Option<(u64, String, String, String)>,
     pending_load: Arc<Mutex<Option<SkillLoadDone>>>,
@@ -203,7 +221,12 @@ impl Default for Skills {
             root_override: None,
             activity: Vec::new(),
             activity_summary: SkillActivitySummary::default(),
+            installs: BTreeMap::new(),
+            disabled: Vec::new(),
+            review: None,
+            confirm_delete: None,
             scene_candidates: Vec::new(),
+            scene_review: None,
             generation: 0,
             in_flight: None,
             pending_load: Arc::new(Mutex::new(None)),
@@ -241,6 +264,27 @@ impl Skills {
         self.root_override.clone().unwrap_or_else(|| feeder_core::data_dir().join("skills"))
     }
 
+    pub fn installs_for(&self, name: &str) -> &[SkillInstall] {
+        self.installs.get(name).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn review_skill(&mut self, name: &str) {
+        self.review = Some(SkillReview { names: vec![name.to_string()], package: None });
+    }
+
+    pub fn review_package(&mut self, id: &str) {
+        let Some(source) = self.source_by_id(id) else { return };
+        let names: Vec<String> = source.members.iter().filter(|name| self.skill(name).is_some()).cloned().collect();
+        if names.is_empty() {
+            return;
+        }
+        self.review = Some(SkillReview { names, package: Some(source.label.clone()) });
+    }
+
+    pub fn reviewing_skill(&self, name: &str) -> bool {
+        self.review.as_ref().is_some_and(|review| review.package.is_none() && review.names.iter().any(|n| n == name))
+    }
+
     pub fn set_activity(&mut self, events: Vec<SkillEvent>) {
         if events == self.activity {
             return;
@@ -254,6 +298,7 @@ impl Skills {
         self.list = list;
         self.rebuild_derived();
         self.resolve_scene_candidates();
+        self.resolve_scene_review();
         self.sync_tree();
         if let Some(name) = self.open.clone() {
             let need_reload = match &self.detail {
@@ -282,6 +327,9 @@ impl Skills {
         self.scene_candidates.clear();
         if let Some(name) = chosen {
             self.open = Some(name.clone());
+            if self.scene_review.take() == Some(SceneReview::Skill) {
+                self.review_skill(&name);
+            }
             if self.active_file != SKILL_FILE {
                 let root = self.skill_root();
                 let detail = read_skill_detail(&root, &name, &self.active_file, "");
@@ -289,6 +337,22 @@ impl Skills {
                     self.active_file = SKILL_FILE.to_string();
                 }
             }
+        }
+    }
+
+    pub fn set_scene_review(&mut self, review: SceneReview) {
+        if let SceneReview::Package(id) = &review {
+            self.shelf = SkillShelf::Source(id.clone());
+        }
+        self.scene_review = Some(review);
+    }
+
+    fn resolve_scene_review(&mut self) {
+        if let Some(SceneReview::Package(id)) = self.scene_review.clone()
+            && self.source_by_id(&id).is_some()
+        {
+            self.scene_review = None;
+            self.review_package(&id);
         }
     }
 
@@ -378,6 +442,8 @@ impl Skills {
 
     pub fn set_shelf(&mut self, shelf: SkillShelf) {
         self.shelf = shelf;
+        self.review = None;
+        self.confirm_delete = None;
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
         self.loading_file = None;
@@ -403,6 +469,7 @@ impl Skills {
             return;
         }
         self.open = Some(name.to_string());
+        self.review = None;
         self.active_file = SKILL_FILE.to_string();
         self.copy_seq = self.copy_seq.wrapping_add(1);
         if !self.detail.as_ref().is_some_and(|d| d.name == name) {
@@ -497,6 +564,11 @@ impl Skills {
     }
 
     pub fn escape(&mut self, wake: Option<&Waker>) -> bool {
+        if self.review.is_some() || self.confirm_delete.is_some() {
+            self.review = None;
+            self.confirm_delete = None;
+            return true;
+        }
         if self.open.is_some() && self.active_file != SKILL_FILE {
             self.open_file(SKILL_FILE, wake);
             return true;
@@ -528,7 +600,7 @@ impl Skills {
                 SkillShelf::All => true,
                 SkillShelf::Collection(col_id) => self.collection_for(&skill.name).is_some_and(|c| c.id == *col_id),
                 SkillShelf::Source(src_id) => self.skill_source.get(&skill.name).is_some_and(|id| id == src_id),
-                SkillShelf::Activity => false,
+                SkillShelf::Activity | SkillShelf::Disabled => false,
             })
             .collect()
     }

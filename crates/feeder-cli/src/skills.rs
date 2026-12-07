@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 
 use clap::Subcommand;
-use feeder_core::{SkillDraft, SkillState, Store, SyncOutcome, UpdateState, default_skill_roots, terminal_text};
+use feeder_core::skills::{DisablePlan, InstallKind, and_list};
+use feeder_core::{SkillDraft, SkillState, Store, SyncOutcome, UpdateState, ago, default_skill_roots, now_ms, terminal_text};
 use serde_json::json;
 
 use crate::error::{CliError, CliResult};
@@ -11,7 +12,10 @@ pub const SKILLS_GUIDE: &str = "Skills live in one shared hub inside Feeder and 
 Gather them from the tools on this Mac with `feeder skills install` (or `--from <folder>` for one package).
 Each skill keeps the folder it came from, so `feeder skills check` shows upstream changes and `feeder skills update` applies them.
 Locally edited skills are never overwritten unless you pass `--force`.
-Remove one with `feeder skills remove <name> --yes`, and add a hand-written one with `feeder skills create`.
+`feeder skills where <name>` shows every tool folder that has a copy. `feeder skills disable <name>` previews what turning
+it off changes; add `--yes` to do it. Disabled skills are saved, stay out of every tool and Feeder, and come back with
+`feeder skills restore <name>`. `feeder skills delete <name> --yes` removes a disabled skill's saved files for good.
+Add a hand-written skill with `feeder skills create`.
 
 Agents see skills progressively: `list_skills` gives only names and descriptions, `read_skill` loads one SKILL.md,
 and `read_skill_file` opens supporting files. That keeps every agent's context small while sharing one library.
@@ -89,6 +93,34 @@ pub enum SkillsCmd {
         #[arg(long)]
         yes: bool,
     },
+    #[command(about = "Show every tool folder that has a copy of a skill.")]
+    Where {
+        name: String,
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Turn skills off for Feeder and every tool. Shows what changes unless you pass --yes.")]
+    Disable {
+        #[arg(required = true)]
+        names: Vec<String>,
+        #[arg(help = "Apply the change instead of only showing it.")]
+        #[arg(long)]
+        yes: bool,
+    },
+    #[command(about = "List disabled skills.")]
+    Disabled {
+        #[arg(long)]
+        json: bool,
+    },
+    #[command(about = "Put a disabled skill back where it was.")]
+    Restore { name: String },
+    #[command(about = "Delete a disabled skill's saved files for good.")]
+    Delete {
+        name: String,
+        #[arg(help = "Required: confirms the deletion.")]
+        #[arg(long)]
+        yes: bool,
+    },
     #[command(about = "How the shared skills hub works (the same guide agents get).")]
     Guide,
 }
@@ -113,6 +145,7 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
                         "unchanged": report.unchanged.len(),
                         "conflicts": report.conflicts.iter().map(|c| json!({"name": c.name, "existing": c.existing, "incoming": c.incoming})).collect::<Vec<_>>(),
                         "skipped": report.skipped.iter().map(|s| json!({"name": s.name, "reason": s.reason})).collect::<Vec<_>>(),
+                        "disabled": report.disabled,
                     })
                 );
                 return Ok(());
@@ -137,7 +170,19 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
             for skip in &report.skipped {
                 println!("Skipped {}: {}", terminal_text(&skip.name), terminal_text(&skip.reason));
             }
-            if report.changed() == 0 && report.unchanged.is_empty() && report.skipped.is_empty() && report.conflicts.is_empty() {
+            if !report.disabled.is_empty() {
+                println!(
+                    "Skipped {} you disabled: {}. Restore with `feeder skills restore <name>`.",
+                    report.disabled.len(),
+                    terminal_text(&report.disabled.join(", "))
+                );
+            }
+            if report.changed() == 0
+                && report.unchanged.is_empty()
+                && report.skipped.is_empty()
+                && report.conflicts.is_empty()
+                && report.disabled.is_empty()
+            {
                 println!("Nothing to import. No skill folders were found.");
             }
             Ok(())
@@ -249,11 +294,137 @@ pub fn run(store: &Store, cmd: Option<SkillsCmd>) -> CliResult<()> {
             println!("Removed skill {}.", terminal_text(&name));
             Ok(())
         }
+        SkillsCmd::Where { name, json } => where_installed(store, &name, json),
+        SkillsCmd::Disable { names, yes } => disable(store, &names, yes),
+        SkillsCmd::Disabled { json } => disabled(store, json),
+        SkillsCmd::Restore { name } => {
+            store.restore_skill(&name)?;
+            println!("Restored {} for Feeder and every tool that had it.", terminal_text(&name));
+            Ok(())
+        }
+        SkillsCmd::Delete { name, yes } => {
+            if !yes {
+                return Err(format!("this deletes the saved files of disabled skill {name}; run again with --yes").into());
+            }
+            store.delete_disabled_skill(&name)?;
+            println!("Deleted the saved files of {}.", terminal_text(&name));
+            Ok(())
+        }
         SkillsCmd::Guide => {
             print!("{SKILLS_GUIDE}");
             Ok(())
         }
     }
+}
+
+fn where_installed(store: &Store, name: &str, json: bool) -> CliResult<()> {
+    let plan = store.disable_plans(&[name.to_string()])?.remove(0);
+    if json {
+        println!("{}", json!({ "name": plan.name, "in_feeder": plan.in_hub, "installs": installs_json(&plan) }));
+        return Ok(());
+    }
+    if plan.is_empty() {
+        return Err(format!("no skill `{name}` is installed").into());
+    }
+    print_plan(&plan, false);
+    Ok(())
+}
+
+fn disable(store: &Store, names: &[String], yes: bool) -> CliResult<()> {
+    if yes {
+        for skill in store.disable_skills(names)? {
+            println!("Disabled {}.", terminal_text(&skill.name));
+        }
+        println!("Restore with `feeder skills restore <name>`.");
+        return Ok(());
+    }
+    for plan in store.disable_plans(names)? {
+        if plan.is_empty() {
+            return Err(format!("no skill `{}` is installed", plan.name).into());
+        }
+        print_plan(&plan, true);
+        println!();
+    }
+    println!("Nothing changed yet. Run again with --yes to disable.");
+    Ok(())
+}
+
+fn print_plan(plan: &DisablePlan, effects: bool) {
+    println!("{}", terminal_text(&plan.name));
+    if plan.in_hub {
+        println!("  {:<16} served to every agent connected to Feeder", "Feeder");
+        if effects {
+            println!("  {:<16} Feeder stops serving it and keeps a saved copy.", "");
+        }
+    }
+    for install in &plan.installs {
+        let place = match &install.kind {
+            InstallKind::Folder => terminal_text(&install.path.display().to_string()),
+            InstallKind::Link(target) => {
+                format!("{} -> {}", terminal_text(&install.path.display().to_string()), terminal_text(&target.display().to_string()))
+            }
+        };
+        println!("  {:<16} {place}", terminal_text(install.tool));
+        if let Some(read_by) = install.also_read_by() {
+            println!("  {:<16} {read_by}", "");
+        }
+        if effects {
+            println!("  {:<16} {}", "", install.effect(&plan.installs));
+        }
+    }
+    if effects {
+        let tools = plan.tools();
+        if !tools.is_empty() {
+            println!("  New sessions in {} won't get it.", and_list(&tools));
+        }
+    }
+}
+
+fn installs_json(plan: &DisablePlan) -> Vec<serde_json::Value> {
+    plan.installs
+        .iter()
+        .map(|install| {
+            let target = match &install.kind {
+                InstallKind::Link(target) => Some(target),
+                InstallKind::Folder => None,
+            };
+            json!({ "tool": install.tool, "path": install.path, "link_to": target, "read_by": install.read_by })
+        })
+        .collect()
+}
+
+fn disabled(store: &Store, json: bool) -> CliResult<()> {
+    let skills = store.disabled_skills()?;
+    if json {
+        println!(
+            "{}",
+            json!({
+                "disabled": skills.iter().map(|skill| json!({
+                    "name": skill.name,
+                    "description": skill.description,
+                    "source_repo": skill.source_repo,
+                    "disabled_at": skill.disabled_at,
+                    "was_in_feeder": skill.was_in_hub(),
+                    "tools": skill.tools(),
+                })).collect::<Vec<_>>()
+            })
+        );
+        return Ok(());
+    }
+    if skills.is_empty() {
+        println!("No disabled skills.");
+        return Ok(());
+    }
+    let now = now_ms();
+    for skill in skills {
+        let mut places: Vec<&str> = Vec::new();
+        if skill.was_in_hub() {
+            places.push("Feeder");
+        }
+        places.extend(skill.tools());
+        println!("{:<32} disabled {}, was in {}", terminal_text(&skill.name), ago(skill.disabled_at, now), and_list(&places));
+    }
+    Ok(())
 }
 
 fn list(store: &Store, json: bool) -> CliResult<()> {

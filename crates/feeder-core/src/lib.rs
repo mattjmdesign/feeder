@@ -37,8 +37,8 @@ pub use notebook::{
 pub use orb::{Orb, Pattern};
 pub use settings::{OrbSize, Order, Settings, Theme};
 pub use skills::{
-    ImportReport, Skill, SkillAttachment, SkillCheck, SkillContent, SkillDirEntry, SkillDraft, SkillFile, SkillManifest, SkillRoot,
-    SkillState, SyncOutcome, SyncReport, UpdateState, default_skill_roots,
+    DisablePlan, DisabledSkill, ImportReport, InstallKind, Moved, Skill, SkillAttachment, SkillCheck, SkillContent, SkillDirEntry,
+    SkillDraft, SkillFile, SkillInstall, SkillManifest, SkillRoot, SkillState, SyncOutcome, SyncReport, UpdateState, default_skill_roots,
 };
 pub use store::{
     FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, MAX_TODO_CHARS, MediaAttachment, MediaKind, NewUpdate, NotebookStamp,

@@ -1333,6 +1333,12 @@ impl State {
         if let Some(events) = snap.skill_activity {
             self.skills.set_activity(events);
         }
+        if let Some(installs) = snap.skill_installs {
+            self.skills.installs = installs;
+        }
+        if let Some(disabled) = snap.disabled_skills {
+            self.skills.disabled = disabled;
+        }
         if let Some(pages) = snap.pages {
             self.notebook.set_pages(pages);
             if self.notebook.open.is_some_and(|id| self.notebook.page(id).is_none()) {
@@ -1387,6 +1393,13 @@ impl State {
                 "watcher-error",
                 ToastItem { title: "Action failed".into(), description: Some(err.clone()), kind: ToastKind::Error },
                 Some(5.0),
+            );
+        }
+        if let Some(notice) = snap.skills_notice {
+            self.push_toast(
+                "skills-manage",
+                ToastItem { title: notice.title, description: Some(notice.description), kind: ToastKind::Info },
+                Some(4.0),
             );
         }
         if let Some(msg) = snap.skills_sync_message {
