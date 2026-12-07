@@ -3,6 +3,14 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.18
+
+- **Skills show where they came from.** A skill gathered from a GitHub checkout now shows its repository, like `github.com/emilkowalski/skills`, so you can tell your own notes apart from upstream packages.
+- **Updating skills is safer.** Feeder never replaces a skill whose local copy it can't read, and `skills update` says which one it kept and why.
+- **Connected tools can be renamed.** Give each one a nickname in Settings → Connected Tools, or with `feeder setup <tool> --nickname "Work Claude"`, so you can tell your accounts apart at a glance.
+- **Feeder's MCP connection can report its own health.** The new `connection_health` tool and `feeder://health` resource list the server version, the command-line link, which local agent tools are attached, and how many skills are in the hub.
+- **The companion web page is stricter.** It refuses chunked request bodies and rejects malformed percent escapes instead of guessing what was meant.
+
 ## 0.5.17
 
 - **A Skills tab.** See every skill your coding tools have installed in one place, grouped by the package it came from, like `emilkowalski/skills`. Open one to read it and its files.
