@@ -1028,22 +1028,11 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
             .gap(28.0)
             .child(curator_settings::header(
                 p,
-                "Providers",
-                "Agent tools that read and change Feeder over MCP. Work sources, the bot and MCP servers live under Integrations.",
+                "Connected Tools",
+                "Connect adds Feeder to the tool’s settings. Connected tools can read and change your Feed and Library.",
             ))
             .child(agents_section(s, p, k))
             .child(cli_section(s, p, k)),
-        SettingsPage::Integrations => col()
-            .w_full()
-            .gap(28.0)
-            .child(curator_settings::header(
-                p,
-                "Integrations",
-                "Read-only work sources, the Feeder bot and MCP servers. Feeder doesn’t write to these services.",
-            ))
-            .child(work_sources_section(p))
-            .child(bot_section(p))
-            .child(mcp_section(p)),
         SettingsPage::Curator => curator_settings::pane(s, p, k, &mut pops),
         SettingsPage::Storage => col()
             .w_full()
@@ -1346,67 +1335,6 @@ fn agent_row(s: &State, p: &Palette, k: &Kit, tool: Tool, link: &Link) -> El {
         card = card.child(editor);
     }
     card
-}
-
-fn provider_row(name: &str, detail: &str, state: &str, p: &Palette) -> El {
-    row()
-        .w_full()
-        .min_h(44.0)
-        .px(16.0)
-        .py(12.0)
-        .gap(12.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(text(name.to_string()).font(style::NAME).color(p.text))
-                .child(text(detail.to_string()).font(style::META).color(p.text_3).wrap()),
-        )
-        .child(text(state.to_string()).font(style::META).color(p.text_3))
-}
-
-fn integration_note(line: &str, p: &Palette) -> El {
-    text(line.to_string()).font(style::META).color(p.text_3).wrap()
-}
-
-fn work_sources_section(p: &Palette) -> El {
-    let rows = vec![
-        provider_row("Google Calendar", "Events and focus time your work agent relays into Planner.", "Via Relay", p),
-        provider_row("Slack", "Mentions and requests your work agent relays as tasks.", "Via Relay", p),
-        provider_row("Asana", "Assigned tasks and due dates relayed by your agent.", "Via Relay", p),
-        provider_row("Linear", "Issues assigned to you, relayed by your agent.", "Via Relay", p),
-        provider_row("Gmail", "Requests your work agent turns into tasks.", "Via Relay", p),
-    ];
-    col().w_full().gap(10.0).child(curator_settings::group(p, Some("Work sources"), rows)).child(integration_note(
-        "Feeder reads what your agents relay. It doesn’t write back to Slack, Asana, Linear, Gmail or Google Calendar.",
-        p,
-    ))
-}
-
-fn bot_section(p: &Palette) -> El {
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(curator_settings::group(
-            p,
-            Some("Bot"),
-            vec![provider_row("Feeder bot", "Slack DMs, task capture and a daily brief. Not connected yet.", "Not connected", p)],
-        ))
-        .child(integration_note("The in-app bot is Curator. A Slack bot needs a Slack app and bot token, which aren’t configured yet.", p))
-}
-
-fn mcp_section(p: &Palette) -> El {
-    let rows = vec![
-        provider_row("Feeder MCP", "Tools for Feed, Library, Planner, Skills and Relay on this Mac.", "Running", p),
-        provider_row("Other MCP servers", "Configured inside each agent tool, not in Feeder.", "External", p),
-    ];
-    col()
-        .w_full()
-        .gap(10.0)
-        .child(curator_settings::group(p, Some("MCP servers"), rows))
-        .child(integration_note("Feeder serves MCP locally; other servers stay with the tool that uses them.", p))
 }
 
 fn cli_section(s: &State, p: &Palette, k: &Kit) -> El {
