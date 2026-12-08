@@ -400,6 +400,7 @@ impl State {
             return;
         }
         self.skills.syncing = true;
+        self.skills.sync_check = None;
         if let Some(w) = &self.watcher {
             w.sync_skills();
         }
@@ -1463,6 +1464,14 @@ impl State {
                 ToastItem { title: notice.title, description: Some(notice.description), kind: ToastKind::Info },
                 Some(4.0),
             );
+        }
+        if let Some(preview) = snap.skill_sync_preview
+            && self.skills.sync_check == Some(skills::model::SyncCheck::Checking)
+        {
+            self.skills.sync_check = Some(match preview {
+                Ok(preview) => skills::model::SyncCheck::Ready(preview),
+                Err(error) => skills::model::SyncCheck::Failed(error),
+            });
         }
         if let Some(msg) = snap.skills_sync_message {
             self.skills.syncing = false;

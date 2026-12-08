@@ -317,7 +317,12 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
                 }
                 seen.push(install.tool);
                 let path = install.path.clone();
-                let where_ = format!("{} · {}", install.tool, home_relative(&install.path));
+                let reader = if install.read_by.is_empty() {
+                    install.tool.to_string()
+                } else {
+                    format!("{} ({})", install.tool, and_list(&install.read_by))
+                };
+                let where_ = format!("{reader} · {}", home_relative(&install.path));
                 tools = tools.child(
                     el().key(format!("skill-installed-{}", install.tool))
                         .role("button")
@@ -328,7 +333,7 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
                         .hover(p.hover)
                         .cursor(Cursor::Pointer)
                         .on_press(move |_: &mut State| crate::widgets::reveal_path(&path))
-                        .child(crate::agents::mark(install.tool, p, 16.0, s.agent_icon(install.tool)))
+                        .child(crate::agents::glyph(install.tool, p, 16.0, s.agent_icon(install.tool)).a11y_hidden())
                         .label(where_.clone())
                         .help(where_),
                 );

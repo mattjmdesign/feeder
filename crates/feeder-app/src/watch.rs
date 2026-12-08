@@ -41,6 +41,7 @@ enum Msg {
     CuratorChat(Option<i64>),
     SetBackends(Vec<Backend>),
     SyncSkills,
+    PreviewSkillSync,
     ClearSkillActivity,
     Skills(SkillOp),
     Workspace(WorkspaceOp),
@@ -224,6 +225,7 @@ pub struct Snapshot {
     pub mutation_error: Option<String>,
     pub created_page: Option<i64>,
     pub skills_sync_message: Option<String>,
+    pub skill_sync_preview: Option<Result<feeder_core::skills::SyncPreview, String>>,
     pub failed_writes: Vec<FailedWrite>,
 }
 
@@ -344,6 +346,8 @@ impl Watcher {
                 let mut created_page: Option<i64> = None;
                 let mut skills_sync_message: Option<String> = None;
                 let mut sync_skills_now = false;
+                let mut preview_skill_sync = false;
+                let mut skill_sync_preview = None;
                 let mut clear_skill_activity = false;
                 let mut skill_ops = Vec::new();
                 let mut skills_notice: Option<SkillNotice> = None;
@@ -359,6 +363,7 @@ impl Watcher {
                                 Msg::CuratorChat(run_id) => curator_chat = run_id,
                                 Msg::SetBackends(next) => backends = next,
                                 Msg::SyncSkills => sync_skills_now = true,
+                                Msg::PreviewSkillSync => preview_skill_sync = true,
                                 Msg::ClearSkillActivity => clear_skill_activity = true,
                                 Msg::Skills(op) => skill_ops.push(op),
                                 Msg::Rename(id, name) => writes.push(WriteOp::Rename { id, name }),
@@ -416,6 +421,9 @@ impl Watcher {
                         Err(e) => mutation_error = Some(format!("Skill sync failed: {e}")),
                     }
                     dirty = true;
+                }
+                if preview_skill_sync && !sync_skills_now {
+                    skill_sync_preview = Some(s.preview_skill_sync().map_err(|e| e.to_string()));
                 }
                 if clear_skill_activity && let Err(e) = s.clear_skill_events() {
                     mutation_error = Some(format!("Couldn't clear the skill log: {e}"));
@@ -544,6 +552,7 @@ impl Watcher {
                             mutation_error,
                             created_page,
                             skills_sync_message,
+                            skill_sync_preview,
                             failed_writes,
                             ..Snapshot::default()
                         }
@@ -558,6 +567,7 @@ impl Watcher {
                             mutation_error,
                             created_page,
                             skills_sync_message,
+                            skill_sync_preview,
                             skills_notice,
                             failed_writes,
                             ..Snapshot::default()
@@ -638,6 +648,10 @@ impl Watcher {
         self.tx.send(Msg::SyncSkills).ok();
     }
 
+    pub fn preview_skill_sync(&self) {
+        self.tx.send(Msg::PreviewSkillSync).ok();
+    }
+
     pub fn clear_skill_activity(&self) {
         self.tx.send(Msg::ClearSkillActivity).ok();
     }
@@ -701,6 +715,9 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             }
             if snapshot.skills_sync_message.is_none() {
                 snapshot.skills_sync_message = prev.skills_sync_message;
+            }
+            if snapshot.skill_sync_preview.is_none() {
+                snapshot.skill_sync_preview = prev.skill_sync_preview;
             }
             if !prev.failed_writes.is_empty() {
                 let mut merged = prev.failed_writes;

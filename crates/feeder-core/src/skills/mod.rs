@@ -5,6 +5,7 @@ mod files;
 mod frontmatter;
 pub(crate) mod homes;
 mod package;
+mod preview;
 mod search;
 mod suggest;
 
@@ -27,6 +28,7 @@ pub use frontmatter::{Frontmatter, parse as parse_frontmatter};
 pub use package::{
     NativeSkills, SkillPackage, SkillPackageKind, catalog_package, native_skill_dirs, package_rank, skill_names_in, skill_package,
 };
+pub use preview::SyncPreview;
 pub use search::{query_words, rank_skills, summary};
 pub use suggest::{MAX_SUGGESTED_SKILLS, SkillSuggestion, SuggestedSkill};
 

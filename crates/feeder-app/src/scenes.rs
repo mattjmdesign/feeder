@@ -42,6 +42,17 @@ fn skills_disabled_demo(s: &mut State) {
     s.skills.set_shelf(crate::skills::SkillShelf::Disabled);
 }
 
+fn skills_sync_check_demo(s: &mut State) {
+    s.nav.tab = Tab::Skills;
+    s.skills.set_shelf(crate::skills::SkillShelf::Installed);
+    let own = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+    s.skills.sync_check = Some(crate::skills::model::SyncCheck::Ready(feeder_core::skills::SyncPreview {
+        new: own(&["release-notes", "sql-review", "pdf-forms"]),
+        updates: own(&["emil-design-eng"]),
+        edited: own(&["brand-voice"]),
+    }));
+}
+
 fn skills_design_demo(s: &mut State) {
     s.nav.tab = Tab::Skills;
     s.skills.set_shelf(crate::skills::SkillShelf::Collection("domain:design-motion".into()));
@@ -170,6 +181,7 @@ pub fn scenes() -> &'static [Scene] {
         ("skills-review", skills_review_demo),
         ("skills-package-review", skills_package_review_demo),
         ("skills-disabled", skills_disabled_demo),
+        ("skills-sync-check", skills_sync_check_demo),
         ("notebook-gardener", |s| s.nav.tab = Tab::Curator),
         ("notebook-gardener-session", |s| {
             s.nav.tab = Tab::Curator;

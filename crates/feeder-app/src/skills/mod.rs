@@ -2,6 +2,7 @@ mod activity;
 mod files;
 mod manage;
 pub mod model;
+mod sync;
 
 use std::path::Path;
 
@@ -30,12 +31,6 @@ pub(crate) static SKILLS_ICON: Icon = Icon {
     name: "skills-all",
     view: 16.0,
     body: r#"<path d="M2.5 5.2L8 2.5l5.5 2.7L8 7.9 2.5 5.2Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/><path d="M2.5 8.1L8 10.8l5.5-2.7M2.5 10.9L8 13.6l5.5-2.7" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
-static SYNC_ICON: Icon = Icon {
-    name: "skills-sync",
-    view: 16.0,
-    body: r#"<path d="M13 6.2A5.25 5.25 0 0 0 3.7 4.7M3 9.8a5.25 5.25 0 0 0 9.3 1.5" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round"/><path d="M10.4 6.2H13V3.6M5.6 9.8H3v2.6" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 static TOOL_ICON: Icon = Icon {
@@ -117,7 +112,7 @@ impl State {
     }
 
     pub fn skills_escape(&mut self) -> bool {
-        if self.skills.manage_menu.take().is_some() {
+        if self.skills.manage_menu.take().is_some() || self.skills.sync_check.take().is_some() {
             return true;
         }
         let wake = self.wake.clone();
@@ -155,7 +150,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().w_full().items_start().px(style::PAGE_PAD).pt(24.0).pb(80.0).child(body))
+        .child(col().w_full().items_center().px(style::PAGE_PAD).pt(24.0).pb(80.0).child(body))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(16.0);
     let scroll_area =
@@ -292,9 +287,6 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
     }
     let search = search_input.build(k).key("skills-search");
 
-    let sync_label = if sk.syncing { "Syncing Skills..." } else { "Sync Skills" };
-    let sync_row = SidebarRow::new(sync_label).icon(&SYNC_ICON).on_select(|s: &mut State, _| s.sync_skills()).build(k).key("skills-sync");
-
     let all_selected = sk.open.is_none() && sk.shelf == SkillShelf::All;
     let all_row = SidebarRow::new("Shared Skills")
         .icon(&SKILLS_ICON)
@@ -338,7 +330,6 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
             .gap(2.0)
             .role("list")
             .label("Skills library")
-            .child(sync_row)
             .child(all_row)
             .child(installed_row)
             .child(activity_row)
@@ -420,11 +411,15 @@ fn index_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
         _ => None,
     };
     let on_home = sk.shelf == SkillShelf::All && !query_active && !sk.list.is_empty();
-    if status_strip.is_some() || package_id.is_some() || on_home {
+    let on_installed = sk.shelf == SkillShelf::Installed && !query_active && !sk.list.is_empty();
+    if status_strip.is_some() || package_id.is_some() || on_home || on_installed {
         top = top.child(rune::spacer());
     }
     if on_home {
         top = top.child(manage::curator_button(k));
+    }
+    if on_installed {
+        top = top.child(sync::check_button(sk, k));
     }
     if let Some(status_strip) = status_strip {
         top = top.child(status_strip);
@@ -435,6 +430,9 @@ fn index_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
         top = top.child(manage::package_manage_button(s, id, p, k, layer));
     }
     page = page.child(top);
+    if on_installed && let Some(card) = sync::check_card(sk, p, k) {
+        page = page.child(card);
+    }
     if let Some(review) = sk.review.as_ref().filter(|review| review.package.is_some() && package_id.is_some()) {
         page = page.child(manage::package_review(s, review, p, k));
     }
@@ -927,7 +925,7 @@ fn missing_skill_view(s: &State, p: &Palette, k: &Kit) -> El {
         .py(48.0)
         .gap(12.0)
         .child(text(format!("{name} isn't installed in your Feeder library.")).font(style::SECTION_TITLE).color(p.text))
-        .child(text("Run Sync Skills to import skills from connected tools.").font(style::META).color(p.text_3))
+        .child(text("Use Check for Changes on Installed on This Mac to bring in skills from your tools.").font(style::META).color(p.text_3))
         .child(
             row().gap(8.0).child(
                 Button::new("Back to All Skills")

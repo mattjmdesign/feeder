@@ -6,10 +6,18 @@ use rune::{Color, El, Icon, Image, el, icon, oklch, text};
 use crate::logos;
 use crate::style::Palette;
 
+static SHARED_FOLDER: Icon = Icon {
+    name: "agents-shared-folder",
+    view: 16.0,
+    body: r#"<path d="M2 4.6c0-.6.5-1.1 1.1-1.1h3l1.4 1.5h5.4c.6 0 1.1.5 1.1 1.1v6.2c0 .6-.5 1.1-1.1 1.1H3.1c-.6 0-1.1-.5-1.1-1.1V4.6Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/><circle cx="6.4" cy="9.4" r="1" fill="currentColor"/><circle cx="9.6" cy="9.4" r="1" fill="currentColor"/>"#,
+};
+
 fn known(agent: &str, p: &Palette) -> Option<(&'static Icon, Color)> {
     let a = agent.to_ascii_lowercase();
     let ink = p.text;
-    let mark = if a.contains("claude") {
+    let mark = if a == "shared agents" {
+        (&SHARED_FOLDER, p.text_2)
+    } else if a.contains("claude") {
         (&logos::CLAUDE, oklch(0.68, 0.13, 42.0))
     } else if a.contains("codex") || a.contains("openai") || a.contains("chatgpt") {
         (&logos::OPENAI, ink)
@@ -104,26 +112,31 @@ pub fn has_logo(agent: &str) -> bool {
 }
 
 pub fn mark(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
-    let named = |e: El| e.label(agent.to_string()).help(agent.to_string());
+    glyph(agent, p, size, app).label(agent.to_string()).help(agent.to_string())
+}
+
+pub fn glyph(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
     if let Some((logo, color)) = known(agent, p) {
-        return named(icon(logo, size).color(color));
+        return icon(logo, size).color(color);
     }
     if let Some(img) = app.filter(|i| i.size().is_some()) {
         let s = size * 1.2;
-        return named(el().size(s, s).pixels(img.pixels()));
+        return el().size(s, s).pixels(img.pixels());
     }
-    monogram(agent, p, size)
+    initial_mark(agent, p, size)
 }
 
 fn monogram(name: &str, p: &Palette, size: f32) -> El {
+    initial_mark(name, p, size).label(name.to_string()).help(name.to_string())
+}
+
+fn initial_mark(name: &str, p: &Palette, size: f32) -> El {
     let initial = name.chars().find(|c| c.is_alphanumeric()).map_or_else(|| "?".into(), |c| c.to_uppercase().to_string());
     el().size(size, size)
         .radius(size / 2.0)
         .border(1.0, p.text_3)
         .center()
         .child(text(initial).font(TextStyle::new(size * 0.55, crate::style::MEDIUM)).color(p.text_2))
-        .label(name.to_string())
-        .help(name.to_string())
 }
 
 #[cfg(test)]

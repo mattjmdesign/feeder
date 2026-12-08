@@ -697,7 +697,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().w_full().items_start().px(INDEX_PAD).pt(24.0).pb(80.0).child(body))
+        .child(col().w_full().items_center().px(INDEX_PAD).pt(24.0).pb(80.0).child(body))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(16.0);
     let scroll_area =

@@ -184,6 +184,13 @@ pub enum ManageTarget {
     Package(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncCheck {
+    Checking,
+    Ready(feeder_core::skills::SyncPreview),
+    Failed(String),
+}
+
 pub struct Skills {
     pub list: Vec<Skill>,
     pub main_w: f32,
@@ -198,6 +205,7 @@ pub struct Skills {
     pub loading_file: Option<String>,
     pub(super) file_browser: FileBrowser,
     pub syncing: bool,
+    pub sync_check: Option<SyncCheck>,
     pub copy_seq: u64,
     pub collections: Vec<SkillCollection>,
     pub skill_collection: HashMap<String, usize>,
@@ -251,6 +259,7 @@ impl Default for Skills {
             loading_file: None,
             file_browser: FileBrowser::default(),
             syncing: false,
+            sync_check: None,
             copy_seq: 1,
             collections: Vec::new(),
             skill_collection: HashMap::new(),
@@ -549,6 +558,7 @@ impl Skills {
             _ => self.browse_installed,
         };
         self.shelf = shelf;
+        self.sync_check = None;
         self.review = None;
         self.confirm_delete = None;
         self.open = None;
