@@ -96,9 +96,34 @@ impl DisablePlan {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Moved {
-    Folder { tool: String, original: PathBuf, stashed: PathBuf },
-    Link { tool: String, original: PathBuf, target: PathBuf },
-    Hub { stashed: PathBuf, source: Option<PathBuf>, source_repo: Option<String>, source_hash: Option<String>, created_at: i64 },
+    Folder {
+        tool: String,
+        original: PathBuf,
+        stashed: PathBuf,
+    },
+    Link {
+        tool: String,
+        original: PathBuf,
+        target: PathBuf,
+    },
+    Hub {
+        stashed: PathBuf,
+        source: Option<PathBuf>,
+        source_repo: Option<String>,
+        source_hash: Option<String>,
+        created_at: i64,
+        #[serde(default)]
+        on_request: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct HubRestore<'a> {
+    source: Option<&'a Path>,
+    source_repo: Option<&'a str>,
+    source_hash: Option<&'a str>,
+    created_at: i64,
+    on_request: bool,
 }
 
 impl Moved {
@@ -256,8 +281,9 @@ impl Store {
         std::fs::create_dir_all(&stash)?;
         let mut moved = Vec::new();
         if let Err(error) = self.move_out(plan, hub.as_ref(), &stash, &mut moved) {
-            self.put_back(&plan.name, &moved);
-            let _ = std::fs::remove_dir_all(&stash);
+            if self.put_back(&plan.name, &moved).is_ok() {
+                let _ = std::fs::remove_dir_all(&stash);
+            }
             return Err(error);
         }
         let recorded = self.in_transaction(|store| {
@@ -269,8 +295,9 @@ impl Store {
         match recorded {
             Ok(record) => Ok(record),
             Err(error) => {
-                self.put_back(&plan.name, &moved);
-                let _ = std::fs::remove_dir_all(&stash);
+                if self.put_back(&plan.name, &moved).is_ok() {
+                    let _ = std::fs::remove_dir_all(&stash);
+                }
                 Err(error)
             }
         }
@@ -303,16 +330,18 @@ impl Store {
                     source_repo: skill.source_repo.clone(),
                     source_hash: skill.source_hash.clone(),
                     created_at: skill.created_at,
+                    on_request: skill.on_request,
                 });
             }
         }
         Ok(())
     }
 
-    fn put_back(&self, name: &str, moved: &[Moved]) {
+    fn put_back(&self, name: &str, moved: &[Moved]) -> Result<()> {
         for item in moved.iter().rev() {
-            let _ = self.restore_item(name, item);
+            self.restore_item(name, item)?;
         }
+        Ok(())
     }
 
     fn record_disabled(&self, name: &str, description: &str, source_repo: Option<&str>, moved: Vec<Moved>) -> Result<DisabledSkill> {
@@ -413,12 +442,21 @@ impl Store {
                 std::os::unix::fs::symlink(target, original)?;
                 Ok(())
             }
-            Moved::Hub { stashed, source, source_repo, source_hash, created_at } => {
+            Moved::Hub { stashed, source, source_repo, source_hash, created_at, on_request } => {
                 let dir = self.skill_root().join(name);
                 std::fs::create_dir_all(self.skill_root())?;
                 move_dir(stashed, &dir)?;
-                let registered =
-                    self.register_hub_copy(name, &dir, source.as_deref(), source_repo.as_deref(), source_hash.as_deref(), *created_at);
+                let registered = self.register_hub_copy(
+                    name,
+                    &dir,
+                    HubRestore {
+                        source: source.as_deref(),
+                        source_repo: source_repo.as_deref(),
+                        source_hash: source_hash.as_deref(),
+                        created_at: *created_at,
+                        on_request: *on_request,
+                    },
+                );
                 if registered.is_err() {
                     let _ = move_dir(&dir, stashed);
                 }
@@ -427,26 +465,25 @@ impl Store {
         }
     }
 
-    fn register_hub_copy(
-        &self,
-        name: &str,
-        dir: &Path,
-        source: Option<&Path>,
-        source_repo: Option<&str>,
-        source_hash: Option<&str>,
-        created_at: i64,
-    ) -> Result<()> {
+    fn register_hub_copy(&self, name: &str, dir: &Path, restore: HubRestore<'_>) -> Result<()> {
         let tree = read_tree(dir)?;
         let description = skill_description(dir).unwrap_or_default();
-        let source = source.map(|path| path.display().to_string());
+        let source = restore.source.map(|path| path.display().to_string());
+        let (source_repo, source_hash, created_at, on_request) =
+            (restore.source_repo, restore.source_hash, restore.created_at, restore.on_request);
         self.in_transaction(|store| {
             let conn = store.connection();
             conn.execute(
-                "INSERT INTO skills (name, description, source, source_hash, content_hash, created_at, updated_at, synced_at, source_repo)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8)",
-                params![name, description, source, source_hash, tree.hash, created_at, now_ms(), source_repo],
+                "INSERT INTO skills (name, description, source, source_hash, content_hash, created_at, updated_at, synced_at, source_repo, on_request)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?8, ?9)
+                 ON CONFLICT(name) DO UPDATE SET description = excluded.description, source = excluded.source,
+                     source_hash = excluded.source_hash, content_hash = excluded.content_hash,
+                     updated_at = excluded.updated_at, synced_at = excluded.synced_at,
+                     source_repo = excluded.source_repo, on_request = excluded.on_request",
+                params![name, description, source, source_hash, tree.hash, created_at, now_ms(), source_repo, on_request],
             )?;
             let id: i64 = conn.query_row("SELECT id FROM skills WHERE name = ?1", [name], |row| row.get(0))?;
+            conn.execute("DELETE FROM skill_files WHERE skill_id = ?1", [id])?;
             insert_files(conn, id, &tree.files)
         })
     }
@@ -594,6 +631,38 @@ mod tests {
             kind: InstallKind::Link(outside),
         };
         assert_eq!(link.effect(&plan.installs), "The link is removed. The folder it points to stays.");
+    }
+
+    #[test]
+    fn a_failed_disable_record_keeps_the_hub_copy() {
+        let s = Scratch::new();
+        s.skill(".agents/skills/vercel-deploy", "vercel-deploy");
+        s.import();
+        s.store
+            .connection()
+            .execute_batch("CREATE TRIGGER fail_disabled BEFORE INSERT ON skill_disabled BEGIN SELECT RAISE(ABORT,'forced failure'); END;")
+            .unwrap();
+        let error = s.store.disable_skills_in(&["vercel-deploy".into()], &s.roots()).unwrap_err();
+        assert!(error.to_string().contains("forced failure"), "{error}");
+        assert!(s.store.skill("vercel-deploy").unwrap().is_some(), "the hub row survives the rollback");
+        assert!(s.store.skill_root().join("vercel-deploy").join(SKILL_FILE).is_file(), "the hub copy survives the rollback");
+        assert!(s.store.disabled_skills().unwrap().is_empty());
+    }
+
+    #[test]
+    fn restore_keeps_an_on_request_skill_on_request() {
+        let s = Scratch::new();
+        let dir = s.skill(".agents/skills/grilling", "grilling");
+        std::fs::write(
+            dir.join(SKILL_FILE),
+            "---\nname: grilling\ndescription: Ask hard questions.\ndisable-model-invocation: true\n---\n\nBody.\n",
+        )
+        .unwrap();
+        s.import();
+        assert!(s.store.skill("grilling").unwrap().unwrap().on_request);
+        s.store.disable_skills_in(&["grilling".into()], &s.roots()).unwrap();
+        s.store.restore_skill("grilling").unwrap();
+        assert!(s.store.skill("grilling").unwrap().unwrap().on_request);
     }
 
     #[test]

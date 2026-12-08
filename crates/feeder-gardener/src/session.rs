@@ -119,6 +119,25 @@ struct ChildPipes {
 
 type ProcessMonitor = JoinHandle<std::io::Result<Option<ExitStatus>>>;
 
+struct Startup<'a> {
+    inner: &'a Arc<Inner>,
+    armed: bool,
+}
+
+impl Drop for Startup<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.terminate();
+            self.inner.end(Some("Curator couldn't start"));
+        }
+    }
+}
+
+fn abandon_run(data_dir: &Path, run_id: i64, error: &Error) {
+    let Ok(store) = Store::open(data_dir) else { return };
+    let _ = store.finish_gardener_run(run_id, None, Some(error.to_string().as_str()));
+}
+
 impl Session {
     pub fn start_curator_chat(
         backend: Backend,
@@ -141,6 +160,13 @@ impl Session {
             _ => opening.prompt().to_string(),
         };
         let run_id = store.claim_curator_run(backend, scope, mode, Some(opening))?;
+        let recording = match Recorder::new(store, run_id) {
+            Ok(recording) => recording,
+            Err(error) => {
+                abandon_run(&env.data_dir, run_id, &error);
+                return Err(error);
+            }
+        };
         let inner = Arc::new(Inner {
             backend,
             mode,
@@ -152,7 +178,7 @@ impl Session {
             stdin: Mutex::new(None),
             state: Mutex::new(StreamState::default()),
             acp: Mutex::new(acp::State::default()),
-            recording: Mutex::new(Recorder::new(store, run_id)?),
+            recording: Mutex::new(recording),
             send_lock: Mutex::new(()),
             last_reply: Mutex::new(String::new()),
             claude_busy: AtomicBool::new(backend == Backend::ClaudeCode),
@@ -161,6 +187,7 @@ impl Session {
         });
         let worker = Arc::clone(&inner);
         if let Err(e) = std::thread::Builder::new().name("feeder-curator-start".into()).spawn(move || {
+            let mut startup = Startup { inner: &worker, armed: true };
             let started = match backend {
                 Backend::ClaudeCode => worker.start_claude(&bin).and_then(|()| worker.send_claude(&prompt)),
                 Backend::Codex => worker.codex_turn(&bin, &format!("{}\n\n{prompt}", mode.instructions())),
@@ -173,6 +200,7 @@ impl Session {
                     worker.end(Some(&e.to_string()));
                 }
             }
+            startup.armed = false;
         }) {
             inner.end(Some(&e.to_string()));
             return Err(e.into());
@@ -753,7 +781,50 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use feeder_core::gardener::RunStatus;
+
     use super::*;
+
+    fn claimed_run(tag: &str) -> (Scratch, Store, i64) {
+        let scratch = Scratch::new().unwrap();
+        let store = Store::open(scratch.path()).unwrap();
+        crate::migrate(&store).unwrap();
+        let run_id =
+            store.claim_curator_run(Backend::ClaudeCode, Scope::Notebook, SessionMode::Ask, Some(ChatOpening::Message(tag))).unwrap();
+        (scratch, store, run_id)
+    }
+
+    fn inner_for(scratch: &Scratch, run_id: i64, ended: Arc<AtomicUsize>) -> Arc<Inner> {
+        let store = Store::open(scratch.path()).unwrap();
+        Arc::new(Inner {
+            backend: Backend::ClaudeCode,
+            mode: SessionMode::Ask,
+            env: SessionEnv { feeder: PathBuf::from("/usr/bin/true"), data_dir: scratch.path().to_path_buf(), run: RunConfig::default() },
+            sink: Box::new(move |event| {
+                if matches!(event, Event::Ended) {
+                    ended.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+            run_id,
+            scratch: Scratch::new().unwrap(),
+            child: Mutex::new(None),
+            stdin: Mutex::new(None),
+            state: Mutex::new(StreamState::default()),
+            acp: Mutex::new(acp::State::default()),
+            recording: Mutex::new(Recorder::new(store, run_id).unwrap()),
+            send_lock: Mutex::new(()),
+            last_reply: Mutex::new(String::new()),
+            claude_busy: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
+            ended: AtomicBool::new(false),
+        })
+    }
+
+    fn claim(store: &Store) -> Result<i64> {
+        store.claim_curator_run(Backend::ClaudeCode, Scope::Notebook, SessionMode::Ask, None)
+    }
 
     #[test]
     fn curator_uses_the_bundled_cli_even_when_the_app_matches_the_sibling_name() {
@@ -797,6 +868,39 @@ mod tests {
         let tail = stderr_tail(output.as_bytes());
         assert!(tail.len() <= STDERR_CHARS * 4);
         assert!(tail.ends_with("last diagnostic"));
+    }
+
+    #[test]
+    fn a_startup_guard_closes_a_run_that_never_started() {
+        let (scratch, store, run_id) = claimed_run("guard");
+        let ended = Arc::new(AtomicUsize::new(0));
+        let inner = inner_for(&scratch, run_id, Arc::clone(&ended));
+        drop(Startup { inner: &inner, armed: true });
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert_eq!(store.gardener_run(run_id).unwrap().unwrap().status, RunStatus::Failed);
+        assert_eq!(claim(&store).unwrap(), run_id + 1);
+    }
+
+    #[test]
+    fn a_disarmed_startup_guard_leaves_the_run_running() {
+        let (scratch, store, run_id) = claimed_run("disarmed");
+        let ended = Arc::new(AtomicUsize::new(0));
+        let inner = inner_for(&scratch, run_id, Arc::clone(&ended));
+        drop(Startup { inner: &inner, armed: false });
+        assert_eq!(ended.load(Ordering::SeqCst), 0);
+        assert_eq!(store.gardener_run(run_id).unwrap().unwrap().status, RunStatus::Running);
+        assert!(claim(&store).is_err());
+    }
+
+    #[test]
+    fn a_run_abandoned_before_it_starts_can_be_claimed_again() {
+        let (scratch, store, run_id) = claimed_run("abandon");
+        assert!(claim(&store).is_err());
+        abandon_run(scratch.path(), run_id, &Error::Invalid("the chat recorder couldn't open".into()));
+        let run = store.gardener_run(run_id).unwrap().unwrap();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(run.error.is_some_and(|error| error.contains("recorder")));
+        assert_eq!(claim(&store).unwrap(), run_id + 1);
     }
 
     #[test]

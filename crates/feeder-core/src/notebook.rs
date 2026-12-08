@@ -413,11 +413,20 @@ impl Store {
     }
 
     fn pages_scoped(&self, filter: &PageFilter, project_scope: Option<i64>, limit: Option<usize>) -> Result<Vec<Page>> {
+        self.scan_pages(filter, project_scope, |_| true, limit)
+    }
+
+    fn scan_pages(
+        &self,
+        filter: &PageFilter,
+        project_scope: Option<i64>,
+        mut keep: impl FnMut(&Page) -> bool,
+        limit: Option<usize>,
+    ) -> Result<Vec<Page>> {
         let standing = (!filter.include_archived).then_some(Standing::Current.as_str());
         let kind = filter.kind.map(Kind::as_str);
         let topic = filter.topic.as_deref().map(|t| normalize_topic(t).unwrap_or_else(|| t.to_ascii_lowercase()));
         let tag = filter.tag.as_deref().map(|t| crate::slugify(t.trim().trim_start_matches('#')));
-        let limit = limit.map_or(-1, |n| i64::try_from(n).unwrap_or(i64::MAX));
         let mut stmt = self.conn.prepare(&format!(
             "SELECT {PAGE_COLS} FROM notebook_pages
              WHERE (?1 IS NULL OR standing = ?1)
@@ -426,12 +435,20 @@ impl Store {
                AND (?4 IS NULL OR project_id = ?4)
                AND (?5 IS NULL OR instr(' ' || lower(tags) || ' ', ' ' || ?5 || ' ') > 0)
                AND (?6 IS NULL OR project_id IS NULL OR project_id = ?6)
-             ORDER BY updated_at DESC, id DESC
-             LIMIT ?7"
+             ORDER BY updated_at DESC, id DESC"
         ))?;
-        let rows = stmt.query_map(params![standing, kind, topic, filter.project_id, tag, project_scope, limit], page_row)?;
-        let all: Vec<Page> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(all.into_iter().filter(|p| passes(p, filter) && in_project_scope(p, project_scope)).collect())
+        let rows = stmt.query_map(params![standing, kind, topic, filter.project_id, tag, project_scope], page_row)?;
+        let mut found = Vec::new();
+        for row in rows {
+            if limit.is_some_and(|max| found.len() >= max) {
+                break;
+            }
+            let page = row?;
+            if passes(&page, filter) && in_project_scope(&page, project_scope) && keep(&page) {
+                found.push(page);
+            }
+        }
+        Ok(found)
     }
 
     pub fn page(&self, id: i64) -> Result<Option<Page>> {
@@ -480,15 +497,7 @@ impl Store {
             .collect();
         if hits.is_empty() {
             let needle = query.trim().to_lowercase();
-            hits = self
-                .pages_scoped(filter, project_scope, None)?
-                .into_iter()
-                .filter(|p| {
-                    [&p.topic, &p.title, &p.body].iter().any(|t| t.to_lowercase().contains(&needle))
-                        || p.topic_label().to_lowercase().contains(&needle)
-                        || p.tags.iter().any(|t| t.contains(&needle))
-                })
-                .collect();
+            hits = self.scan_pages(filter, project_scope, |page| page_matches(page, &needle), Some(limit))?;
         }
         hits.truncate(limit);
         Ok(hits)
@@ -970,6 +979,12 @@ fn find_task_box_offset(line: &str) -> Option<usize> {
 
 fn in_project_scope(p: &Page, project_scope: Option<i64>) -> bool {
     project_scope.is_none_or(|id| p.project_id.is_none_or(|pid| pid == id))
+}
+
+fn page_matches(page: &Page, needle: &str) -> bool {
+    [&page.topic, &page.title, &page.body].iter().any(|text| text.to_lowercase().contains(needle))
+        || page.topic_label().to_lowercase().contains(needle)
+        || page.tags.iter().any(|tag| tag.contains(needle))
 }
 
 fn passes(p: &Page, f: &PageFilter) -> bool {
@@ -1507,6 +1522,36 @@ mod tests {
         let limited = s.search_pages("", &PageFilter { tag: Some("bulk".into()), ..PageFilter::default() }, 7).unwrap();
         assert_eq!(limited.len(), 7);
         assert!(limited.iter().all(|p| p.tags.iter().any(|t| t == "bulk")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn fallback_substring_search_stops_at_the_limit_and_finds_the_one_page() {
+        let (s, dir) = temp_store("fallback-limit");
+        let mut ids = Vec::new();
+        for n in 0..60 {
+            let body = if n == 42 {
+                "Deploy note for the shared word deployzpinneedle only.".to_string()
+            } else {
+                format!("Routine note {n} with azqx embedded in a word.")
+            };
+            let page = s
+                .create_page(
+                    PageDraft { title: format!("Routine deploy note {n}"), body, ..draft("Routine") },
+                    "Codex",
+                    None,
+                    OnSimilar::Allow,
+                )
+                .unwrap();
+            ids.push(page.id);
+        }
+
+        let shared = s.search_pages("zqx", &PageFilter::default(), 5).unwrap();
+        assert_eq!(shared.len(), 5, "the fallback stops at the requested limit");
+        assert!(shared.iter().all(|page| page.body.contains("azqx")));
+
+        let unique = s.search_pages("zpinneedle", &PageFilter::default(), 5).unwrap();
+        assert_eq!(unique.iter().map(|page| page.id).collect::<Vec<_>>(), [ids[42]]);
         std::fs::remove_dir_all(dir).ok();
     }
 

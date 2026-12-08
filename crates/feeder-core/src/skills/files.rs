@@ -8,7 +8,7 @@ use crate::{Error, Result};
 pub const MAX_SKILL_FILES: usize = 512;
 pub const MAX_SKILL_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_DEPTH: usize = 8;
-const SKIPPED_DIRS: [&str; 4] = [".git", "node_modules", "target", ".feeder-staging"];
+const SKIPPED_DIRS: [&str; 2] = ["node_modules", "target"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillFile {
@@ -70,15 +70,13 @@ fn walk(
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
-        if name == ".DS_Store" {
+        if name.starts_with('.') {
             continue;
         }
         let rel = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
-        let meta = std::fs::symlink_metadata(entry.path())?;
-        let is_link = meta.file_type().is_symlink();
-        let real = if is_link { std::fs::canonicalize(entry.path())? } else { entry.path() };
+        let real = entry.path().canonicalize()?;
         if !real.starts_with(root) {
-            continue;
+            return Err(Error::Invalid(format!("`{rel}` points outside the skill folder")));
         }
         let meta = std::fs::metadata(&real)?;
         if meta.is_dir() {
@@ -291,22 +289,53 @@ mod tests {
     }
 
     #[test]
-    fn tree_hashes_sorted_files_skips_build_dirs_and_escaped_links() {
+    fn tree_hashes_sorted_files_skips_build_dirs_and_rejects_escaped_links() {
         let dir = Scratch::new("tree");
         std::fs::create_dir_all(dir.0.join("references")).unwrap();
         std::fs::create_dir_all(dir.0.join("target")).unwrap();
         std::fs::write(dir.0.join("SKILL.md"), b"# Skill\n").unwrap();
         std::fs::write(dir.0.join("references/check.md"), b"check\n").unwrap();
         std::fs::write(dir.0.join("target/junk"), b"junk\n").unwrap();
-        let outside = dir.0.join("../outside.txt");
-        std::fs::write(&outside, b"outside\n").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.0.join("escape.md")).unwrap();
         let tree = read_tree(&dir.0).unwrap();
         let paths: Vec<&str> = tree.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["SKILL.md", "references/check.md"]);
         assert_eq!(tree.bytes, 14);
         assert_eq!(tree.files[0].digest, "sha256:74daeff849609b74a42500aff45eb6229a086907ab1b2badae4c29ed4fc10e3c");
+
+        let outside = dir.0.join("../outside.txt");
+        std::fs::write(&outside, b"outside\n").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.0.join("escape.md")).unwrap();
+        assert!(read_tree(&dir.0).is_err());
         std::fs::remove_file(outside).ok();
+    }
+
+    #[test]
+    fn hidden_files_and_folders_never_enter_the_tree() {
+        let dir = Scratch::new("hidden");
+        std::fs::create_dir_all(dir.0.join(".config")).unwrap();
+        std::fs::create_dir_all(dir.0.join(".aws")).unwrap();
+        std::fs::write(dir.0.join("SKILL.md"), b"# Skill\n").unwrap();
+        std::fs::write(dir.0.join("notes.md"), b"notes\n").unwrap();
+        for hidden in [".env", ".npmrc", ".source", ".DS_Store", ".config/token", ".aws/credentials"] {
+            std::fs::write(dir.0.join(hidden), b"secret\n").unwrap();
+        }
+        let tree = read_tree(&dir.0).unwrap();
+        let paths: Vec<&str> = tree.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["SKILL.md", "notes.md"]);
+        assert_eq!(tree.bytes, 14);
+    }
+
+    #[test]
+    fn links_that_stay_inside_the_skill_are_copied() {
+        let dir = Scratch::new("inside-link");
+        std::fs::create_dir_all(dir.0.join("references")).unwrap();
+        std::fs::write(dir.0.join("SKILL.md"), b"# Skill\n").unwrap();
+        std::fs::write(dir.0.join("references/check.md"), b"check\n").unwrap();
+        std::os::unix::fs::symlink(dir.0.join("references/check.md"), dir.0.join("alias.md")).unwrap();
+        let tree = read_tree(&dir.0).unwrap();
+        let paths: Vec<&str> = tree.files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["SKILL.md", "alias.md", "references/check.md"]);
+        assert_eq!(tree.files[1].digest, tree.files[2].digest);
     }
 
     #[test]

@@ -94,6 +94,8 @@ struct PostUpdateArgs {
 struct EditUpdateArgs {
     id: i64,
     summary: String,
+    project: Option<String>,
+    project_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -103,6 +105,8 @@ struct ReplyToUpdateArgs {
     summary: String,
     agent: Option<String>,
     mark_replies_read: Option<bool>,
+    project: Option<String>,
+    project_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -152,6 +156,8 @@ enum DeleteKind {
 struct DeleteItemArgs {
     kind: DeleteKind,
     id: i64,
+    project: Option<String>,
+    project_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,7 +299,37 @@ fn resolve_changed_ids_scope(
     Ok(scope)
 }
 
+fn deny_other_project(scope: Option<i64>, owner: i64, label: &str, id: i64) -> Result<(), String> {
+    match scope {
+        Some(scope) if scope != owner => Err(format!("{label} #{id} belongs to another project")),
+        _ => Ok(()),
+    }
+}
+
 impl Server {
+    pub(super) fn explicit_project_id(&self, store: &Store, name: Option<String>, path: Option<String>) -> Result<Option<i64>, String> {
+        let name = non_empty(name);
+        let path = non_empty(path);
+        if name.is_none() && path.is_none() {
+            return Ok(None);
+        }
+        match self.resolve_project(store, name.as_deref(), path.as_deref(), false)? {
+            Some(project) => Ok(Some(project.id)),
+            None => Err(format!(
+                "no project called {}{}",
+                name.as_deref().or(path.as_deref()).unwrap_or_default(),
+                self.known_projects_hint(store)
+            )),
+        }
+    }
+
+    fn row_scope(&self, store: &Store, name: Option<String>, path: Option<String>) -> Result<Option<i64>, String> {
+        if let Some(id) = self.explicit_project_id(store, name, path)? {
+            return Ok(Some(id));
+        }
+        Ok(self.resolve_project(store, None, None, false)?.map(|project| project.id))
+    }
+
     pub(super) fn feed_call(&self, name: &str, args: &Value) -> Result<ToolOutput, String> {
         match FEED_TOOLS.iter().find(|tool| tool.name == name) {
             Some(tool) => (tool.call)(self, args),
@@ -433,10 +469,10 @@ impl Server {
         let project_path_arg = non_empty(parsed.project_path);
         let store = self.open_store()?;
         let Some(project) = self.resolve_project(&store, project_name_arg.as_deref(), project_path_arg.as_deref(), false)? else {
-            let name = match &project_name_arg {
-                Some(n) => n.clone(),
-                None => detect_project(&self.base(project_path_arg.as_deref())).name,
-            };
+            if let Some(name) = project_name_arg.as_deref() {
+                return Err(format!("no project called {name}{}", self.known_projects_hint(&store)));
+            }
+            let name = detect_project(&self.base(project_path_arg.as_deref())).name;
             let mut data = json!({ "project": null, "todos": [], "updates": [], "unread_replies": [] });
             let mut text = format!("{name} has no updates yet.");
             if let Some(task) = task.as_deref() {
@@ -751,6 +787,9 @@ impl Server {
     fn edit_update(&self, args: &Value) -> Result<ToolOutput, String> {
         let parsed: EditUpdateArgs = decode_args("edit_update", args)?;
         let store = self.open_store()?;
+        let scope = self.row_scope(&store, parsed.project, parsed.project_path)?;
+        let current = store.update(parsed.id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {}", parsed.id))?;
+        deny_other_project(scope, current.project_id, "update", parsed.id)?;
         let updated = store.edit_update(parsed.id, &parsed.summary).map_err(|e| e.to_string())?;
         Ok(ToolOutput::text(format!("Updated #{}.", parsed.id), json!({ "update": update_json(&updated) })))
     }
@@ -759,6 +798,9 @@ impl Server {
         let parsed: ReplyToUpdateArgs = decode_args("reply_to_update", args)?;
         let agent = self.resolve_agent(non_empty(parsed.agent).as_deref());
         let store = self.open_store()?;
+        let scope = self.row_scope(&store, parsed.project, parsed.project_path)?;
+        let update = store.update(parsed.id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {}", parsed.id))?;
+        deny_other_project(scope, update.project_id, "update", parsed.id)?;
         let reply = store.add_reply(parsed.id, &agent, false, &parsed.summary).map_err(|e| e.to_string())?;
         let marked_read = if parsed.mark_replies_read.unwrap_or(true) {
             store.mark_update_replies_read(parsed.id).map_err(|e| e.to_string())?
@@ -1011,12 +1053,17 @@ impl Server {
     fn delete_item(&self, args: &Value) -> Result<ToolOutput, String> {
         let parsed: DeleteItemArgs = decode_args("delete_item", args)?;
         let store = self.open_store()?;
+        let scope = self.row_scope(&store, parsed.project, parsed.project_path)?;
         match parsed.kind {
             DeleteKind::Update => {
+                let update = store.update(parsed.id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {}", parsed.id))?;
+                deny_other_project(scope, update.project_id, "update", parsed.id)?;
                 store.delete_update(parsed.id).map_err(|e| e.to_string())?;
                 Ok(ToolOutput::text(format!("Deleted update #{}.", parsed.id), json!({ "kind": "update", "deleted": parsed.id })))
             }
             DeleteKind::Todo => {
+                let todo = store.todo(parsed.id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no to-do {}", parsed.id))?;
+                deny_other_project(scope, todo.project_id, "to-do", parsed.id)?;
                 store.delete_todo(parsed.id).map_err(|e| e.to_string())?;
                 Ok(ToolOutput::text(format!("Deleted to-do #{}.", parsed.id), json!({ "kind": "todo", "deleted": parsed.id })))
             }
@@ -1096,6 +1143,9 @@ impl Server {
         let parsed: LegacyDismissArgs = decode_args("dismiss_attention", args)?;
         let store = self.open_store()?;
         if let Some(id) = parsed.id {
+            let scope = self.row_scope(&store, parsed.project, parsed.project_path)?;
+            let update = store.update(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no update {id}"))?;
+            deny_other_project(scope, update.project_id, "update", id)?;
             store.dismiss_attention(id).map_err(|e| e.to_string())?;
             return Ok(ToolOutput::text(format!("Dismissed Needs you on update #{id}."), json!({ "dismissed_id": id })));
         }
@@ -1117,6 +1167,11 @@ impl Server {
         let parsed: LegacyMarkRepliesReadArgs = decode_args("mark_replies_read", args)?;
         let store = self.open_store()?;
         if let Some(ids) = parsed.ids {
+            let scope = self.row_scope(&store, parsed.project, parsed.project_path)?;
+            for &id in &ids {
+                let reply = store.reply(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no reply {id}"))?;
+                deny_other_project(scope, reply.project_id, "reply", id)?;
+            }
             store.mark_replies_read(&ids).map_err(|e| e.to_string())?;
             return Ok(ToolOutput::text(
                 format!("Marked {} repl{} as read.", ids.len(), if ids.len() == 1 { "y" } else { "ies" }),
@@ -1366,7 +1421,7 @@ pub(super) fn base64_encode(input: &[u8]) -> String {
 
 fn list_projects_schema() -> Value {
     json!({
-        "description": "List Feeder projects with update counts, unread replies, open to-dos, active pulses, and attention state. Pass `filter: \"pending\"` for unread human replies and open Decision/Blocked updates.",
+        "description": "List projects with update counts, unread replies, to-dos, pulses and attention. Pass `filter: \"pending\"` for unread replies and open Decision/Blocked updates.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1384,7 +1439,7 @@ fn list_projects_schema() -> Value {
 
 fn get_feed_schema() -> Value {
     json!({
-        "description": "Read a project's latest updates, brief, to-dos, and unread replies. Pass `task` keywords when starting work for matching Library notes and skills.",
+        "description": "Read a project's latest updates, brief, to-dos and unread replies. Pass `task` for matching Library notes and skills.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1393,7 +1448,7 @@ fn get_feed_schema() -> Value {
                 "project_path": project_path_schema(),
                 "task": { "type": "string", "maxLength": 160, "description": "Task keywords." },
                 "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Default 5." },
-                "include_screenshots": { "type": "boolean", "description": "Inline PNG/JPEG/WEBP/GIF blocks (4 MB total cap)." }
+                "include_screenshots": { "type": "boolean", "description": "Inline images, 4 MB total." }
             }
         },
         "annotations": ann_read_only()
@@ -1421,7 +1476,7 @@ fn search_updates_schema() -> Value {
 
 fn post_update_schema() -> Value {
     json!({
-        "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next) to a project feed. Can clear replies, update to-dos and flag a lesson in one call.",
+        "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next) to a project feed. Can clear replies, update to-dos and flag a lesson.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1471,7 +1526,9 @@ fn reply_to_update_schema() -> Value {
                 "id": { "type": "integer" },
                 "summary": { "type": "string" },
                 "agent": { "type": "string" },
-                "mark_replies_read": { "type": "boolean", "description": "Default true." }
+                "mark_replies_read": { "type": "boolean", "description": "Default true." },
+                "project": project_schema(),
+                "project_path": project_path_schema()
             },
             "required": ["id", "summary"]
         },
@@ -1487,7 +1544,9 @@ fn edit_update_schema() -> Value {
             "additionalProperties": false,
             "properties": {
                 "id": { "type": "integer" },
-                "summary": { "type": "string" }
+                "summary": { "type": "string" },
+                "project": project_schema(),
+                "project_path": project_path_schema()
             },
             "required": ["id", "summary"]
         },
@@ -1497,7 +1556,7 @@ fn edit_update_schema() -> Value {
 
 fn update_project_schema() -> Value {
     json!({
-        "description": "Batch pulse, brief, attention dismissal, reply acks, and checklist updates for a project.",
+        "description": "Batch pulse, brief, attention, reply acks and checklist updates for a project.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1515,7 +1574,7 @@ fn update_project_schema() -> Value {
                         "clear": { "type": "boolean" }
                     }
                 },
-                "brief": { "type": "string", "description": "Pinned Goal/Focus/Commands (<= 600 chars)." },
+                "brief": { "type": "string", "description": "Pinned Goal/Focus (<= 600 chars)." },
                 "clear_brief": { "type": "boolean" },
                 "dismiss_attention": { "type": "boolean" },
                 "dismiss_update_id": { "type": "integer" },
@@ -1532,13 +1591,15 @@ fn update_project_schema() -> Value {
 
 fn delete_item_schema() -> Value {
     json!({
-        "description": "Permanently delete a Feed update (and its media) or a project to-do.",
+        "description": "Delete a Feed update and its media, or a to-do.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "kind": { "type": "string", "enum": ["update", "todo"] },
-                "id": { "type": "integer" }
+                "id": { "type": "integer" },
+                "project": project_schema(),
+                "project_path": project_path_schema()
             },
             "required": ["kind", "id"]
         },
@@ -1836,6 +1897,9 @@ mod tests {
         let dir = TempDir::new("mcp-feed-dispatch");
         let server = server_with_store(&dir);
 
+        let err = error(&server, "get_feed", &json!({ "project": "Nope" }));
+        assert!(err.contains("no project called Nope"), "{err}");
+
         let err = error(&server, "get_feed", &json!({ "mark_replies_read": true }));
         assert!(err.contains("strictly read-only"), "{err}");
 
@@ -1847,6 +1911,60 @@ mod tests {
 
         let err = error(&server, "delete_todo", &json!({ "id": "seven" }));
         assert!(err.contains("invalid arguments for `delete_todo`"), "{err}");
+    }
+
+    #[test]
+    fn id_writes_cannot_reach_a_row_from_another_project() {
+        let store_dir = TempDir::new("mcp-feed-write-scope-store");
+        let alpha_dir = TempDir::new("mcp-feed-write-scope-alpha");
+        let beta_dir = TempDir::new("mcp-feed-write-scope-beta");
+        let alpha_path = alpha_dir.path().canonicalize().unwrap();
+        let beta_path = beta_dir.path().canonicalize().unwrap();
+        let store = Store::open(store_dir.path()).unwrap();
+        let alpha = store.project_named("Alpha", Some(&alpha_path)).unwrap();
+        let beta = store.project_named("Beta", Some(&beta_path)).unwrap();
+        let alpha_update =
+            store.post(alpha.id, NewUpdate { agent: "Codex".into(), body: "Done: alpha work.".into(), ..NewUpdate::default() }).unwrap();
+        let beta_update = store
+            .post(
+                beta.id,
+                NewUpdate { agent: "Codex".into(), body: "Done: beta work.\n\nDecision needed: ship?".into(), ..NewUpdate::default() },
+            )
+            .unwrap();
+        let beta_todo = store.add_todo(beta.id, "Beta task").unwrap();
+        let beta_reply = store.add_reply(beta_update.id, "You", true, "Beta question").unwrap();
+        drop(store);
+
+        let server = Server::new(Some("codex".into()), alpha_path, Some(store_dir.path().to_path_buf()));
+        let calls = [
+            ("edit", json!({ "name": "edit_update", "arguments": { "id": beta_update.id, "summary": "Rewritten" } })),
+            ("delete update", json!({ "name": "delete_item", "arguments": { "kind": "update", "id": beta_update.id } })),
+            ("delete to-do", json!({ "name": "delete_item", "arguments": { "kind": "todo", "id": beta_todo.id } })),
+            ("reply", json!({ "name": "reply_to_update", "arguments": { "id": beta_update.id, "summary": "Cross-project reply" } })),
+            ("dismiss", json!({ "name": "dismiss_attention", "arguments": { "id": beta_update.id } })),
+            ("ack", json!({ "name": "mark_replies_read", "arguments": { "ids": [beta_reply.id] } })),
+        ];
+        for (label, arguments) in &calls {
+            let refused = server.call(arguments);
+            assert_eq!(refused["isError"], true, "{label} was allowed: {refused}");
+            assert!(refused.to_string().contains("another project"), "{label}: {refused}");
+        }
+
+        let store = Store::open(store_dir.path()).unwrap();
+        let current = store.update(beta_update.id).unwrap().unwrap();
+        assert_eq!(current.body, "Done: beta work.\n\nDecision needed: ship?");
+        assert_eq!(current.attention_dismissed_at, None);
+        assert!(store.todo(beta_todo.id).unwrap().is_some());
+        assert!(store.reply(beta_reply.id).unwrap().unwrap().read_at.is_none());
+        assert_eq!(store.replies_for_updates(&[beta_update.id]).unwrap().len(), 1);
+        drop(store);
+
+        let own = server.call(&json!({ "name": "edit_update", "arguments": { "id": alpha_update.id, "summary": "Done: alpha revised." } }));
+        assert_eq!(own["isError"], false, "the cwd project can still edit its own update: {own}");
+        let scoped = server.call(
+            &json!({ "name": "edit_update", "arguments": { "id": beta_update.id, "summary": "Done: beta revised.", "project": "Beta" } }),
+        );
+        assert_eq!(scoped["isError"], false, "an explicit project overrides the cwd: {scoped}");
     }
 
     #[test]

@@ -224,7 +224,12 @@ impl Recorder {
     pub fn finish(&mut self, summary: Option<&str>, error: Option<&str>) -> Result<()> {
         let text = self.flush_text();
         let tx = Transaction::new_unchecked(self.store.connection(), TransactionBehavior::Immediate)?;
-        append(&tx, self.run_id, &[StoredEvent::Event(Event::Ended)])?;
+        let ended = append(&tx, self.run_id, &[StoredEvent::Event(Event::Ended)]);
+        if ended.is_err() {
+            drop(tx);
+            self.store.finish_gardener_run(self.run_id, summary, error)?;
+            return text.and(ended.map(|_| ()));
+        }
         self.store.finish_gardener_run(self.run_id, summary, error)?;
         tx.commit()?;
         text
@@ -320,7 +325,7 @@ pub(crate) fn sanitized_event(event: StoredEvent) -> StoredEvent {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use feeder_core::gardener::{Backend, Scope, SessionMode};
+    use feeder_core::gardener::{Backend, RunStatus, Scope, SessionMode};
     use serde_json::json;
 
     use super::*;
@@ -379,6 +384,16 @@ mod tests {
                 StoredEvent::Event(Event::Ended),
             ]
         );
+    }
+
+    #[test]
+    fn finishing_a_chat_closes_its_run_even_when_the_transcript_cannot_be_written() {
+        let t = temp_store("finish");
+        let (run_id, mut recorder) = chat(&t.store, &t.dir, "Explain");
+        t.store.connection().execute_batch("DROP TABLE curator_chat_events").expect("drop the transcript table");
+        assert!(recorder.finish(None, None).is_err());
+        let run = t.store.gardener_run(run_id).expect("read the run").expect("the run exists");
+        assert_ne!(run.status, RunStatus::Running);
     }
 
     #[test]

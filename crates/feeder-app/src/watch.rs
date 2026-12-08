@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
 use feeder_core::skills::{BlockKind, DisabledSkill, SkillBlock, SkillEvent, SkillInstall, SkillSuggestion};
 use feeder_core::{
-    CalendarEvent, Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter,
-    ProjectSummary, Proposal, Reply, Settings, Skill, Standing, Store, Task, TaskStatus, now_ms,
+    CalendarEvent, Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, NotebookStamp, OnSimilar, Page,
+    PageDraft, PageFilter, ProjectSummary, Proposal, Reply, Settings, Skill, Standing, Store, Task, TaskStatus, now_ms,
 };
 use feeder_gardener::GardenerStoreExt;
 
@@ -97,6 +97,8 @@ pub enum FailedWrite {
     Reply { update_id: i64, body: String },
     EditUpdate { update_id: i64, body: String },
     Brief { project_id: i64, body: Option<String> },
+    Rename { project_id: i64, name: String },
+    Task { title: String, status: TaskStatus },
     CreatePage(PageDraft),
     RevisePage { id: i64, draft: PageDraft },
 }
@@ -225,27 +227,34 @@ pub struct Snapshot {
     pub failed_writes: Vec<FailedWrite>,
 }
 
-fn failed_write(op: WriteOp) -> Option<FailedWrite> {
+fn failed_write_of(op: &WriteOp) -> Option<FailedWrite> {
     match op {
-        WriteOp::Brief { id, body } => Some(FailedWrite::Brief { project_id: id, body }),
-        WriteOp::Edit { id, body } => Some(FailedWrite::EditUpdate { update_id: id, body }),
-        WriteOp::Reply { update_id, body } => Some(FailedWrite::Reply { update_id, body }),
-        WriteOp::Notebook(NotebookOp::Create(draft)) => Some(FailedWrite::CreatePage(draft)),
-        WriteOp::Notebook(NotebookOp::Revise(id, draft)) => Some(FailedWrite::RevisePage { id, draft }),
+        WriteOp::Rename { id, name } => Some(FailedWrite::Rename { project_id: *id, name: name.clone() }),
+        WriteOp::Brief { id, body } => Some(FailedWrite::Brief { project_id: *id, body: body.clone() }),
+        WriteOp::Edit { id, body } => Some(FailedWrite::EditUpdate { update_id: *id, body: body.clone() }),
+        WriteOp::Reply { update_id, body } => Some(FailedWrite::Reply { update_id: *update_id, body: body.clone() }),
+        WriteOp::Workspace(WorkspaceOp::AddTask(title, status)) => Some(FailedWrite::Task { title: title.clone(), status: *status }),
+        WriteOp::Notebook(NotebookOp::Create(draft)) => Some(FailedWrite::CreatePage(draft.clone())),
+        WriteOp::Notebook(NotebookOp::Revise(id, draft)) => Some(FailedWrite::RevisePage { id: *id, draft: draft.clone() }),
         _ => None,
     }
 }
 
 fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &mut Option<i64>) -> Option<String> {
+    let recoverable = failed_write_of(&op);
+    let error = apply_write_op(s, op, created);
+    if error.is_some()
+        && let Some(recoverable) = recoverable
+    {
+        failed.push(recoverable);
+    }
+    error
+}
+
+fn apply_write_op(s: &Store, op: WriteOp, created: &mut Option<i64>) -> Option<String> {
     match op {
         WriteOp::Rename { id, name } => s.rename_project(id, &name).err().map(|e| format!("Rename failed: {e}")),
-        WriteOp::Brief { id, body } => match s.set_project_brief(id, body.as_deref()) {
-            Ok(()) => None,
-            Err(e) => {
-                failed.push(FailedWrite::Brief { project_id: id, body });
-                Some(format!("Brief update failed: {e}"))
-            }
-        },
+        WriteOp::Brief { id, body } => s.set_project_brief(id, body.as_deref()).err().map(|e| format!("Brief update failed: {e}")),
         WriteOp::Archived { id, archived } => s.set_archived(id, archived).err().map(|e| format!("Archive failed: {e}")),
         WriteOp::Pinned { id, pinned } => s.set_pinned(id, pinned).err().map(|e| format!("Pin failed: {e}")),
         WriteOp::Seen(id) => s.mark_seen(id).err().map(|e| format!("Mark read failed: {e}")),
@@ -254,21 +263,9 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
             let result = if dismissed { s.dismiss_attention(id) } else { s.undismiss_attention(id) };
             result.err().map(|e| format!("Dismiss failed: {e}"))
         }
-        WriteOp::Edit { id, body } => match s.edit_update(id, &body) {
-            Ok(_) => None,
-            Err(e) => {
-                failed.push(FailedWrite::EditUpdate { update_id: id, body });
-                Some(format!("Edit failed: {e}"))
-            }
-        },
+        WriteOp::Edit { id, body } => s.edit_update(id, &body).err().map(|e| format!("Edit failed: {e}")),
         WriteOp::Delete(id) => s.delete_update(id).err().map(|e| format!("Delete failed: {e}")),
-        WriteOp::Reply { update_id, body } => match s.add_reply(update_id, "You", true, &body) {
-            Ok(_) => None,
-            Err(e) => {
-                failed.push(FailedWrite::Reply { update_id, body });
-                Some(format!("Reply failed: {e}"))
-            }
-        },
+        WriteOp::Reply { update_id, body } => s.add_reply(update_id, "You", true, &body).err().map(|e| format!("Reply failed: {e}")),
         WriteOp::Workspace(WorkspaceOp::Task(id, status)) => {
             s.set_task_status(id, status).err().map(|e| format!("Couldn't update the task: {e}"))
         }
@@ -282,23 +279,10 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
         }
         WriteOp::Notebook(op) => {
             let result = match op {
-                NotebookOp::Create(draft) => match s.create_page(draft.clone(), "You", None, OnSimilar::Allow) {
-                    Ok(page) => {
-                        *created = Some(page.id);
-                        Ok(())
-                    }
-                    Err(e) => {
-                        failed.push(FailedWrite::CreatePage(draft));
-                        Err(e)
-                    }
-                },
-                NotebookOp::Revise(id, draft) => match s.revise_page(id, draft.clone(), "You") {
-                    Ok(_) => Ok(()),
-                    Err(e) => {
-                        failed.push(FailedWrite::RevisePage { id, draft });
-                        Err(e)
-                    }
-                },
+                NotebookOp::Create(draft) => s.create_page(draft.clone(), "You", None, OnSimilar::Allow).map(|page| {
+                    *created = Some(page.id);
+                }),
+                NotebookOp::Revise(id, draft) => s.revise_page(id, draft.clone(), "You").map(|_| ()),
                 NotebookOp::ToggleTask(id, task_index, checked) => s.toggle_page_task(id, task_index, checked).map(|_| ()),
                 NotebookOp::SetStanding(id, standing) => s.set_page_standing(id, standing),
                 NotebookOp::Delete(id) => s.delete_page(id),
@@ -311,6 +295,23 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
             result.err().map(|e| format!("Library change failed: {e}"))
         }
     }
+}
+
+fn snapshot_is_current(dirty: bool, pulse_expired: bool, mutation_pending: bool, version: Option<i64>, seen: Option<i64>) -> bool {
+    !dirty && !pulse_expired && !mutation_pending && version.is_some() && version == seen
+}
+
+fn remember_load(loaded_ok: bool, version: Option<i64>, seen: &mut Option<i64>, dirty: &mut bool) {
+    if loaded_ok {
+        *seen = version;
+        *dirty = false;
+    } else {
+        *dirty = true;
+    }
+}
+
+fn pages_need_reload(stamp: Option<NotebookStamp>, last: Option<NotebookStamp>, notebook_write_failed: bool) -> bool {
+    notebook_write_failed || stamp.is_none() || stamp != last
 }
 
 #[derive(Clone)]
@@ -332,7 +333,7 @@ impl Watcher {
             let mut curator_chat: Option<i64> = None;
             let mut apps: HashMap<String, Option<PathBuf>> = Default::default();
             let mut seen: Option<i64> = None;
-            let mut last_notebook_stamp: Option<feeder_core::NotebookStamp> = None;
+            let mut last_notebook_stamp: Option<NotebookStamp> = None;
             let mut next_pulse_expiry: Option<i64> = None;
             let mut dirty = true;
             let mut backends = Backend::installed();
@@ -388,7 +389,7 @@ impl Watcher {
                     match Store::open_default().and_then(|s| feeder_gardener::migrate(&s).map(|_| s)) {
                         Ok(s) => store = Some(s),
                         Err(e) => {
-                            failed_writes.extend(writes.into_iter().filter_map(failed_write));
+                            failed_writes.extend(writes.iter().filter_map(failed_write_of));
                             publish(
                                 &slot,
                                 &wake,
@@ -428,21 +429,22 @@ impl Watcher {
                         Err(e) => mutation_error = Some(e),
                     }
                 }
+                let mut notebook_write_failed = false;
                 for op in writes {
+                    let notebook = matches!(op, WriteOp::Notebook(_));
                     if let Some(error) = apply_write(s, op, &mut failed_writes, &mut created_page) {
                         mutation_error = Some(error);
+                        notebook_write_failed |= notebook;
                     }
                 }
 
                 let version = s.data_version().ok();
                 let pulse_expired = next_pulse_expiry.is_some_and(|exp| now_ms() >= exp);
-                if !dirty && !pulse_expired && mutation_error.is_none() && version.is_some() && version == seen {
+                if snapshot_is_current(dirty, pulse_expired, mutation_error.is_some(), version, seen) {
                     continue;
                 }
-                seen = version;
-                dirty = false;
                 let nb_stamp = s.notebook_stamp().ok();
-                let need_pages = nb_stamp.is_none() || nb_stamp != last_notebook_stamp;
+                let need_pages = pages_need_reload(nb_stamp, last_notebook_stamp, notebook_write_failed);
                 let loaded = s.projects().and_then(|projects| {
                     let feed = match (want.project, want.through_update) {
                         (Some(id), Some(target)) => s.feed_through_update(id, want.limit, target)?,
@@ -493,6 +495,7 @@ impl Watcher {
                 } else {
                     None
                 };
+                remember_load(loaded.is_ok(), version, &mut seen, &mut dirty);
                 let snapshot = match loaded {
                     Ok(loaded) => {
                         if loaded.pages.is_some() {
@@ -808,11 +811,11 @@ mod tests {
 
     #[test]
     fn failed_writes_keep_the_draft_that_could_not_be_saved() {
-        let brief = failed_write(WriteOp::Brief { id: 3, body: Some("keep me".into()) });
+        let brief = failed_write_of(&WriteOp::Brief { id: 3, body: Some("keep me".into()) });
         assert!(matches!(brief, Some(FailedWrite::Brief { project_id: 3, body: Some(body) }) if body == "keep me"));
-        let reply = failed_write(WriteOp::Reply { update_id: 4, body: "keep this too".into() });
+        let reply = failed_write_of(&WriteOp::Reply { update_id: 4, body: "keep this too".into() });
         assert!(matches!(reply, Some(FailedWrite::Reply { update_id: 4, body }) if body == "keep this too"));
-        assert!(failed_write(WriteOp::Seen(9)).is_none());
+        assert!(failed_write_of(&WriteOp::Seen(9)).is_none());
     }
 
     #[test]
@@ -854,6 +857,45 @@ mod tests {
         assert_eq!(merged.created_page, Some(42));
         assert_eq!(merged.skills_sync_message.as_deref(), Some("2 added"));
         assert_eq!(merged.failed_writes.len(), 2);
+    }
+
+    #[test]
+    fn task_and_rename_writes_keep_their_text_when_they_fail() {
+        let task = failed_write_of(&WriteOp::Workspace(WorkspaceOp::AddTask("Write the tests".into(), TaskStatus::Todo)));
+        assert!(
+            matches!(task, Some(FailedWrite::Task { ref title, status }) if title == "Write the tests" && status == TaskStatus::Todo),
+            "{task:?}"
+        );
+        let rename = failed_write_of(&WriteOp::Rename { id: 3, name: "New Name".into() });
+        assert!(matches!(rename, Some(FailedWrite::Rename { project_id: 3, ref name }) if name == "New Name"), "{rename:?}");
+        assert!(failed_write_of(&WriteOp::AllSeen).is_none());
+    }
+
+    #[test]
+    fn a_failed_load_is_retried_and_leaves_the_remembered_version_alone() {
+        let mut seen = Some(4);
+        let mut dirty = false;
+        remember_load(false, Some(4), &mut seen, &mut dirty);
+        assert_eq!(seen, Some(4));
+        assert!(dirty);
+        assert!(!snapshot_is_current(dirty, false, false, Some(4), seen));
+
+        remember_load(true, Some(5), &mut seen, &mut dirty);
+        assert_eq!(seen, Some(5));
+        assert!(!dirty);
+        assert!(snapshot_is_current(dirty, false, false, Some(5), seen));
+        assert!(!snapshot_is_current(dirty, false, true, Some(5), seen));
+        assert!(!snapshot_is_current(dirty, true, false, Some(5), seen));
+        assert!(!snapshot_is_current(dirty, false, false, Some(6), seen));
+    }
+
+    #[test]
+    fn a_failed_notebook_write_forces_the_pages_to_reload() {
+        let stamp = NotebookStamp { pages: 2, updated_at: 10, helped: 0, archived: 0 };
+        assert!(pages_need_reload(Some(stamp), Some(stamp), true));
+        assert!(!pages_need_reload(Some(stamp), Some(stamp), false));
+        assert!(pages_need_reload(None, Some(stamp), false));
+        assert!(pages_need_reload(Some(NotebookStamp { updated_at: 11, ..stamp }), Some(stamp), false));
     }
 
     #[test]

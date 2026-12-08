@@ -193,6 +193,10 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .build(&if reading { style::pane_kit(k, p) } else { style::open_pane_kit(k, p) })
 }
 
+fn compact_breadcrumb(sk: &Skills) -> bool {
+    sk.main_w < COMPACT_BREADCRUMB_W
+}
+
 fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
     let sk = &s.skills;
     let sep = || text("/").font(style::META).color(p.text_3).px(2.0);
@@ -203,7 +207,7 @@ fn toolbar_breadcrumb(s: &State, p: &Palette, k: &Kit) -> El {
             .build(k)
             .key(key.to_string())
     };
-    let compact = s.window_size[0] < COMPACT_BREADCRUMB_W;
+    let compact = compact_breadcrumb(sk);
     let mut row_el = row().key("skills-breadcrumb").gap(2.0).center_y().shrink().min_w(0.0).instant_changes();
 
     if let Some(name) = &sk.open {
@@ -929,7 +933,7 @@ fn missing_skill_view(s: &State, p: &Palette, k: &Kit) -> El {
                 Button::new("Back to All Skills")
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| s.skills.close())
+                    .on_press(|s: &mut State| s.skills_shelf(SkillShelf::All))
                     .build(k),
             ),
         )
@@ -1045,6 +1049,16 @@ mod tests {
 
         assert_eq!(collection_tint(engineering, "one", &light), collection_tint(engineering, "two", &light));
         assert_ne!(collection_tint(engineering, "one", &light), collection_tint(design, "one", &light));
+    }
+
+    #[test]
+    fn the_breadcrumb_compacts_on_the_pane_width_not_the_window() {
+        let mut skills = Skills::default();
+        skills.main_w = COMPACT_BREADCRUMB_W - 1.0;
+        assert!(compact_breadcrumb(&skills));
+
+        skills.main_w = COMPACT_BREADCRUMB_W;
+        assert!(!compact_breadcrumb(&skills));
     }
 
     #[test]

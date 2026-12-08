@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use feeder_core::setup::Tool;
 use feeder_core::skills::{
     DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillBlock, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion,
     ToolActivity, catalog_package, client_name, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
@@ -223,10 +224,15 @@ pub struct Skills {
     pending_load: Arc<Mutex<Option<SkillLoadDone>>>,
 }
 
-const RECOGNIZED_HOSTS: &[&str] = &["OpenBot", "T3 Code", "Amp"];
+const OTHER_TOOL_LABELS: &[&str] = &["Amp", "Claude", "Copilot", "Gemini", "OpenBot", "Shared agents", "Windsurf", "Zed"];
 
 pub fn is_other_client(tool: &ToolActivity) -> bool {
-    !crate::agents::has_logo(&tool.name) && !RECOGNIZED_HOSTS.iter().any(|host| host.eq_ignore_ascii_case(&tool.name))
+    !is_known_tool_label(&tool.name)
+}
+
+fn is_known_tool_label(name: &str) -> bool {
+    Tool::ALL.iter().any(|tool| tool.name().eq_ignore_ascii_case(name))
+        || OTHER_TOOL_LABELS.iter().any(|label| label.eq_ignore_ascii_case(name))
 }
 
 impl Default for Skills {
@@ -536,6 +542,7 @@ impl Skills {
 
     pub fn set_shelf(&mut self, shelf: SkillShelf) {
         self.file_browser.close();
+        self.manage_menu = None;
         let browse_installed = match shelf {
             SkillShelf::All => false,
             SkillShelf::Installed => true,
@@ -554,9 +561,13 @@ impl Skills {
             self.rebuild_derived();
             self.sync_tree();
         }
+        if !self.available_statuses().contains(&self.status_filter) {
+            self.status_filter = StatusFilter::All;
+        }
     }
 
     pub fn reset_to_all(&mut self) {
+        self.manage_menu = None;
         self.set_shelf(SkillShelf::All);
         self.status_filter = StatusFilter::All;
         self.open = None;
@@ -588,6 +599,7 @@ impl Skills {
 
     pub fn open_file(&mut self, rel: &str, wake: Option<&Waker>) {
         self.file_browser.close();
+        self.manage_menu = None;
         if self.open.is_none() || self.active_file == rel && self.detail.as_ref().is_some_and(|d| d.active_file == rel) {
             return;
         }
@@ -633,9 +645,7 @@ impl Skills {
         let wake = wake.cloned();
         let spawned = std::thread::Builder::new().name("feeder-skill-read".into()).spawn(move || {
             let detail = read_skill_detail(&root, &name, &file, &hash);
-            if let Ok(mut pending) = slot.lock() {
-                *pending = Some(SkillLoadDone { generation: gen_id, skill_name: name, active_file: file, result: Ok(detail) });
-            }
+            store_load(&slot, SkillLoadDone { generation: gen_id, skill_name: name, active_file: file, result: Ok(detail) });
             if let Some(w) = wake {
                 w();
             }
@@ -665,6 +675,7 @@ impl Skills {
 
     pub fn close(&mut self) {
         self.file_browser.close();
+        self.manage_menu = None;
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
         self.loading_file = None;
@@ -768,6 +779,14 @@ impl Skills {
             return Vec::new();
         };
         col.members.iter().filter(|m| m.as_str() != name).filter_map(|m| self.skill(m)).take(limit).collect()
+    }
+}
+
+fn store_load(slot: &Mutex<Option<SkillLoadDone>>, done: SkillLoadDone) {
+    if let Ok(mut pending) = slot.lock()
+        && pending.as_ref().is_none_or(|held| held.generation < done.generation)
+    {
+        *pending = Some(done);
     }
 }
 
@@ -1547,6 +1566,26 @@ mod tests {
     }
 
     #[test]
+    fn a_status_filter_the_new_shelf_cannot_offer_falls_back_to_all() {
+        let mut edited = sample_skill("edited", "Edited skill.", Some("/Users/x/.claude/skills/edited"), None);
+        edited.source_hash = Some("older".to_string());
+        let mut skills = Skills {
+            list: vec![sample_skill("synced", "Synced skill.", Some("/Users/x/.claude/skills/synced"), None), edited],
+            status_filter: StatusFilter::Edited,
+            ..Default::default()
+        };
+        skills.sources = vec![source("tool:one", "One", &["synced"]), source("tool:two", "Two", &["edited"])];
+        skills.skill_source.insert("synced".to_string(), "tool:one".to_string());
+        skills.skill_source.insert("edited".to_string(), "tool:two".to_string());
+
+        skills.set_shelf(SkillShelf::Source("tool:two".to_string()));
+        assert_eq!(skills.status_filter, StatusFilter::Edited);
+
+        skills.set_shelf(SkillShelf::Source("tool:one".to_string()));
+        assert_eq!(skills.status_filter, StatusFilter::All);
+    }
+
+    #[test]
     fn related_skills_skip_the_open_skill_and_respect_the_limit() {
         let mut skills = Skills {
             list: vec![sample_skill("a", "A.", None, None), sample_skill("b", "B.", None, None), sample_skill("c", "C.", None, None)],
@@ -1680,6 +1719,64 @@ mod tests {
         assert!(skills.open.is_none());
         assert_eq!(skills.active_file, SKILL_FILE);
         assert!(skills.loading_file.is_none());
+    }
+
+    #[test]
+    fn a_slower_older_read_cannot_replace_a_newer_one() {
+        let detail = |body: &str| SkillDetail {
+            name: "demo".to_string(),
+            active_file: "notes.md".to_string(),
+            content_hash: "abc".to_string(),
+            files: Vec::new(),
+            frontmatter: Vec::new(),
+            copy_source: Some(body.to_string()),
+            body: Some(FileBody::Markdown(body.to_string())),
+            error: None,
+        };
+        let mut skills = Skills {
+            list: vec![sample_skill("demo", "Demo skill.", None, None)],
+            open: Some("demo".to_string()),
+            active_file: "notes.md".to_string(),
+            loading_file: Some("notes.md".to_string()),
+            generation: 2,
+            in_flight: Some((2, "demo".to_string(), "notes.md".to_string(), "abc".to_string())),
+            ..Default::default()
+        };
+
+        let load = |generation: u64, body: &str| SkillLoadDone {
+            generation,
+            skill_name: "demo".to_string(),
+            active_file: "notes.md".to_string(),
+            result: Ok(detail(body)),
+        };
+        store_load(&skills.pending_load, load(2, "newest"));
+        store_load(&skills.pending_load, load(1, "stale"));
+
+        assert!(skills.poll());
+        assert!(matches!(skills.detail.as_ref().and_then(|detail| detail.copy_source.as_deref()), Some("newest")));
+        assert!(skills.loading_file.is_none());
+        assert!(skills.in_flight.is_none());
+    }
+
+    #[test]
+    fn changing_where_you_look_drops_a_menu_left_open_elsewhere() {
+        let target = ManageTarget::Package("repo:acme/skills".to_string());
+        let mut skills = Skills { manage_menu: Some(target.clone()), ..Default::default() };
+
+        skills.set_shelf(SkillShelf::Installed);
+        assert_eq!(skills.manage_menu, None);
+
+        skills.manage_menu = Some(target.clone());
+        skills.close();
+        assert_eq!(skills.manage_menu, None);
+
+        skills.manage_menu = Some(target.clone());
+        skills.open_file("notes.md", None);
+        assert_eq!(skills.manage_menu, None);
+
+        skills.manage_menu = Some(target);
+        skills.reset_to_all();
+        assert_eq!(skills.manage_menu, None);
     }
 
     #[test]
@@ -1833,6 +1930,26 @@ mod tests {
         assert!(!is_other_client(&dummy("T3 Code")));
         assert!(!is_other_client(&dummy("Amp")));
         assert!(is_other_client(&dummy("probe")));
+    }
+
+    #[test]
+    fn only_curated_tool_labels_count_as_known_clients() {
+        let dummy = |name: &str| ToolActivity {
+            name: name.to_string(),
+            clients: vec![],
+            own_skills: None,
+            searches: 0,
+            matched: 0,
+            loads: 0,
+            last_seen: 0,
+        };
+
+        for label in ["Claude Code", "Codex", "OpenCode", "Cursor", "Antigravity", "T3 Code", "Claude", "OpenBot", "Amp", "Copilot"] {
+            assert!(!is_other_client(&dummy(label)), "{label} is a tool Feeder knows");
+        }
+        for rogue in ["cursor-bench", "claude-harness", "harness-debate", "probe"] {
+            assert!(is_other_client(&dummy(rogue)), "{rogue} is not a curated label");
+        }
     }
 
     #[test]

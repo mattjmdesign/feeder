@@ -94,7 +94,7 @@ pub struct NewCalendarEvent {
     pub location: Option<String>,
     pub starts_at: i64,
     pub ends_at: i64,
-    pub all_day: bool,
+    pub all_day: Option<bool>,
     pub project_id: Option<i64>,
     pub task_id: Option<i64>,
     pub url: Option<String>,
@@ -124,15 +124,16 @@ pub struct WindowReplaced {
 }
 
 impl Store {
-    pub fn add_tasks(&self, tasks: Vec<NewTask>) -> Result<Vec<(Task, bool)>> {
+    pub fn add_tasks(&self, tasks: Vec<NewTask>) -> Result<Vec<(Task, EventOutcome)>> {
         self.in_transaction(|store| tasks.into_iter().map(|task| store.upsert_task(task)).collect())
     }
 
     pub fn add_task(&self, task: NewTask) -> Result<(Task, bool)> {
-        Ok(self.add_tasks(vec![task])?.pop().expect("one task in, one task out"))
+        let (task, outcome) = self.add_tasks(vec![task])?.pop().expect("one task in, one task out");
+        Ok((task, outcome == EventOutcome::Created))
     }
 
-    fn upsert_task(&self, task: NewTask) -> Result<(Task, bool)> {
+    fn upsert_task(&self, task: NewTask) -> Result<(Task, EventOutcome)> {
         let title = clean_title(&task.title)?;
         let notes = clean_optional_text(task.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
         let priority = clean_priority(task.priority.as_deref())?;
@@ -146,9 +147,14 @@ impl Store {
             && let Some(existing) = self.task_by_external(source, external_id)?
         {
             if existing.removed_at.is_some() {
-                return Ok((existing, false));
+                return Ok((existing, EventOutcome::KeptRemoved));
             }
-            let status = task.status.unwrap_or(existing.status);
+            let requested = task.status.unwrap_or(existing.status);
+            let status = if existing.status == TaskStatus::Done && matches!(requested, TaskStatus::Todo | TaskStatus::Doing) {
+                TaskStatus::Done
+            } else {
+                requested
+            };
             let now = now_ms();
             self.conn.execute(
                 "UPDATE tasks SET title = ?1, notes = COALESCE(?2, notes), project_id = COALESCE(?3, project_id),
@@ -167,7 +173,7 @@ impl Store {
                     existing.id
                 ],
             )?;
-            return Ok((self.task(existing.id)?.expect("updated task exists"), false));
+            return Ok((self.task(existing.id)?.expect("updated task exists"), EventOutcome::Updated));
         }
         let status = task.status.unwrap_or(TaskStatus::Todo);
         let now = now_ms();
@@ -189,7 +195,7 @@ impl Store {
                 ],
             )?;
         let id = self.conn.last_insert_rowid();
-        Ok((self.task(id)?.expect("inserted task exists"), true))
+        Ok((self.task(id)?.expect("inserted task exists"), EventOutcome::Created))
     }
 
     pub fn task(&self, id: i64) -> Result<Option<Task>> {
@@ -264,6 +270,7 @@ impl Store {
             let pruned = store.conn.execute(
                 "DELETE FROM calendar_events
                  WHERE source = ?1 COLLATE NOCASE AND external_id IS NOT NULL
+                   AND removed_at IS NULL
                    AND starts_at >= ?2 AND starts_at < ?3
                    AND id NOT IN (SELECT value FROM json_each(?4))",
                 params![source, window.from, window.to, kept_json],
@@ -276,6 +283,11 @@ impl Store {
         let title = clean_title(&event.title)?;
         if event.ends_at <= event.starts_at {
             return Err(Error::Invalid("an event must end after it starts".into()));
+        }
+        if let Some(task_id) = event.task_id
+            && self.task(task_id)?.is_none()
+        {
+            return Err(Error::NotFound(format!("no task {task_id}")));
         }
         let notes = clean_optional_text(event.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
         let location = clean_optional_text(event.location, "location", 500)?;
@@ -292,7 +304,7 @@ impl Store {
         {
             self.conn.execute(
                 "UPDATE calendar_events SET title = ?1, notes = COALESCE(?2, notes), location = COALESCE(?3, location),
-                     starts_at = ?4, ends_at = ?5, all_day = ?6, project_id = COALESCE(?7, project_id),
+                     starts_at = ?4, ends_at = ?5, all_day = COALESCE(?6, all_day), project_id = COALESCE(?7, project_id),
                      task_id = COALESCE(?8, task_id), url = COALESCE(?9, url), updated_at = ?10,
                      meeting_url = COALESCE(?12, meeting_url), color = COALESCE(?13, color) WHERE id = ?11",
                 params![
@@ -301,7 +313,7 @@ impl Store {
                     location,
                     event.starts_at,
                     event.ends_at,
-                    i64::from(event.all_day),
+                    event.all_day.map(i64::from),
                     event.project_id,
                     event.task_id,
                     url,
@@ -324,7 +336,7 @@ impl Store {
                     location,
                     event.starts_at,
                     event.ends_at,
-                    i64::from(event.all_day),
+                    i64::from(event.all_day.unwrap_or(false)),
                     event.project_id,
                     event.task_id,
                     url,
@@ -683,15 +695,17 @@ mod tests {
         assert!(store.tasks(None, None, 10).unwrap().is_empty());
         assert!(store.task(task.id).unwrap().is_none());
 
-        let (again, created) = store
-            .add_task(NewTask {
+        let (again, outcome) = store
+            .add_tasks(vec![NewTask {
                 title: "Stale assignment".into(),
                 source: Some("Linear".into()),
                 external_id: Some("LIN-7".into()),
                 ..NewTask::default()
-            })
-            .unwrap();
-        assert!(!created);
+            }])
+            .unwrap()
+            .pop()
+            .expect("one task back");
+        assert_eq!(outcome, EventOutcome::KeptRemoved);
         assert_eq!(again.id, task.id);
         assert!(store.tasks(None, None, 10).unwrap().is_empty(), "a removed relayed task stays hidden");
 
@@ -944,6 +958,96 @@ mod tests {
                 })
                 .is_err()
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_relayed_todo_does_not_reopen_a_completed_task() {
+        let (store, dir) = store();
+        let (task, _) = store
+            .add_task(NewTask {
+                title: "Send the deck".into(),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-9".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        let completed = store.set_task_status(task.id, TaskStatus::Done).unwrap();
+        let completed_at = completed.completed_at.expect("a completed task records when");
+
+        let (again, outcome) = store
+            .add_tasks(vec![NewTask {
+                title: "Send the deck".into(),
+                status: Some(TaskStatus::Todo),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-9".into()),
+                ..NewTask::default()
+            }])
+            .unwrap()
+            .pop()
+            .expect("one task back");
+
+        assert_eq!(outcome, EventOutcome::Updated);
+        assert_eq!(again.status, TaskStatus::Done);
+        assert_eq!(again.completed_at, Some(completed_at));
+        assert_eq!(store.tasks(Some(TaskStatus::Done), None, 10).unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_window_replace_keeps_a_removed_event_hidden() {
+        let (store, dir) = store();
+        let week = ReplaceWindow { from: 1_000, to: 8_000 };
+        store.replace_calendar_window("Work Claude", week, vec![relayed("a", 1_000), relayed("b", 2_000), relayed("c", 3_000)]).unwrap();
+        let hidden = store.calendar_events(0, 10_000).unwrap().into_iter().find(|e| e.external_id.as_deref() == Some("c")).unwrap();
+        store.delete_calendar_event(hidden.id).unwrap();
+
+        let replaced = store.replace_calendar_window("Work Claude", week, vec![relayed("a", 1_000), relayed("b", 2_000)]).unwrap();
+        assert_eq!(replaced.pruned, 0, "a removed event keeps its tombstone out of the prune");
+
+        let (again, outcome) = store.add_calendar_event(relayed("c", 3_000)).unwrap();
+        assert_eq!(outcome, EventOutcome::KeptRemoved);
+        assert_eq!(again.id, hidden.id);
+        assert!(store.calendar_events(0, 10_000).unwrap().iter().all(|event| event.external_id.as_deref() != Some("c")));
+
+        let rows: i64 = store.connection().query_row("SELECT COUNT(*) FROM calendar_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 3);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn events_refuse_unknown_or_removed_task_links_without_writing() {
+        let (store, dir) = store();
+        let message = store
+            .add_calendar_events(vec![relayed("ok", 1_000), NewCalendarEvent { task_id: Some(9_999), ..relayed("linked", 2_000) }])
+            .expect_err("an unknown task link is refused")
+            .to_string();
+        assert!(message.contains("no task 9999"), "{message}");
+        assert!(store.calendar_events(0, 10_000).unwrap().is_empty(), "the batch wrote nothing");
+
+        let (task, _) = store.add_task(NewTask { title: "Gone".into(), ..NewTask::default() }).unwrap();
+        store.delete_task(task.id).unwrap();
+        assert!(store.add_calendar_event(NewCalendarEvent { task_id: Some(task.id), ..relayed("linked", 2_000) }).is_err());
+        assert!(store.calendar_events(0, 10_000).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_all_day_event_stays_all_day_when_a_relay_omits_it() {
+        let (store, dir) = store();
+        let (event, _) = store.add_calendar_event(NewCalendarEvent { all_day: Some(true), ..relayed("evt-day", 1_000) }).unwrap();
+        assert!(event.all_day);
+
+        let (same, outcome) = store.add_calendar_event(relayed("evt-day", 2_000)).unwrap();
+        assert_eq!(outcome, EventOutcome::Updated);
+        assert!(same.all_day, "omitting all_day keeps the existing value");
+
+        let (timed, _) = store.add_calendar_event(NewCalendarEvent { all_day: Some(false), ..relayed("evt-day", 3_000) }).unwrap();
+        assert!(!timed.all_day, "an explicit false still clears it");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

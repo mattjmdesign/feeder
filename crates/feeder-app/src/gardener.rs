@@ -16,7 +16,7 @@ use rune_kit::{
 };
 
 use crate::State;
-use crate::curator_chat::{Chat, Item, LastLaunch, Phase, SEND_ICON, ToolResult, apply, current_run, drop_session_bg, show_saved};
+use crate::curator_chat::{Chat, Item, LastLaunch, Phase, SEND_ICON, ToolResult, apply, current_run, drop_session_bg, is_busy, show_saved};
 use crate::style::{self, Palette};
 use crate::watch::NotebookOp;
 
@@ -59,6 +59,9 @@ impl State {
     }
 
     fn gardener_retry(&mut self) {
+        if self.notebook.chat.phase == Phase::Working || is_busy(self) {
+            return;
+        }
         let launch = self.notebook.chat.last_launch.clone().or_else(|| {
             self.notebook.chat.items.iter().rev().find_map(|item| match item {
                 Item::You(text) => Some(LastLaunch::Message(text.clone())),
@@ -1582,6 +1585,22 @@ mod tests {
         s.gardener_retry();
         assert_eq!(s.notebook.chat.items.len(), 2);
         assert!(matches!(&s.notebook.chat.items[0], Item::You(t) if t == "Turn 1"));
+    }
+
+    #[test]
+    fn retry_leaves_a_background_run_and_the_visible_transcript_alone() {
+        let mut s = State::new();
+        let mut running = Chat { phase: Phase::Working, ..Chat::default() };
+        *running.last_run.lock().unwrap() = Some(7);
+        running.items.push(Item::You("Still working".into()));
+        s.notebook.chat.background = Some(Box::new(running));
+        s.notebook.chat.items = vec![Item::You("Question".into()), Item::Failed("timed out".into())];
+        s.notebook.chat.last_launch = Some(LastLaunch::Message("Question".into()));
+        s.gardener_retry();
+        assert!(s.notebook.chat.background.is_some());
+        assert_eq!(s.notebook.chat.items, [Item::You("Question".into()), Item::Failed("timed out".into())]);
+        assert_eq!(s.notebook.chat.phase, Phase::Idle);
+        assert_eq!(s.notebook.chat.background_run(), Some(7));
     }
 
     #[test]

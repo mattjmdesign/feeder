@@ -201,7 +201,8 @@ Use HTTPS for the browser connection so the token and your project data stay enc
 
 `feeder backup` writes one portable folder with a consistent copy of the SQLite database, your
 attachments, the skills hub and its disabled skills, plus `settings.json` and Curator preferences.
-It also writes a `feeder-backup.json` manifest with a SHA-256 checksum and size for every file.
+It also writes a `feeder-backup.json` manifest with a SHA-256 checksum, size and permissions for every file.
+The database is opened read-only, so taking a backup never changes your store.
 
 ```sh
 feeder backup ~/Backups/feeder-2026-12-07
@@ -217,7 +218,8 @@ feeder restore ~/Backups/feeder-2026-12-07 --dest ~/Desktop/feeder-restore
 ```
 
 `restore` refuses a destination that already has anything in it, so it never overwrites the live
-store. Quit Feeder and every connected agent or web companion before you swap the restored folder
+store, and it restores each file and folder with the permissions it had when the backup was made.
+Quit Feeder and every connected agent or web companion before you swap the restored folder
 into place, then open Feeder and check your Feed and Library before discarding the old folder.
 The database copy is consistent even while Feeder is running, but quitting first gives an exact
 copy of media and skill files too.

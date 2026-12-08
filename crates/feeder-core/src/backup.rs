@@ -1,12 +1,14 @@
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::store::SCHEMA_VERSION;
 use crate::{Error, Result, Store, data_dir, now_ms};
 
 const MANIFEST_NAME: &str = "feeder-backup.json";
@@ -15,6 +17,9 @@ const FORMAT_VERSION: u32 = 1;
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const TREE_NAMES: [&str; 3] = ["media", "skills", "skills-disabled"];
 const FILE_NAMES: [&str; 2] = ["settings.json", "curator.json"];
+const FILE_MODE: u32 = 0o600;
+const DIR_MODE: u32 = 0o700;
+const MAX_MODE: u32 = 0o777;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -29,6 +34,8 @@ struct Entry {
     kind: EntryKind,
     size: u64,
     sha256: Option<String>,
+    #[serde(default)]
+    mode: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,29 +57,10 @@ pub struct BackupReport {
     pub bytes: u64,
 }
 
-struct ScratchDir(PathBuf);
-
-impl ScratchDir {
-    fn create(path: PathBuf) -> Result<Self> {
-        private_dir(&path)?;
-        Ok(Self(path))
-    }
-
-    fn path(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for ScratchDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 pub fn create(store: &Store, dest: &Path) -> Result<BackupReport> {
-    let dest = absolute(dest)?;
-    let source = absolute(store.dir())?;
-    if dest == source || dest.starts_with(&source) {
+    let dest = resolve(dest)?;
+    let source = resolve(store.dir())?;
+    if dest == source || dest.starts_with(&source) || source.starts_with(&dest) {
         return Err(Error::Invalid("choose a backup folder outside the Feeder data folder".into()));
     }
     if dest.exists() {
@@ -119,20 +107,16 @@ pub fn create(store: &Store, dest: &Path) -> Result<BackupReport> {
 }
 
 pub fn verify(dir: &Path) -> Result<BackupReport> {
-    let dir = absolute(dir)?;
+    let dir = resolve(dir)?;
     let manifest = inspect(&dir)?;
     Ok(report_for(dir, &manifest))
 }
 
 pub fn restore(source: &Path, dest: &Path) -> Result<BackupReport> {
-    let source = absolute(source)?;
-    let dest = absolute(dest)?;
-    if source == dest || dest.starts_with(&source) || source.starts_with(&dest) {
-        return Err(Error::Invalid("restore into a folder outside the backup".into()));
-    }
-    if dest == absolute(&data_dir())? {
-        return Err(Error::Invalid("restore into a new folder, then replace the Feeder data folder while Feeder is stopped".into()));
-    }
+    let source = resolve(source)?;
+    let dest = resolve(dest)?;
+    let live = resolve(&data_dir())?;
+    check_restore_paths(&source, &dest, &live)?;
     let manifest = inspect(&source)?;
     if dest.exists() {
         require_empty_dir(&dest)?;
@@ -166,16 +150,26 @@ pub fn restore(source: &Path, dest: &Path) -> Result<BackupReport> {
     Ok(report_for(dest, &manifest))
 }
 
+fn check_restore_paths(source: &Path, dest: &Path, live: &Path) -> Result<()> {
+    if source == dest || dest.starts_with(source) || source.starts_with(dest) {
+        return Err(Error::Invalid("restore into a folder outside the backup".into()));
+    }
+    if dest == live || dest.starts_with(live) || live.starts_with(dest) {
+        return Err(Error::Invalid("restore into a new folder, then replace the Feeder data folder while Feeder is stopped".into()));
+    }
+    Ok(())
+}
+
 fn assemble(store: &Store, target: &Path) -> Result<Manifest> {
     let schema_version = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0))?;
     let database = target.join(DATABASE_NAME);
     let database_text = database.to_str().ok_or_else(|| Error::Invalid("the backup path is not valid UTF-8".into()))?;
     store.connection().execute("VACUUM INTO ?1", params![database_text])?;
-    set_file_mode(&database, 0o600)?;
+    set_file_mode(&database, FILE_MODE)?;
 
     let mut entries = Vec::new();
     let (size, sha256) = digest_file(&database)?;
-    entries.push(Entry { path: DATABASE_NAME.to_string(), kind: EntryKind::File, size, sha256: Some(sha256) });
+    entries.push(Entry { path: DATABASE_NAME.to_string(), kind: EntryKind::File, size, sha256: Some(sha256), mode: Some(FILE_MODE) });
 
     for name in TREE_NAMES {
         let source = store.dir().join(name);
@@ -191,7 +185,7 @@ fn assemble(store: &Store, target: &Path) -> Result<Manifest> {
                 return Err(Error::Invalid(format!("{} is not a regular file", source.display())));
             }
             let (size, sha256) = copy_file(&source, &target.join(name))?;
-            entries.push(Entry { path: name.to_string(), kind: EntryKind::File, size, sha256: Some(sha256) });
+            entries.push(Entry { path: name.to_string(), kind: EntryKind::File, size, sha256: Some(sha256), mode: Some(file_mode(&meta)) });
         }
     }
     sort_and_check_entries(&mut entries)?;
@@ -204,7 +198,7 @@ fn copy_tree(source: &Path, relative: &Path, target: &Path, entries: &mut Vec<En
         return Err(Error::Invalid(format!("{} is not a folder", source.display())));
     }
     private_dir(target)?;
-    entries.push(Entry { path: path_text(relative)?, kind: EntryKind::Dir, size: 0, sha256: None });
+    entries.push(Entry { path: path_text(relative)?, kind: EntryKind::Dir, size: 0, sha256: None, mode: Some(file_mode(&meta)) });
     for item in fs::read_dir(source)? {
         let item = item?;
         let name = item.file_name();
@@ -218,8 +212,15 @@ fn copy_tree(source: &Path, relative: &Path, target: &Path, entries: &mut Vec<En
         if kind.is_dir() {
             copy_tree(&source_path, &child_relative, &target_path, entries)?;
         } else if kind.is_file() {
+            let meta = item.metadata()?;
             let (size, sha256) = copy_file(&source_path, &target_path)?;
-            entries.push(Entry { path: path_text(&child_relative)?, kind: EntryKind::File, size, sha256: Some(sha256) });
+            entries.push(Entry {
+                path: path_text(&child_relative)?,
+                kind: EntryKind::File,
+                size,
+                sha256: Some(sha256),
+                mode: Some(file_mode(&meta)),
+            });
         } else {
             return Err(Error::Invalid(format!("{} is not a regular file or folder", source_path.display())));
         }
@@ -239,10 +240,9 @@ fn inspect(dir: &Path) -> Result<Manifest> {
             manifest.format
         )));
     }
-    let running = running_schema_version()?;
-    if manifest.schema_version > running {
+    if manifest.schema_version > SCHEMA_VERSION {
         return Err(Error::Invalid(format!(
-            "this backup was written by a newer Feeder (schema {}, this version has schema {running})",
+            "this backup was written by a newer Feeder (schema {}, this version has schema {SCHEMA_VERSION})",
             manifest.schema_version
         )));
     }
@@ -254,6 +254,7 @@ fn inspect(dir: &Path) -> Result<Manifest> {
     if !database_meta.is_file() {
         return Err(Error::Invalid("the backup database is not a regular file".into()));
     }
+    verify_entries(dir, &manifest.entries)?;
     let database_version = check_database(&database)?;
     if database_version != manifest.schema_version {
         return Err(Error::Invalid(format!(
@@ -261,7 +262,6 @@ fn inspect(dir: &Path) -> Result<Manifest> {
             manifest.schema_version
         )));
     }
-    verify_entries(dir, &manifest.entries)?;
     Ok(manifest)
 }
 
@@ -279,6 +279,15 @@ fn write_entries(source: &Path, target: &Path, manifest: &Manifest) -> Result<()
         let (size, sha256) = copy_file(&source.join(&relative), &destination)?;
         if size != entry.size || entry.sha256.as_deref() != Some(sha256.as_str()) {
             return Err(Error::Invalid(format!("{} changed while restoring", entry.path)));
+        }
+        if let Some(mode) = entry.mode {
+            set_file_mode(&destination, limited_mode(mode))?;
+        }
+    }
+    for entry in manifest.entries.iter().filter(|entry| entry.kind == EntryKind::Dir) {
+        if let Some(mode) = entry.mode {
+            let relative = relative_entry(&entry.path)?;
+            set_file_mode(&target.join(relative), limited_mode(mode))?;
         }
     }
     Ok(())
@@ -320,7 +329,7 @@ fn verify_entries(dir: &Path, entries: &[Entry]) -> Result<()> {
 }
 
 fn check_database(path: &Path) -> Result<i64> {
-    let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    let connection = rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|error| Error::Invalid(format!("can't open the backup database: {error}")))?;
     let integrity: String = connection
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
@@ -333,15 +342,11 @@ fn check_database(path: &Path) -> Result<i64> {
         .map_err(|error| Error::Invalid(format!("can't read the backup database schema: {error}")))
 }
 
-fn running_schema_version() -> Result<i64> {
-    let dir = std::env::temp_dir().join(format!(".feeder-schema-{}-{:08x}", std::process::id(), fastrand::u32(..)));
-    let scratch = ScratchDir::create(dir)?;
-    let store = Store::open(scratch.path())?;
-    let version = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    Ok(version)
-}
-
 fn sort_and_check_entries(entries: &mut [Entry]) -> Result<()> {
+    for entry in entries.iter_mut() {
+        let relative = relative_entry(&entry.path)?;
+        entry.path = path_text(&relative)?;
+    }
     entries.sort_by(|left, right| left.path.cmp(&right.path));
     if entries.windows(2).any(|pair| pair[0].path == pair[1].path) {
         return Err(Error::Invalid("the backup manifest lists the same path twice".into()));
@@ -354,7 +359,8 @@ fn sort_and_check_entries(entries: &mut [Entry]) -> Result<()> {
 
 fn check_entry_paths(entries: &[Entry]) -> Result<()> {
     for entry in entries {
-        relative_entry(&entry.path)?;
+        let relative = relative_entry(&entry.path)?;
+        check_entry_layout(&relative, entry.kind)?;
         if entry.kind == EntryKind::File {
             let expected =
                 entry.sha256.as_deref().ok_or_else(|| Error::Invalid(format!("the backup manifest has no checksum for {}", entry.path)))?;
@@ -364,6 +370,31 @@ fn check_entry_paths(entries: &[Entry]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn check_entry_layout(relative: &Path, kind: EntryKind) -> Result<()> {
+    let text = relative.to_str().ok_or_else(|| Error::Invalid("the backup manifest has a path that is not valid UTF-8".into()))?;
+    if text == DATABASE_NAME || FILE_NAMES.contains(&text) {
+        return match kind {
+            EntryKind::File => Ok(()),
+            EntryKind::Dir => Err(Error::Invalid(format!("the backup manifest lists {text} as a folder"))),
+        };
+    }
+    let mut components = relative.components();
+    let Some(Component::Normal(first)) = components.next() else {
+        return Err(Error::Invalid(format!("the backup manifest lists an unsafe path: {}", relative.display())));
+    };
+    if !is_tree_name(first) {
+        return Err(Error::Invalid(format!("the backup manifest lists a path outside a Feeder data folder: {}", relative.display())));
+    }
+    if components.next().is_none() && kind != EntryKind::Dir {
+        return Err(Error::Invalid(format!("the backup manifest lists the folder {} as a file", relative.display())));
+    }
+    Ok(())
+}
+
+fn is_tree_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| TREE_NAMES.contains(&name))
 }
 
 fn relative_entry(path: &str) -> Result<PathBuf> {
@@ -411,7 +442,7 @@ fn digest_file(path: &Path) -> Result<(u64, String)> {
 fn copy_file(source: &Path, target: &Path) -> Result<(u64, String)> {
     let mut input = File::open(source)?;
     let mut options = OpenOptions::new();
-    options.write(true).create_new(true).mode(0o600);
+    options.write(true).create_new(true).mode(FILE_MODE);
     let mut output = options.open(target)?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -447,6 +478,46 @@ fn absolute(path: &Path) -> Result<PathBuf> {
     std::path::absolute(path).map_err(Error::from)
 }
 
+fn normalize(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                clean.pop();
+            }
+            Component::CurDir => {}
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
+}
+
+fn resolve(path: &Path) -> Result<PathBuf> {
+    let normalized = normalize(&absolute(path)?);
+    let mut probe = normalized.as_path();
+    let mut missing = Vec::new();
+    loop {
+        match fs::canonicalize(probe) {
+            Ok(mut resolved) => {
+                for part in missing.iter().rev() {
+                    resolved.push(part);
+                }
+                return Ok(resolved);
+            }
+            Err(_) => {
+                let Some(name) = probe.file_name() else {
+                    return Ok(normalized);
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = probe.parent() else {
+                    return Ok(normalized);
+                };
+                probe = parent;
+            }
+        }
+    }
+}
+
 fn ensure_parent(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -461,23 +532,32 @@ fn require_empty_dir(path: &Path) -> Result<()> {
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(Error::Invalid(format!("{} is not a folder", path.display())));
     }
-    if fs::read_dir(path)?.next().is_some() {
-        return Err(Error::Invalid(format!("{} is not empty", path.display())));
+    if let Some(first) = fs::read_dir(path)?.next() {
+        let name = first?.file_name();
+        return Err(Error::Invalid(format!("{} is not empty: it already contains {}", path.display(), name.to_string_lossy())));
     }
     Ok(())
 }
 
 fn private_dir(path: &Path) -> Result<()> {
     let mut builder = fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
+    builder.recursive(true).mode(DIR_MODE);
     builder.create(path)?;
-    set_file_mode(path, 0o700)?;
+    set_file_mode(path, DIR_MODE)?;
     Ok(())
 }
 
 fn set_file_mode(path: &Path, mode: u32) -> Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
     Ok(())
+}
+
+fn file_mode(meta: &fs::Metadata) -> u32 {
+    meta.permissions().mode() & MAX_MODE
+}
+
+fn limited_mode(mode: u32) -> u32 {
+    mode & MAX_MODE
 }
 
 #[cfg(test)]
@@ -538,7 +618,7 @@ mod tests {
         let backup = scratch.path().join("backup");
         let report = create(&store, &backup).unwrap();
         assert!(report.files >= 4);
-        assert_eq!(report.schema_version, running_schema_version().unwrap());
+        assert_eq!(report.schema_version, SCHEMA_VERSION);
         drop(store);
 
         let dest = scratch.path().join("restore");
@@ -558,6 +638,39 @@ mod tests {
         assert!(fs::read_to_string(dest.join("skills/sample-skill/SKILL.md")).unwrap().contains("# Sample"));
         assert_eq!(Settings::load(&dest), Settings { theme: Theme::Light, ..Settings::default() });
         assert_eq!(fs::read_to_string(dest.join("curator.json")).unwrap(), r#"{"default":"codex"}"#);
+    }
+
+    #[test]
+    fn backup_reads_the_store_without_changing_it() {
+        let (scratch, store, data) = seeded("read-only");
+        store.connection().execute_batch("PRAGMA user_version = 9").unwrap();
+        drop(store);
+        let database = data.join(DATABASE_NAME);
+        let before = digest_file(&database).unwrap();
+        let backup = scratch.path().join("backup");
+        let store = Store::open_read_only(&data).unwrap();
+        let report = create(&store, &backup).unwrap();
+        assert_eq!(report.schema_version, 9);
+        drop(store);
+        assert_eq!(digest_file(&database).unwrap(), before);
+        let version = check_database(&database).unwrap();
+        assert_eq!(version, 9);
+    }
+
+    #[test]
+    fn backup_and_restore_keep_file_modes() {
+        let (scratch, store, data) = seeded("modes");
+        let script = data.join("skills/sample-skill/run.sh");
+        fs::write(&script, "#!/bin/sh\n").unwrap();
+        set_file_mode(&script, 0o755).unwrap();
+        let backup = scratch.path().join("backup");
+        create(&store, &backup).unwrap();
+        drop(store);
+
+        let dest = scratch.path().join("restore");
+        restore(&backup, &dest).unwrap();
+        let restored = dest.join("skills/sample-skill/run.sh");
+        assert_eq!(fs::metadata(&restored).unwrap().permissions().mode() & 0o777, 0o755);
     }
 
     #[test]
@@ -584,7 +697,7 @@ mod tests {
         OpenOptions::new().write(true).open(&database).unwrap().set_len(length / 2).unwrap();
         assert!(check_database(&database).is_err());
         let error = verify(&backup).unwrap_err();
-        assert!(error.to_string().contains("integrity"), "{error}");
+        assert!(error.to_string().contains("checksum") || error.to_string().contains("bytes"), "{error}");
     }
 
     #[test]
@@ -594,10 +707,64 @@ mod tests {
         create(&store, &backup).unwrap();
         let manifest_path = backup.join(MANIFEST_NAME);
         let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
-        manifest["schema_version"] = serde_json::json!(running_schema_version().unwrap() + 1);
+        manifest["schema_version"] = serde_json::json!(SCHEMA_VERSION + 1);
         fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
         let error = verify(&backup).unwrap_err();
         assert!(error.to_string().contains("newer Feeder"), "{error}");
+    }
+
+    #[test]
+    fn verify_rejects_a_manifest_path_listed_twice() {
+        let (scratch, store, _data) = seeded("duplicate-path");
+        let backup = scratch.path().join("backup");
+        create(&store, &backup).unwrap();
+        let manifest_path = backup.join(MANIFEST_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entries = manifest["entries"].as_array_mut().unwrap();
+        let mut duplicate = entries.iter().find(|entry| entry["kind"] == serde_json::json!("dir")).cloned().expect("a folder entry");
+        duplicate["path"] = serde_json::json!(format!("{}/.", duplicate["path"].as_str().unwrap()));
+        entries.push(duplicate);
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        let error = verify(&backup).unwrap_err();
+        assert!(error.to_string().contains("twice"), "{error}");
+    }
+
+    #[test]
+    fn verify_rejects_a_manifest_path_outside_the_layout() {
+        let (scratch, store, _data) = seeded("foreign-path");
+        let backup = scratch.path().join("backup");
+        create(&store, &backup).unwrap();
+        let manifest_path = backup.join(MANIFEST_NAME);
+        let mut manifest: serde_json::Value = serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        let entries = manifest["entries"].as_array_mut().unwrap();
+        let mut extra = entries.iter().find(|entry| entry["path"] == serde_json::json!(DATABASE_NAME)).cloned().expect("a database entry");
+        extra["path"] = serde_json::json!("hooks/start.sh");
+        entries.push(extra);
+        fs::write(&manifest_path, serde_json::to_vec_pretty(&manifest).unwrap()).unwrap();
+        let error = verify(&backup).unwrap_err();
+        assert!(error.to_string().contains("outside a Feeder data folder"), "{error}");
+    }
+
+    #[test]
+    fn create_refuses_a_destination_that_resolves_into_the_data_folder() {
+        let (scratch, store, _data) = seeded("create-containment");
+        fs::create_dir_all(scratch.path().join("other")).unwrap();
+        let dest = scratch.path().join("other/../data/backup");
+        let error = create(&store, &dest).unwrap_err();
+        assert!(error.to_string().contains("outside the Feeder data folder"), "{error}");
+    }
+
+    #[test]
+    fn restore_refuses_a_destination_that_resolves_into_the_live_folder() {
+        let (scratch, store, data) = seeded("live-containment");
+        let backup = scratch.path().join("backup");
+        create(&store, &backup).unwrap();
+        fs::create_dir_all(scratch.path().join("other")).unwrap();
+        let source = resolve(&backup).unwrap();
+        let dest = resolve(&scratch.path().join("other/../data/restore")).unwrap();
+        let live = resolve(&data).unwrap();
+        let error = check_restore_paths(&source, &dest, &live).unwrap_err();
+        assert!(error.to_string().contains("Feeder data folder"), "{error}");
     }
 
     #[test]
@@ -610,6 +777,7 @@ mod tests {
         fs::write(dest.join("keep.txt"), "keep").unwrap();
         let error = restore(&backup, &dest).unwrap_err();
         assert!(error.to_string().contains("not empty"), "{error}");
+        assert!(error.to_string().contains("keep.txt"), "{error}");
         assert_eq!(fs::read_to_string(dest.join("keep.txt")).unwrap(), "keep");
     }
 }

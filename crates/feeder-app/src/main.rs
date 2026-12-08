@@ -311,6 +311,10 @@ pub struct State {
     pending_failed: Vec<(watch::FailedWrite, Option<String>)>,
 }
 
+fn failed_load_keeps_content(error: bool, was_loaded: bool) -> bool {
+    error && was_loaded
+}
+
 impl State {
     pub(crate) fn new() -> State {
         State {
@@ -960,46 +964,78 @@ impl State {
         self.projects.iter().filter(|p| p.unseen()).count()
     }
 
-    fn restore_failed(&mut self, failed: watch::FailedWrite, error: Option<String>, tx: &mut Tx) {
+    fn needs_failed_retry(&self, failed: &watch::FailedWrite) -> bool {
         if self.editors.is_open() || self.notebook.editor.is_some() {
-            self.pending_failed.push((failed, error));
-            return;
+            return true;
         }
+        match failed {
+            watch::FailedWrite::Task { .. } => self.planner.composer.is_some(),
+            watch::FailedWrite::Rename { project_id, .. } => self.nav.open != Some(*project_id),
+            watch::FailedWrite::Brief { project_id, .. } => self.nav.open != Some(*project_id),
+            _ => false,
+        }
+    }
+
+    fn restore_draft(&mut self, failed: watch::FailedWrite, error: Option<String>) -> Option<String> {
         match failed {
             watch::FailedWrite::Reply { update_id, body } => {
                 let mut edit = TextEdit::new(&body);
                 edit.focused = true;
                 self.editors.reply_draft = edit;
                 self.editors.replying_to = Some(update_id);
-                tx.focus_when_shown(format!("reply-input-{update_id}"), false);
+                Some(format!("reply-input-{update_id}"))
             }
             watch::FailedWrite::EditUpdate { update_id, body } => {
                 let mut edit = TextEdit::new(&body);
                 edit.focused = true;
                 self.editors.edit_update_body = edit;
                 self.editors.editing_update = Some(update_id);
-                tx.focus_when_shown(format!("edit-body-{update_id}"), false);
+                Some(format!("edit-body-{update_id}"))
             }
             watch::FailedWrite::Brief { project_id, body } => {
                 let mut edit = TextEdit::new(body.as_deref().unwrap_or(""));
                 edit.focused = true;
                 self.editors.brief_draft = edit;
                 self.editors.brief_editing = Some(project_id);
-                tx.focus_when_shown("brief-input", false);
+                Some("brief-input".to_string())
+            }
+            watch::FailedWrite::Rename { name, .. } => {
+                let mut edit = TextEdit::new(&name);
+                edit.focused = true;
+                self.editors.editing = Some(edit);
+                Some("rename".to_string())
+            }
+            watch::FailedWrite::Task { title, status } => {
+                self.planner.composer = Some(status);
+                self.planner.draft = TextEdit::new(&title);
+                self.planner.source = None;
+                self.planner.task_menu = None;
+                self.nav.tab = Tab::Tasks;
+                Some("planner-task-draft".to_string())
             }
             watch::FailedWrite::CreatePage(draft) => {
                 self.notebook.pending_open_created = false;
                 self.notebook.editor = Some(notebook::Editor::from_failed_draft(None, draft, error));
                 self.notebook.open = None;
                 self.nav.tab = Tab::Notebook;
-                tx.focus_when_shown("nb-f-title", false);
+                Some("nb-f-title".to_string())
             }
             watch::FailedWrite::RevisePage { id, draft } => {
                 self.notebook.editor = Some(notebook::Editor::from_failed_draft(Some(id), draft, error));
                 self.notebook.open = None;
                 self.nav.tab = Tab::Notebook;
-                tx.focus_when_shown("nb-f-title", false);
+                Some("nb-f-title".to_string())
             }
+        }
+    }
+
+    fn restore_failed(&mut self, failed: watch::FailedWrite, error: Option<String>, tx: &mut Tx) {
+        if self.needs_failed_retry(&failed) {
+            self.pending_failed.push((failed, error));
+            return;
+        }
+        if let Some(key) = self.restore_draft(failed, error) {
+            tx.focus_when_shown(key, false);
         }
     }
 
@@ -1333,8 +1369,11 @@ impl State {
         if snap.error.is_none() && snap.projects.is_empty() && !self.settings.onboarding_skipped && self.nav.onboarding_step.is_none() {
             self.nav.onboarding_step = Some(OnboardingStep::Connect);
         }
-        self.projects = snap.projects;
-        self.timeline = snap.timeline;
+        let load_failed = failed_load_keeps_content(snap.error.is_some(), was_loaded);
+        if !load_failed {
+            self.projects = snap.projects;
+            self.timeline = snap.timeline;
+        }
         self.timeline_limit = snap.timeline_limit;
         if let Some(skills) = snap.skills {
             let wake = self.wake.clone();
@@ -1392,10 +1431,12 @@ impl State {
             self.notebook.chat.in_flight_changes.retain(|cid| g.changes.iter().find(|c| c.id == *cid).is_some_and(|c| !c.is_reverted()));
             self.notebook.gardener = g;
         }
-        self.replies = snap.replies;
-        self.review_statuses = snap.review_statuses;
-        self.search.snapshot_query = snap.search_query;
-        self.search.hits = snap.search_hits;
+        if !load_failed {
+            self.replies = snap.replies;
+            self.review_statuses = snap.review_statuses;
+            self.search.snapshot_query = snap.search_query;
+            self.search.hits = snap.search_hits;
+        }
         self.error = snap.error;
         self.loaded = true;
         self.reconcile_home_filter();
@@ -1437,7 +1478,7 @@ impl State {
         if let Some(url) = self.pending_url.take() {
             self.open_feeder_url(&url);
         }
-        if snap.want.project == self.nav.open && snap.want.project.is_some() {
+        if !load_failed && snap.want.project == self.nav.open && snap.want.project.is_some() {
             self.feed = snap.feed;
             self.nav.feed_for = snap.want.project;
             if self.error.is_none()
@@ -1769,7 +1810,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feeder_core::{Orb, Project};
+    use feeder_core::{Orb, Project, TaskStatus};
 
     fn sample_summary(id: i64, slug: &str, name: &str) -> ProjectSummary {
         ProjectSummary {
@@ -1816,6 +1857,74 @@ mod tests {
             attention_dismissed_at: None,
             via: None,
         }
+    }
+
+    #[test]
+    fn a_second_failed_draft_waits_instead_of_overwriting_the_first() {
+        let mut s = State::new();
+        let first = watch::FailedWrite::Reply { update_id: 10, body: "first draft".into() };
+        let second = watch::FailedWrite::Reply { update_id: 11, body: "second draft".into() };
+
+        assert!(!s.needs_failed_retry(&first));
+        assert_eq!(s.restore_draft(first, None).as_deref(), Some("reply-input-10"));
+        assert_eq!(s.editors.reply_draft.text, "first draft");
+
+        assert!(s.needs_failed_retry(&second), "the editor slot already holds another draft");
+        s.pending_failed.push((second, None));
+        assert_eq!(s.editors.reply_draft.text, "first draft", "the visible draft is untouched");
+
+        s.editors.close();
+        let queued = std::mem::take(&mut s.pending_failed);
+        assert_eq!(queued.len(), 1);
+        let (failed, error) = queued.into_iter().next().expect("the second draft is queued");
+        assert!(!s.needs_failed_retry(&failed));
+        assert_eq!(s.restore_draft(failed, error).as_deref(), Some("reply-input-11"));
+        assert_eq!(s.editors.reply_draft.text, "second draft");
+    }
+
+    #[test]
+    fn a_failed_task_title_comes_back_into_the_composer() {
+        let mut s = State::new();
+        let failed = watch::FailedWrite::Task { title: "Ship the fix".into(), status: TaskStatus::Doing };
+        assert!(!s.needs_failed_retry(&failed));
+        assert_eq!(s.restore_draft(failed, None).as_deref(), Some("planner-task-draft"));
+        assert_eq!(s.planner.composer, Some(TaskStatus::Doing));
+        assert_eq!(s.planner.draft.text, "Ship the fix");
+        assert_eq!(s.nav.tab, Tab::Tasks);
+    }
+
+    #[test]
+    fn a_failed_task_waits_while_another_task_draft_is_open() {
+        let mut s = State::new();
+        s.planner.composer = Some(TaskStatus::Todo);
+        s.planner.draft = TextEdit::new("still typing this one");
+        let failed = watch::FailedWrite::Task { title: "older attempt".into(), status: TaskStatus::Doing };
+        assert!(s.needs_failed_retry(&failed));
+        assert_eq!(s.planner.draft.text, "still typing this one");
+        assert_eq!(s.planner.composer, Some(TaskStatus::Todo));
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_typed_name_on_screen() {
+        let mut s = State::new();
+        s.projects.push(sample_summary(2, "beta", "Beta"));
+        s.nav.open = Some(2);
+
+        let failed = watch::FailedWrite::Rename { project_id: 2, name: "Beta Two".into() };
+        assert!(!s.needs_failed_retry(&failed));
+        assert_eq!(s.restore_draft(failed, None).as_deref(), Some("rename"));
+        assert_eq!(s.editors.editing.as_ref().map(|edit| edit.text.as_str()), Some("Beta Two"));
+
+        s.editors.close();
+        let elsewhere = watch::FailedWrite::Rename { project_id: 7, name: "Gamma".into() };
+        assert!(s.needs_failed_retry(&elsewhere), "a rename waits until its own project is back on screen");
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_projects_already_on_screen() {
+        assert!(failed_load_keeps_content(true, true));
+        assert!(!failed_load_keeps_content(true, false));
+        assert!(!failed_load_keeps_content(false, true));
     }
 
     #[test]

@@ -114,10 +114,9 @@ impl Server {
         let project = non_empty(parsed.project);
         let project_path = non_empty(parsed.project_path);
         let store = self.open_store()?;
-        let scoped_project = if project.is_some() || project_path.is_some() {
-            self.resolve_project(&store, project.as_deref(), project_path.as_deref(), false)?
-        } else {
-            None
+        let scoped_project = match self.explicit_project_id(&store, project, project_path)? {
+            Some(id) => Some(store.project(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no project {id}"))?),
+            None => None,
         };
         let filter = PageFilter { kind, topic, tag, project_id: None, include_archived: parsed.include_archived.unwrap_or(false) };
         let hits = match &scoped_project {
@@ -203,8 +202,8 @@ impl Server {
         };
         let project_id = if shared {
             None
-        } else if project.is_some() || project_path.is_some() {
-            self.resolve_project(&store, project.as_deref(), project_path.as_deref(), false)?.map(|p| p.id)
+        } else if let Some(id) = self.explicit_project_id(&store, project, project_path)? {
+            Some(id)
         } else if let Some(pid) = update_project_id {
             Some(pid)
         } else {
@@ -244,7 +243,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "search_library",
-            "description": "Search Feeder's shared Markdown Library across projects (or filter to one project plus shared notes). Omit query to browse. Returns titles and excerpts only; open full notes with read_library.",
+            "description": "Search the shared Library across projects or one project plus shared notes. Omit query to browse. Returns titles and excerpts; open notes with read_library.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -263,7 +262,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_library",
-            "description": "Read one (`id`) or up to 5 (`ids`) Library notes in full Markdown.",
+            "description": "Read one (`id`) or up to 5 (`ids`) Library notes.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -276,7 +275,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "flag_knowledge",
-            "description": "Search the Library first. Flag missing, wrong or outdated knowledge for Curator, with a full Markdown draft in `suggestion`.",
+            "description": "Search the Library first. Flag missing, wrong or outdated knowledge for Curator with a lesson draft in `suggestion`.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -285,7 +284,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "note": { "type": "string", "description": "What is missing or wrong (4-2000 chars)." },
                     "page_id": { "type": "integer" },
                     "update_id": { "type": "integer" },
-                    "suggestion": { "type": "string", "description": "Full Markdown lesson draft (<= 10,000 chars)." },
+                    "suggestion": { "type": "string", "description": "Lesson draft (<= 10,000 chars)." },
                     "project": project_schema(),
                     "project_path": project_path_schema(),
                     "shared": { "type": "boolean" },
@@ -423,6 +422,8 @@ mod tests {
         assert!(err.contains("unknown kind"), "{err}");
         let err = expect_err(server.library_call("search_library", &json!({ "querry": "x" })));
         assert!(err.contains("unknown field"), "{err}");
+        let err = expect_err(server.library_call("search_library", &json!({ "project": "Nope" })));
+        assert!(err.contains("no project called Nope"), "{err}");
     }
 
     #[test]
@@ -445,6 +446,11 @@ mod tests {
 
         let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "page_id": 999 })));
         assert_eq!(err, "no Library note 999");
+
+        let err = expect_err(server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "project": "Nope" })));
+        assert!(err.contains("no project called Nope"), "{err}");
+        let store = Store::open(home.path()).unwrap();
+        assert!(store.flags(None, 50).unwrap().is_empty(), "an unresolved project must not file a shared flag");
 
         let accepted = server.library_call("flag_knowledge", &json!({ "note": "A long enough note", "page_id": page.id })).unwrap();
         assert_eq!(accepted.data["page_id"], json!(page.id));

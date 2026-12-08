@@ -19,8 +19,11 @@ pub(crate) fn run(dir: &Path, verify: bool) -> CliResult<()> {
         );
         return Ok(());
     }
-    let store = Store::open_default()?;
-    feeder_gardener::migrate(&store)?;
+    let root = feeder_core::data_dir();
+    if !root.join("feeder.db").is_file() {
+        return Err("there is no Feeder data folder to back up yet; open Feeder once first".into());
+    }
+    let store = Store::open_read_only(&root)?;
     let report = backup::create(&store, dir)?;
     println!(
         "Backed up {} ({} bytes) to {} with schema {}.",

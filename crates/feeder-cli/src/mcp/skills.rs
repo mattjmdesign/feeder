@@ -21,6 +21,7 @@ const TTL_MS: u32 = 5_000;
 const DEFAULT_MATCHES: usize = 8;
 const MAX_LISTED: usize = 200;
 const OVERVIEW_NAMES: usize = 10;
+const MAX_TOOL_TEXT_BYTES: usize = 96 * 1024;
 pub(super) const TASK_SKILLS: usize = 3;
 
 #[derive(Deserialize)]
@@ -172,7 +173,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "list_skills",
-            "description": "Find skills: `query` ranks matches for a task, `package` lists a package, neither gives an overview.",
+            "description": "Find skills: `query` ranks a task, `package` lists one, neither gives an overview.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -186,7 +187,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill",
-            "description": "Load one skill's SKILL.md and its file manifest. Open supporting files with read_skill_file.",
+            "description": "Load a skill's SKILL.md and file manifest. Open files with read_skill_file.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -197,13 +198,13 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill_file",
-            "description": "Read one file inside a skill. Use the relative path from read_skill's file list, or the skill:// URI from the manifest.",
+            "description": "Read one file inside a skill by relative path or skill:// URI.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "name": { "type": "string" },
-                    "path": { "type": "string", "description": "Relative path, e.g. references/checklist.md." }
+                    "path": { "type": "string", "description": "Relative path, e.g. references/check.md." }
                 },
                 "required": ["name", "path"]
             },
@@ -211,7 +212,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "skills_status",
-            "description": "Check installed skills against their upstream folders: current, update available, locally edited, missing, or manual.",
+            "description": "Check installed skills against upstream folders: current, update available, edited, missing or manual.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -223,26 +224,26 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "manage_skills",
-            "description": "Install from a folder or every agent folder, update from upstream, remove, or create a skill.",
+            "description": "Install from a folder or every agent folder, update, remove, or create a skill.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "action": { "type": "string", "enum": ["install", "update", "remove", "create"] },
                     "name": { "type": "string", "description": "Skill name for remove or create." },
-                    "path": { "type": "string", "description": "Skill or package folder for install. Defaults to every detected agent folder." },
+                    "path": { "type": "string", "description": "Skill or package folder for install. Default: every agent folder." },
                     "force": { "type": "boolean", "description": "Replace conflicts or local edits." },
                     "description": { "type": "string", "description": "For create." },
                     "body": { "type": "string", "description": "For create: Markdown instructions." },
                     "files": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
-                        "description": "For create: supporting text files by relative path."
+                        "description": "For create: text files by relative path."
                     },
                     "skip": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "For install: skip source folders whose path contains this text."
+                        "description": "For install: skip source folders whose path contains this."
                     }
                 },
                 "required": ["action"]
@@ -380,15 +381,18 @@ impl Server {
         ensure_shared(&store, &parsed.name)?;
         let manifest = store.skill_manifest(&parsed.name).map_err(|e| e.to_string())?;
         let content = store.read_skill_file(&parsed.name, SKILL_FILE).map_err(|e| e.to_string())?;
+        let size = content.bytes.len();
         let instructions = String::from_utf8(content.bytes).map_err(|_| format!("{} is not valid UTF-8", SKILL_FILE))?;
         let supporting: Vec<&str> = manifest.files.iter().map(|file| file.path.as_str()).filter(|path| *path != SKILL_FILE).collect();
         let text =
             if supporting.is_empty() { instructions } else { format!("{instructions}\n\nFiles in this skill: {}", supporting.join(", ")) };
+        if text.len() > MAX_TOOL_TEXT_BYTES {
+            return Err(text_budget_error(SKILL_FILE, size));
+        }
         let mut event = self.skill_event(SkillEventKind::Read);
         event.skill = Some(parsed.name.clone());
         self.log_skill_event(&store, event, started);
-        let mut data = entry_json(&manifest);
-        data["text"] = json!(text);
+        let data = entry_json(&manifest);
         Ok(ToolOutput::text(text, data))
     }
 
@@ -403,23 +407,24 @@ impl Server {
         let store = self.open_store()?;
         ensure_shared(&store, &parsed.name)?;
         let content = store.read_skill_file(&parsed.name, &path).map_err(|e| e.to_string())?;
-        let mut event = self.skill_event(SkillEventKind::ReadFile);
-        event.skill = Some(parsed.name.clone());
-        event.detail = Some(path.clone());
-        self.log_skill_event(&store, event, started);
         let size = content.bytes.len();
         let (text, data) = match String::from_utf8(content.bytes) {
-            Ok(text) => {
-                (text.clone(), json!({ "name": parsed.name, "path": path, "mimeType": content.mime_type, "size": size, "text": text }))
-            }
+            Ok(text) => (text, json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size })),
             Err(bytes) => {
                 let encoded = feed::base64_encode(bytes.as_bytes());
                 (
                     format!("[{} · {size} bytes, binary]\n{encoded}", content.mime_type),
-                    json!({ "name": parsed.name, "path": path, "mimeType": content.mime_type, "size": size, "blob": encoded }),
+                    json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size }),
                 )
             }
         };
+        if text.len() > MAX_TOOL_TEXT_BYTES {
+            return Err(text_budget_error(&path, size));
+        }
+        let mut event = self.skill_event(SkillEventKind::ReadFile);
+        event.skill = Some(parsed.name.clone());
+        event.detail = Some(path.clone());
+        self.log_skill_event(&store, event, started);
         Ok(ToolOutput::text(text, data))
     }
 
@@ -673,6 +678,10 @@ fn ensure_shared(store: &Store, name: &str) -> Result<(), String> {
     }
 }
 
+fn text_budget_error(path: &str, size: usize) -> String {
+    format!("`{path}` is {size} bytes; the MCP text budget is {} KiB. Open it in the Skills tab.", MAX_TOOL_TEXT_BYTES / 1024)
+}
+
 struct Listing {
     text: String,
     data: Value,
@@ -822,6 +831,42 @@ mod tests {
     }
 
     #[test]
+    fn oversized_skill_text_is_refused_by_the_mcp_budget() {
+        let store_dir = TempDir::new("mcp-skills-budget-store");
+        let work_dir = TempDir::new("mcp-skills-budget-work");
+        let root = work_dir.path().join("big-files");
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::write(root.join(SKILL_FILE), "---\nname: big-files\ndescription: Use when checking the text budget.\n---\n\n# Big\n")
+            .unwrap();
+        std::fs::write(root.join("references/large.md"), "x".repeat(MAX_TOOL_TEXT_BYTES + 1)).unwrap();
+        let mut server = Server::new(None, work_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        let installed = call(&mut server, "manage_skills", json!({ "action": "install", "path": root }));
+        assert_eq!(installed.pointer("/result/isError"), Some(&json!(false)), "{installed}");
+
+        let refused = call(&mut server, "read_skill_file", json!({ "name": "big-files", "path": "references/large.md" }));
+        assert_eq!(refused.pointer("/result/isError"), Some(&json!(true)), "{refused}");
+        assert!(text(&refused).contains("MCP text budget is 96 KiB"), "{}", text(&refused));
+
+        let skill = call(&mut server, "read_skill", json!({ "name": "big-files" }));
+        assert_eq!(skill.pointer("/result/isError"), Some(&json!(false)), "{skill}");
+        assert!(skill.pointer("/result/structuredContent/text").is_none());
+
+        let body_root = work_dir.path().join("big-body");
+        std::fs::create_dir_all(&body_root).unwrap();
+        let body = format!(
+            "---\nname: big-body\ndescription: Use when checking an oversized body.\n---\n\n{}",
+            "y".repeat(MAX_TOOL_TEXT_BYTES + 1)
+        );
+        std::fs::write(body_root.join(SKILL_FILE), body).unwrap();
+        let installed_body = call(&mut server, "manage_skills", json!({ "action": "install", "path": body_root }));
+        assert_eq!(installed_body.pointer("/result/isError"), Some(&json!(false)), "{installed_body}");
+
+        let refused_body = call(&mut server, "read_skill", json!({ "name": "big-body" }));
+        assert_eq!(refused_body.pointer("/result/isError"), Some(&json!(true)), "{refused_body}");
+        assert!(text(&refused_body).contains("MCP text budget is 96 KiB"), "{}", text(&refused_body));
+    }
+
+    #[test]
     fn skills_round_trip_through_tools_and_the_official_extension() {
         let store_dir = TempDir::new("mcp-skills-store");
         let work_dir = TempDir::new("mcp-skills-work");
@@ -849,11 +894,12 @@ mod tests {
         assert!(text(&read).contains("# My skill"));
         assert!(text(&read).contains("Files in this skill: references/check.md"));
         assert_eq!(read.pointer("/result/structuredContent/resources/1/size"), Some(&json!(10)));
-        assert_eq!(read.pointer("/result/structuredContent/text").and_then(Value::as_str), Some(text(&read)));
+        assert!(read.pointer("/result/structuredContent/text").is_none(), "the body belongs in the text block only");
 
         let file = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "references/check.md" }));
         assert_eq!(text(&file), "check one\n");
-        assert_eq!(file.pointer("/result/structuredContent/text").and_then(Value::as_str), Some("check one\n"));
+        assert!(file.pointer("/result/structuredContent/text").is_none(), "the body belongs in the text block only");
+        assert_eq!(file.pointer("/result/structuredContent/size"), Some(&json!(10)));
         assert_eq!(file.pointer("/result/structuredContent/path"), Some(&json!("references/check.md")));
         let by_uri = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "skill://my-skill/references/check.md" }));
         assert_eq!(text(&by_uri), "check one\n");

@@ -5,7 +5,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
 use crate::{DetectedProject, Error, Orb, Result, now_ms, parse_attention, reject_control_chars, slugify, validate_body};
 
@@ -300,14 +300,61 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
+
+fn unsupported_schema(version: i64) -> Error {
+    Error::Invalid(format!(
+        "this data folder was written by a newer Feeder (schema {version}, this version reads schema {SCHEMA_VERSION}); install that version to open it"
+    ))
+}
+
+fn stored_schema_version(path: &Path) -> Option<i64> {
+    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    conn.query_row("PRAGMA user_version", [], |row| row.get(0)).ok()
+}
+
+fn duplicate_relay_identity(conn: &Connection) -> Result<Option<String>> {
+    for (table, label) in [("tasks", "to-dos"), ("calendar_events", "calendar events")] {
+        let query = format!(
+            "SELECT lower(source) || ' / ' || external_id FROM {table} \
+             WHERE source IS NOT NULL AND external_id IS NOT NULL \
+             GROUP BY lower(source), external_id HAVING COUNT(*) > 1 LIMIT 1"
+        );
+        let duplicate = conn.query_row(&query, [], |row| row.get::<_, String>(0)).optional()?;
+        if let Some(identity) = duplicate {
+            return Ok(Some(format!("two {label} share the relay identity {identity}")));
+        }
+    }
+    Ok(None)
+}
+
+fn duplicate_relay_error(identity: &str) -> Error {
+    Error::Invalid(format!("{identity}; delete the duplicate rows and open Feeder again"))
+}
 
 impl Store {
     pub fn open_default() -> Result<Store> {
         Store::open(&data_dir())
     }
 
+    pub fn open_read_only(dir: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(dir.join("feeder.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(unsupported_schema(version));
+        }
+        Ok(Store { conn, dir: dir.to_path_buf(), curator_ready: Cell::new(false) })
+    }
+
     pub fn open(dir: &Path) -> Result<Store> {
+        let database = dir.join("feeder.db");
+        if let Some(version) = stored_schema_version(&database)
+            && version > SCHEMA_VERSION
+        {
+            return Err(unsupported_schema(version));
+        }
         let media = dir.join("media");
         std::fs::create_dir_all(&media)?;
         #[cfg(unix)]
@@ -316,10 +363,13 @@ impl Store {
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             let _ = std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700));
         }
-        let conn = Connection::open(dir.join("feeder.db"))?;
+        let conn = Connection::open(&database)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version > SCHEMA_VERSION {
+            return Err(unsupported_schema(version));
+        }
         if version < SCHEMA_VERSION {
             conn.pragma_update(None, "journal_mode", "WAL")?;
             let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -340,10 +390,13 @@ impl Store {
         for (column, definition) in [("meeting_url", "TEXT"), ("color", "TEXT"), ("removed_at", "INTEGER")] {
             ensure_column(&conn, "calendar_events", column, definition)?;
         }
-        let _ = conn.execute_batch(
+        if let Some(identity) = duplicate_relay_identity(&conn)? {
+            return Err(duplicate_relay_error(&identity));
+        }
+        conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
-        );
+        )?;
         Ok(Store { conn, dir: dir.to_path_buf(), curator_ready: Cell::new(false) })
     }
 
@@ -2445,6 +2498,39 @@ mod tests {
         let mode = std::fs::metadata(&posted.media[0].path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
 
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn open_refuses_a_store_written_by_a_newer_feeder() {
+        let (store, dir) = temp_store("newer-schema");
+        store.connection().execute_batch(&format!("PRAGMA user_version = {}", SCHEMA_VERSION + 1)).unwrap();
+        drop(store);
+        let database = dir.join("feeder.db");
+        let before = std::fs::read(&database).unwrap();
+        let error = Store::open(&dir).err().expect("a newer store must fail to open");
+        assert!(error.to_string().contains("newer Feeder"), "{error}");
+        assert_eq!(std::fs::read(&database).unwrap(), before);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn open_reports_duplicate_relay_identities() {
+        let (store, dir) = temp_store("duplicate-relay");
+        store.connection().execute_batch("DROP INDEX tasks_by_external_ci").unwrap();
+        for _ in 0..2 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO tasks (title, source, external_id, created_at, updated_at) VALUES ('Same task', 'Codex', 'abc', 0, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        drop(store);
+        let error = Store::open(&dir).err().expect("a store with duplicate rows must fail to open");
+        assert!(error.to_string().contains("relay identity"), "{error}");
+        assert!(error.to_string().contains("codex / abc"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

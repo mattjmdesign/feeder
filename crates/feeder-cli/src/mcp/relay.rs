@@ -115,32 +115,61 @@ impl Server {
             });
         }
         let missing_ids = drafts.iter().filter(|task| task.source.is_some() && task.external_id.is_none()).count();
+        let asked: Vec<Option<TaskStatus>> = drafts.iter().map(|task| task.status).collect();
         let results = store.add_tasks(drafts).map_err(|e| e.to_string())?;
         let mut created = Vec::new();
         let mut updated = Vec::new();
+        let mut kept_removed = Vec::new();
+        let mut kept_done = Vec::new();
         let mut tasks = Vec::new();
-        for (task, is_new) in results {
-            if is_new {
-                created.push(task.id);
-            } else {
-                updated.push(task.id);
+        for ((task, outcome), asked) in results.into_iter().zip(asked) {
+            match outcome {
+                EventOutcome::Created => created.push(task.id),
+                EventOutcome::Updated => {
+                    updated.push(task.id);
+                    if task.status == TaskStatus::Done && matches!(asked, Some(TaskStatus::Todo | TaskStatus::Doing)) {
+                        kept_done.push(task.id);
+                    }
+                }
+                EventOutcome::KeptRemoved => {
+                    kept_removed.push(task.id);
+                    continue;
+                }
             }
             tasks.push(task_json(&task));
         }
-        let text = if tasks.is_empty() {
+        let text = if created.len() + updated.len() + kept_removed.len() == 0 {
             "No tasks supplied.".to_string()
         } else {
-            let warning = if missing_ids > 0 {
-                format!(
+            let mut text = format!("Added {} {}. Updated {}.", created.len(), plural(created.len(), "task"), updated.len());
+            if !kept_removed.is_empty() {
+                let _ =
+                    write!(text, " Kept {} {} hidden that you removed in Feeder.", kept_removed.len(), plural(kept_removed.len(), "task"));
+            }
+            if !kept_done.is_empty() {
+                let _ = write!(text, " Kept {} {} done that you completed in Feeder.", kept_done.len(), plural(kept_done.len(), "task"));
+            }
+            if missing_ids > 0 {
+                let _ = write!(
+                    text,
                     "\n{missing_ids} {} no external_id, so the next relay will add a duplicate instead of updating it.",
                     plural(missing_ids, "task has")
-                )
-            } else {
-                String::new()
-            };
-            format!("Added {} {}. Updated {}.{}{warning}", created.len(), plural(created.len(), "task"), updated.len(), unmatched.hint())
+                );
+            }
+            text.push_str(&unmatched.hint());
+            text
         };
-        Ok(ToolOutput::text(text, json!({ "created": created, "updated": updated, "tasks": tasks, "unmatched_projects": unmatched.names })))
+        Ok(ToolOutput::text(
+            text,
+            json!({
+                "created": created,
+                "updated": updated,
+                "kept_removed": kept_removed,
+                "kept_done": kept_done,
+                "tasks": tasks,
+                "unmatched_projects": unmatched.names
+            }),
+        ))
     }
 
     fn add_calendar_events(&self, args: &Value) -> Result<ToolOutput, String> {
@@ -162,7 +191,7 @@ impl Server {
                 location: input.location,
                 starts_at,
                 ends_at,
-                all_day: input.all_day.unwrap_or(false),
+                all_day: input.all_day,
                 project_id,
                 task_id: input.task_id,
                 url: input.url,
@@ -326,6 +355,9 @@ fn timestamp_arg(value: Option<&Value>, field: &str) -> Result<Option<i64>, Stri
         return Ok(None);
     }
     if let Some(ms) = value.as_i64() {
+        if (1_000_000_000..1_000_000_000_000).contains(&ms.unsigned_abs()) {
+            return Err(format!("`{field}` looks like epoch seconds; send epoch milliseconds"));
+        }
         return Ok(Some(ms));
     }
     let text = value.as_str().ok_or_else(|| format!("`{field}` must be an ISO 8601 date or epoch milliseconds"))?;
@@ -729,5 +761,115 @@ mod tests {
 
         let workspace = server.relay_call("get_workspace", &json!({})).unwrap();
         assert_eq!(workspace.data["tasks"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_removed_relayed_task_is_reported_as_kept_hidden() {
+        let dir = TempDir::new("relay-task-tombstone");
+        let server = server(&dir);
+        let added = server
+            .relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "Stale", "external_id": "lin-7" }] }))
+            .unwrap();
+        let id = added.data["created"][0].as_i64().unwrap();
+        server.open_store().unwrap().delete_task(id).unwrap();
+
+        let again = server
+            .relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "Stale", "external_id": "lin-7" }] }))
+            .unwrap();
+        assert_eq!(again.data["kept_removed"], json!([id]));
+        assert_eq!(again.data["updated"], json!([]));
+        assert!(again.data["tasks"].as_array().unwrap().is_empty());
+        assert!(again.text.contains("Kept 1 task hidden"), "{}", again.text);
+
+        let workspace = server.relay_call("get_workspace", &json!({})).unwrap();
+        assert!(workspace.data["tasks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_relayed_todo_keeps_the_task_the_user_completed() {
+        let dir = TempDir::new("relay-task-done");
+        let server = server(&dir);
+        let added = server
+            .relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "Send the deck", "external_id": "asana-9" }] }))
+            .unwrap();
+        let id = added.data["created"][0].as_i64().unwrap();
+        server.open_store().unwrap().set_task_status(id, TaskStatus::Done).unwrap();
+
+        let again = server
+            .relay_call(
+                "add_tasks",
+                &json!({ "source": "Work Claude", "tasks": [{ "title": "Send the deck", "status": "todo", "external_id": "asana-9" }] }),
+            )
+            .unwrap();
+        assert_eq!(again.data["kept_done"], json!([id]));
+        assert_eq!(again.data["tasks"][0]["status"], "done");
+        assert!(again.data["tasks"][0]["completed_at"].is_i64());
+        assert!(again.text.contains("Kept 1 task done"), "{}", again.text);
+    }
+
+    #[test]
+    fn an_unknown_task_link_refuses_the_whole_batch() {
+        let dir = TempDir::new("relay-task-link");
+        let server = server(&dir);
+        let bad = server.relay_call(
+            "add_calendar_events",
+            &json!({ "source": "Work Claude", "events": [
+                { "title": "Focus", "starts_at": 1_000, "ends_at": 2_000, "external_id": "e-1" },
+                { "title": "Linked", "starts_at": 3_000, "ends_at": 4_000, "external_id": "e-2", "task_id": 99999 }
+            ] }),
+        );
+        let Err(message) = bad else {
+            panic!("an unknown task link is refused");
+        };
+        assert!(message.contains("no task 99999"), "{message}");
+
+        let workspace = server.relay_call("get_workspace", &json!({})).unwrap();
+        assert!(workspace.data["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn epoch_seconds_are_refused_for_tasks_and_events() {
+        let dir = TempDir::new("relay-seconds");
+        let server = server(&dir);
+        let task = server
+            .relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "Due soon", "due_at": 1_765_000_000 }] }));
+        let Err(task_error) = task else {
+            panic!("epoch seconds are refused");
+        };
+        assert!(task_error.contains("send epoch milliseconds"));
+        let event = server.relay_call(
+            "add_calendar_events",
+            &json!({ "source": "Work Claude", "events": [{ "title": "Sync", "starts_at": 1_765_000_000, "ends_at": 1_765_003_600 }] }),
+        );
+        let Err(event_error) = event else {
+            panic!("epoch seconds are refused");
+        };
+        assert!(event_error.contains("send epoch milliseconds"));
+        let workspace = server.relay_call("get_workspace", &json!({})).unwrap();
+        assert!(workspace.data["tasks"].as_array().unwrap().is_empty());
+        assert!(workspace.data["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn all_day_survives_a_relay_that_omits_it() {
+        let dir = TempDir::new("relay-all-day");
+        let server = server(&dir);
+        server
+            .relay_call(
+                "add_calendar_events",
+                &json!({ "source": "Work Claude", "events": [
+                    { "title": "Holiday", "starts_at": 1_000, "ends_at": 2_000, "all_day": true, "external_id": "day-1" }
+                ] }),
+            )
+            .unwrap();
+        let again = server
+            .relay_call(
+                "add_calendar_events",
+                &json!({ "source": "Work Claude", "events": [
+                    { "title": "Holiday", "starts_at": 3_000, "ends_at": 4_000, "external_id": "day-1" }
+                ] }),
+            )
+            .unwrap();
+        assert_eq!(again.data["events"][0]["all_day"], json!(true));
     }
 }
