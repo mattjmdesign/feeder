@@ -3,6 +3,11 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.29
+
+- **Settings is simpler again.** The Integrations page is gone and the agent tools page is called **Connected Tools** again. Feeder stays focused on your project feed, Library, Skills hub and Planner.
+- **Settings fits small windows.** The Settings panel shrinks to fit narrow windows instead of being cut off.
+
 ## 0.5.28
 
 - **Connected Tools is now Providers.** Settings → Providers is where agent tools connect over MCP. The command line tool and the same connection controls live there.
