@@ -11,7 +11,7 @@ use rune::{
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
-    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, Menu, MenuItem, PaneState, Placement, SegmentedControl, Select,
+    Badge, BadgeVariant, Button, ButtonVariant, ControlSize, Divider, Kit, Menu, MenuItem, Placement, SegmentedControl, Select,
     SelectAppearance, SidebarHeader, SidebarRow, SplitView, TextInput, Toolbar, Tree, TreeItem, TreeModel, TreeRow, TreeStyle, scroll_bar,
 };
 
@@ -35,7 +35,7 @@ pub(crate) static PLUS_ICON: Icon = Icon {
     body: r#"<path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
 
-static NOTES_ICON: Icon = Icon {
+pub(crate) static NOTES_ICON: Icon = Icon {
     name: "nb-notes",
     view: 16.0,
     body: r#"<rect x="3" y="2.25" width="10" height="11.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.75 5.5h4.5M5.75 8h4.5M5.75 10.5h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
@@ -94,7 +94,6 @@ struct VisibleCache {
 
 pub struct Notebook {
     pub pages: Vec<Page>,
-    pub pane: PaneState,
     pub main_w: f32,
     pub tree: TreeModel<NavNode>,
     pub query: TextEdit,
@@ -120,7 +119,6 @@ impl Default for Notebook {
     fn default() -> Self {
         Notebook {
             pages: vec![],
-            pane: PaneState::new(252.0).range(200.0, 360.0),
             main_w: 0.0,
             tree: TreeModel::new().key("nb-tree"),
             query: TextEdit::new(""),
@@ -721,13 +719,10 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .instant_changes()
         .child(scroll_area);
 
-    let toolbar = Toolbar::new()
-        .leading(toolbar_breadcrumb(s, p, k))
-        .trailing(crate::widgets::tabs(s, k))
-        .trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
-        .sidebar(&nb.pane, |s: &mut State| &mut s.notebook.pane, sidebar_view(s, p, k))
+        .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
         .toolbar(toolbar)
         .titlebar_inset(inset)
         .frame_inset(style::PANE_INSET)
@@ -855,6 +850,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .min_h(0.0)
         .pb(crate::widgets::SETTINGS_CORNER_H)
         .instant_changes()
+        .child(crate::widgets::app_nav(s, k))
         .child(header)
         .child(el().w_full().px(8.0).child(topics_head.build(k)));
 

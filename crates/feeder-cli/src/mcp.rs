@@ -14,6 +14,7 @@ mod gardener;
 mod health;
 mod library;
 mod protocol;
+mod relay;
 mod resources;
 mod skills;
 
@@ -155,16 +156,17 @@ fn is_blocked_project_root(root: &Path) -> bool {
 
 fn agent_instructions() -> String {
     format!(
-        "Feeder is the user's local project feed and shared engineering Library.\n\n\
+        "Feeder is the user's local project feed and shared Library.\n\n\
          Feed: Start with `list_projects` (`filter: \"pending\"`) or `get_feed` with `task` keywords. Show longer work with an `update_project` pulse. \
          Post milestones with `post_update` in 1-{MAX_PARAGRAPHS} Markdown blocks under {MAX_CHARS} characters, separated by blank lines. \
          Include what changed, proof, and any next step or decision. Pass media, to-dos, replies, and Library feedback in the same call when useful.\n\n\
          Library: Use `search_library` before unfamiliar work, then `read_library` on matching IDs. \
          Submit corrections and reusable lessons with `flag_knowledge` and a Markdown draft in `suggestion` for Curator review.\n\n\
          Skills: If asked to check Feeder for skills, call `list_skills` with the task in `query`. \
-         Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch needed files with `read_skill_file`. \
+         Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch files with `read_skill_file` by relative path or skill:// URI. \
          Omit `query` to browse packages. Continue without a skill if none fits.\n\n\
-         Keep secrets, tokens, and keys out of Feeder."
+         Workspace: relay tasks and calendar events with `add_tasks` and `add_calendar_events` with your name as `source`; read with `get_workspace`.\n\n\
+         Keep secrets and keys out of Feeder."
     )
 }
 
@@ -382,6 +384,7 @@ impl Server {
                 "everyday agents cannot edit shared Library notes directly; use `flag_knowledge` with a draft in `suggestion`".into(),
             ))),
             (Role::Agent, _) if feed::has_tool(name) => Ok(tool_result(self.feed_call(name, &args))),
+            (Role::Agent, _) if relay::has_tool(name) => Ok(tool_result(self.relay_call(name, &args))),
             (Role::Agent, _) if skills::has_tool(name) => Ok(tool_result(self.skills_call(name, &args))),
             (Role::Agent, _) if health::has_tool(name) => Ok(tool_result(self.health_call(name, &args))),
             (Role::Agent, _) => Err((-32602, format!("unknown tool: {name}; call tools/list to see available tools"))),
@@ -415,6 +418,7 @@ fn all_tools() -> Value {
     list.extend(library::tools());
     list.extend(skills::tools());
     list.extend(health::tools());
+    list.extend(relay::tools());
     Value::Array(list)
 }
 
@@ -526,9 +530,9 @@ mod tests {
 
         let listed = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })).unwrap();
         let tools = listed.pointer("/result/tools").and_then(Value::as_array).unwrap();
-        assert_eq!(tools.len(), 17);
+        assert_eq!(tools.len(), 20);
         let serialized_len = serde_json::to_string(tools).unwrap().len();
-        assert!(serialized_len <= 12_000, "tools/list too large: {serialized_len} bytes");
+        assert!(serialized_len <= 15_000, "tools/list too large: {serialized_len} bytes");
 
         let mut destructive = Vec::new();
         for tool in tools {
@@ -968,6 +972,9 @@ mod tests {
                 "skills_status",
                 "manage_skills",
                 "connection_health",
+                "add_tasks",
+                "add_calendar_events",
+                "get_workspace",
             ]
         );
 

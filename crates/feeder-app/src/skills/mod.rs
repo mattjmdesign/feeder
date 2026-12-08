@@ -1,11 +1,12 @@
 mod activity;
+mod files;
 mod manage;
 pub mod model;
 
 use std::path::Path;
 
 use feeder_core::ago;
-use feeder_core::skills::{SKILL_FILE, Skill, SkillFile, SkillState};
+use feeder_core::skills::{SKILL_FILE, Skill, SkillState};
 use rune::{Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, memo, oklch, row, text};
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
@@ -27,7 +28,7 @@ const CARD_GAP: f32 = 12.0;
 const DOC_MAX_W: f32 = 760.0;
 const COMPACT_BREADCRUMB_W: f32 = 880.0;
 
-static SKILLS_ICON: Icon = Icon {
+pub(crate) static SKILLS_ICON: Icon = Icon {
     name: "skills-all",
     view: 16.0,
     body: r#"<path d="M2.5 5.2L8 2.5l5.5 2.7L8 7.9 2.5 5.2Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/><path d="M2.5 8.1L8 10.8l5.5-2.7M2.5 10.9L8 13.6l5.5-2.7" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -93,18 +94,6 @@ static WORKFLOW_ICON: Icon = Icon {
     body: r#"<circle cx="3.75" cy="8" r="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="12.25" cy="4.25" r="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><circle cx="12.25" cy="11.75" r="1.5" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.25 7.4l5.5-2.6M5.25 8.6l5.5 2.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
 };
 
-static FILE_MD_ICON: Icon = Icon {
-    name: "skills-file-md",
-    view: 16.0,
-    body: r#"<path d="M3.75 2.25h5.5L12.5 5.5v8.25a1 1 0 0 1-1 1h-7.75a1 1 0 0 1-1-1V3.25a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M5.25 8.25h5.5M5.25 10.75h3.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round"/>"#,
-};
-
-static FILE_CODE_ICON: Icon = Icon {
-    name: "skills-file-code",
-    view: 16.0,
-    body: r#"<path d="M3.75 2.25h5.5L12.5 5.5v8.25a1 1 0 0 1-1 1h-7.75a1 1 0 0 1-1-1V3.25a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.25" fill="none" stroke-linejoin="round"/><path d="M6.25 8L4.9 9.5l1.35 1.5M9.75 8l1.35 1.5-1.35 1.5" stroke="currentColor" stroke-width="1.2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-
 impl State {
     pub fn skills_open(&mut self, name: &str) {
         let wake = self.wake.clone();
@@ -134,7 +123,7 @@ impl State {
     }
 }
 
-pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, _layer: &mut Vec<El>) -> El {
+pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
     let sk = &s.skills;
     let reading = sk.open.is_some();
     let body = if let Some(name) = &sk.open
@@ -185,13 +174,14 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, _
         .instant_changes()
         .child(scroll_area);
 
-    let toolbar = Toolbar::new()
-        .leading(toolbar_breadcrumb(s, p, k))
-        .trailing(crate::widgets::tabs(s, k))
-        .trailing(crate::widgets::curator_button(s, p));
+    let mut leading = row().w_full().gap(8.0).center_y().shrink().min_w(0.0).child(toolbar_breadcrumb(s, p, k));
+    if let Some(picker) = files::picker(s, k, p, layer) {
+        leading = leading.child(picker);
+    }
+    let toolbar = Toolbar::new().leading(leading).trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
-        .sidebar(&sk.pane, |s: &mut State| &mut s.skills.pane, sidebar_view(s, p, k))
+        .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
         .toolbar(toolbar)
         .titlebar_inset(inset)
         .frame_inset(style::PANE_INSET)
@@ -349,7 +339,15 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
             .children(disabled_row),
     );
 
-    let mut sb = col().key("skills-sidebar").w_full().h_full().gap(4.0).child(header);
+    let mut sb = col()
+        .key("skills-sidebar")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .pb(crate::widgets::SETTINGS_CORNER_H)
+        .gap(4.0)
+        .child(crate::widgets::app_nav(s, k))
+        .child(header);
 
     sb = sb.child(SidebarHeader::new("Packages").build(k).key("skills-packages-head"));
 
@@ -638,7 +636,8 @@ fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
     } else {
         "Copy File"
     };
-    let copy_text = detail.and_then(|d| d.copy_source.clone());
+    let active_detail = detail.filter(|d| d.active_file == active_file);
+    let copy_text = active_detail.and_then(|d| d.copy_source.clone());
     let has_copy = copy_text.is_some();
     let skill_dir = sk.skill_root().join(&name);
 
@@ -681,14 +680,15 @@ fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .child(Divider::horizontal().build(k).mt(28.0));
 
     if let Some(d) = detail {
-        if d.files.len() > 1 {
-            doc = doc.child(supporting_files_strip(&d.files, &active_file, sk.loading_file.as_deref(), p, k));
-        }
         if active_file != SKILL_FILE {
             let file_size = d.files.iter().find(|f| f.path == active_file).map(|f| format_bytes(f.size));
             doc = doc.child(active_file_banner(&active_file, file_size.as_deref(), p, k));
         }
-        doc = doc.child(detail_body(&name, d, &skill_dir, p, k));
+        doc = doc.child(if let Some(active) = active_detail {
+            detail_body(&name, active, &skill_dir, p, k)
+        } else {
+            text("Opening file…").font(style::META).color(p.text_3).mt(22.0)
+        });
     } else {
         doc = doc.child(el().w_full().mt(24.0).child(text("Reading skill files…").font(style::META).color(p.text_3)));
     }
@@ -792,45 +792,6 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
         ago(skill.synced_at.unwrap_or(skill.updated_at), s.now),
     );
     strip.child(text(stats).font(style::META).color(p.text_3))
-}
-
-fn supporting_files_strip(files: &[SkillFile], active_file: &str, loading_file: Option<&str>, p: &Palette, k: &Kit) -> El {
-    let mut sorted: Vec<&SkillFile> = files.iter().collect();
-    sorted.sort_by(|a, b| (a.path != SKILL_FILE).cmp(&(b.path != SKILL_FILE)).then_with(|| a.path.cmp(&b.path)));
-
-    let mut pills = row().key("skill-files-strip").w_full().mt(18.0).gap(6.0).center_y().flex_wrap();
-    for file in sorted {
-        let path = file.path.clone();
-        let active = path == active_file;
-        let is_loading = loading_file == Some(path.as_str());
-        let is_md = path.to_ascii_lowercase().ends_with(".md");
-        let file_icon = if is_md { &FILE_MD_ICON } else { &FILE_CODE_ICON };
-        let click_path = path.clone();
-        let label = if is_loading { format!("{path}…") } else { path.clone() };
-        let mut pill = row()
-            .key(format!("skill-file-{path}"))
-            .role("button")
-            .label(format!("Open {path}"))
-            .focusable(true)
-            .focus_ring(2.0, 0.0, k.c.border_focus)
-            .h(28.0)
-            .px(10.0)
-            .gap(6.0)
-            .center_y()
-            .radius(8.0)
-            .cursor(Cursor::Pointer)
-            .press_scale(0.985)
-            .on_press(move |s: &mut State| s.skills_open_file(&click_path))
-            .child(icon(file_icon, 13.0).color(if active { p.text } else { p.text_3 }).a11y_hidden())
-            .child(text(label).font(style::META).color(if active { p.text } else { p.text_2 }));
-        if active {
-            pill = pill.fill(k.c.layer_02).border(1.0, p.hairline);
-        } else {
-            pill = pill.border(1.0, p.hairline).hover(p.hover);
-        }
-        pills = pills.child(pill);
-    }
-    pills
 }
 
 fn active_file_banner(active_file: &str, size: Option<&str>, p: &Palette, k: &Kit) -> El {

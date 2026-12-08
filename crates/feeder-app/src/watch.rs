@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
 use feeder_core::skills::{BlockKind, DisabledSkill, SkillBlock, SkillEvent, SkillInstall, SkillSuggestion};
 use feeder_core::{
-    Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter, ProjectSummary,
-    Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
+    CalendarEvent, Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, OnSimilar, Page, PageDraft, PageFilter,
+    ProjectSummary, Proposal, Reply, Settings, Skill, Standing, Store, Task, TaskStatus, now_ms,
 };
 use feeder_gardener::GardenerStoreExt;
 
@@ -43,6 +43,30 @@ enum Msg {
     SyncSkills,
     ClearSkillActivity,
     Skills(SkillOp),
+    Workspace(WorkspaceOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceOp {
+    Task(i64, TaskStatus),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceData {
+    pub tasks: Vec<Task>,
+    pub events: Vec<CalendarEvent>,
+}
+
+const WORKSPACE_LIST: usize = 500;
+const CALENDAR_BEHIND_MS: i64 = 21 * 86_400_000;
+const CALENDAR_AHEAD_MS: i64 = 56 * 86_400_000;
+
+fn workspace_data(s: &Store) -> feeder_core::Result<WorkspaceData> {
+    let now = now_ms();
+    Ok(WorkspaceData {
+        tasks: s.tasks(None, None, WORKSPACE_LIST)?,
+        events: s.calendar_events(now - CALENDAR_BEHIND_MS, now + CALENDAR_AHEAD_MS)?,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +123,7 @@ enum WriteOp {
     Delete(i64),
     Reply { update_id: i64, body: String },
     Notebook(NotebookOp),
+    Workspace(WorkspaceOp),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -165,6 +190,7 @@ struct Loaded {
     skill_suggestion: Option<SkillSuggestion>,
     skill_blocks: Vec<SkillBlock>,
     gardener: GardenerView,
+    workspace: WorkspaceData,
 }
 
 #[derive(Default)]
@@ -187,6 +213,7 @@ pub struct Snapshot {
     pub skill_blocks: Option<Vec<SkillBlock>>,
     pub skills_notice: Option<SkillNotice>,
     pub gardener: Option<GardenerView>,
+    pub workspace: Option<WorkspaceData>,
     pub agent_apps: Vec<(String, PathBuf)>,
     pub error: Option<String>,
     pub mutation_error: Option<String>,
@@ -239,6 +266,9 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
                 Some(format!("Reply failed: {e}"))
             }
         },
+        WriteOp::Workspace(WorkspaceOp::Task(id, status)) => {
+            s.set_task_status(id, status).err().map(|e| format!("Couldn't update the task: {e}"))
+        }
         WriteOp::Notebook(op) => {
             let result = match op {
                 NotebookOp::Create(draft) => match s.create_page(draft.clone(), "You", None, OnSimilar::Allow) {
@@ -330,6 +360,7 @@ impl Watcher {
                                 Msg::DeleteUpdate(id) => writes.push(WriteOp::Delete(id)),
                                 Msg::AddReply(update_id, body) => writes.push(WriteOp::Reply { update_id, body }),
                                 Msg::Notebook(op) => writes.push(WriteOp::Notebook(op)),
+                                Msg::Workspace(op) => writes.push(WriteOp::Workspace(op)),
                                 Msg::SaveSettings(settings) => {
                                     if let Err(e) = settings.save(&feeder_core::data_dir()) {
                                         mutation_error = Some(format!("Couldn't save settings: {e}"));
@@ -427,6 +458,7 @@ impl Watcher {
                     let disabled_skills = s.disabled_skills()?;
                     let skill_suggestion = s.pending_skill_suggestion()?;
                     let skill_blocks = s.skill_blocks()?;
+                    let workspace = workspace_data(s)?;
                     Ok(Loaded {
                         projects,
                         feed,
@@ -441,6 +473,7 @@ impl Watcher {
                         skill_suggestion,
                         skill_blocks,
                         gardener,
+                        workspace,
                     })
                 });
                 let skill_installs = if installs_scanned_at.is_none_or(|at| at.elapsed() >= INSTALL_RESCAN) {
@@ -489,6 +522,7 @@ impl Watcher {
                             skill_blocks: Some(loaded.skill_blocks),
                             skills_notice,
                             gardener: Some(loaded.gardener),
+                            workspace: Some(loaded.workspace),
                             agent_apps,
                             want,
                             timeline_limit,
@@ -598,6 +632,10 @@ impl Watcher {
         self.tx.send(Msg::Skills(op)).ok();
     }
 
+    pub fn workspace(&self, op: WorkspaceOp) {
+        self.tx.send(Msg::Workspace(op)).ok();
+    }
+
     pub fn notebook(&self, op: NotebookOp) {
         self.tx.send(Msg::Notebook(op)).ok();
     }
@@ -634,6 +672,9 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             }
             if snapshot.skill_blocks.is_none() {
                 snapshot.skill_blocks = prev.skill_blocks;
+            }
+            if snapshot.workspace.is_none() {
+                snapshot.workspace = prev.workspace;
             }
             if snapshot.skills_notice.is_none() {
                 snapshot.skills_notice = prev.skills_notice;

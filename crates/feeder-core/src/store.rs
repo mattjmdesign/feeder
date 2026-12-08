@@ -300,7 +300,7 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 8;
+const SCHEMA_VERSION: i64 = 9;
 
 impl Store {
     pub fn open_default() -> Result<Store> {
@@ -333,6 +333,12 @@ impl Store {
             }
             tx.commit()?;
         }
+        ensure_column(&conn, "tasks", "url", "TEXT")?;
+        ensure_column(&conn, "calendar_events", "url", "TEXT")?;
+        let _ = conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
+        );
         Ok(Store { conn, dir: dir.to_path_buf(), curator_ready: Cell::new(false) })
     }
 
@@ -1491,7 +1497,42 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
             created_at INTEGER NOT NULL,
             completed_at INTEGER
         );
-        CREATE INDEX IF NOT EXISTS todos_by_project ON todos(project_id, position ASC, id ASC);",
+        CREATE INDEX IF NOT EXISTS todos_by_project ON todos(project_id, position ASC, id ASC);
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            notes TEXT,
+            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+            status TEXT NOT NULL DEFAULT 'todo',
+            priority TEXT,
+            due_at INTEGER,
+            url TEXT,
+            source TEXT,
+            external_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks(status, due_at, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS calendar_events (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            notes TEXT,
+            location TEXT,
+            starts_at INTEGER NOT NULL,
+            ends_at INTEGER NOT NULL,
+            all_day INTEGER NOT NULL DEFAULT 0,
+            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+            task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+            url TEXT,
+            source TEXT,
+            external_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS calendar_by_start ON calendar_events(starts_at, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
     )?;
     migrate_projects(conn)?;
     migrate_updates(conn, dir)?;
@@ -1853,6 +1894,25 @@ mod tests {
 
         let store = Store::open(&dir).unwrap();
         assert!(!store.skill("upgrade-check").unwrap().unwrap().is_shared());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn upgrades_version_eight_stores_with_workspace_tables() {
+        let (store, dir) = temp_store("workspace-upgrade");
+        let project = store.project_named("Workspace fixture", None).unwrap();
+        store.post(project.id, note("Kept update")).unwrap();
+        store.connection().execute_batch("DROP TABLE tasks; DROP TABLE calendar_events; PRAGMA user_version = 8;").unwrap();
+        drop(store);
+
+        let store = Store::open(&dir).unwrap();
+        assert!(store.tasks(None, None, 10).unwrap().is_empty());
+        assert!(store.calendar_events(0, i64::MAX / 2).unwrap().is_empty());
+        let (task, created) = store.add_task(crate::NewTask { title: "After upgrade".into(), ..crate::NewTask::default() }).unwrap();
+        assert!(created);
+        assert_eq!(store.task(task.id).unwrap().unwrap().title, "After upgrade");
+        assert_eq!(store.timeline(10).unwrap()[0].body, "Kept update");
+        drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 

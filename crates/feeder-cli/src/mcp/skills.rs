@@ -200,7 +200,7 @@ pub(super) fn tools() -> Vec<Value> {
         json!({
             "name": "read_skill_file",
             "title": "Read a skill file",
-            "description": "Read one supporting file inside a skill, using a path from read_skill's manifest.",
+            "description": "Read one file inside a skill. Use the relative path from read_skill's file list, or the skill:// URI from the manifest.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -391,27 +391,36 @@ impl Server {
         let mut event = self.skill_event(SkillEventKind::Read);
         event.skill = Some(parsed.name.clone());
         self.log_skill_event(&store, event, started);
-        Ok(ToolOutput::text(text, entry_json(&manifest)))
+        let mut data = entry_json(&manifest);
+        data["text"] = json!(text);
+        Ok(ToolOutput::text(text, data))
     }
 
     fn read_skill_file(&self, args: &Value) -> Result<ToolOutput, String> {
         let started = Instant::now();
         let parsed: ReadFileArgs = decode_args("read_skill_file", args)?;
+        let path = match parse_skill_uri(&parsed.path) {
+            Some((owner, path)) if owner == parsed.name => path,
+            Some((owner, _)) => return Err(format!("`{}` belongs to skill `{owner}`", parsed.path)),
+            None => parsed.path.clone(),
+        };
         let store = self.open_store()?;
         ensure_shared(&store, &parsed.name)?;
-        let content = store.read_skill_file(&parsed.name, &parsed.path).map_err(|e| e.to_string())?;
+        let content = store.read_skill_file(&parsed.name, &path).map_err(|e| e.to_string())?;
         let mut event = self.skill_event(SkillEventKind::ReadFile);
         event.skill = Some(parsed.name.clone());
-        event.detail = Some(parsed.path.clone());
+        event.detail = Some(path.clone());
         self.log_skill_event(&store, event, started);
         let size = content.bytes.len();
         let (text, data) = match String::from_utf8(content.bytes) {
-            Ok(text) => (text, json!({ "name": parsed.name, "path": parsed.path, "mimeType": content.mime_type, "size": size })),
+            Ok(text) => {
+                (text.clone(), json!({ "name": parsed.name, "path": path, "mimeType": content.mime_type, "size": size, "text": text }))
+            }
             Err(bytes) => {
                 let encoded = feed::base64_encode(bytes.as_bytes());
                 (
                     format!("[{} · {size} bytes, binary]\n{encoded}", content.mime_type),
-                    json!({ "name": parsed.name, "path": parsed.path, "mimeType": content.mime_type, "size": size, "blob": encoded }),
+                    json!({ "name": parsed.name, "path": path, "mimeType": content.mime_type, "size": size, "blob": encoded }),
                 )
             }
         };
@@ -758,6 +767,7 @@ fn entry_json(manifest: &SkillManifest) -> Value {
         "frontmatter": manifest.frontmatter,
         "resources": manifest.files.iter().map(|file| json!({
             "uri": skill_uri(&manifest.name, &file.path),
+            "path": file.path,
             "digest": file.digest,
             "size": file.size,
         })).collect::<Vec<_>>(),
@@ -824,9 +834,17 @@ mod tests {
         assert!(text(&read).contains("# My skill"));
         assert!(text(&read).contains("Files in this skill: references/check.md"));
         assert_eq!(read.pointer("/result/structuredContent/resources/1/size"), Some(&json!(10)));
+        assert_eq!(read.pointer("/result/structuredContent/text").and_then(Value::as_str), Some(text(&read)));
 
         let file = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "references/check.md" }));
         assert_eq!(text(&file), "check one\n");
+        assert_eq!(file.pointer("/result/structuredContent/text").and_then(Value::as_str), Some("check one\n"));
+        assert_eq!(file.pointer("/result/structuredContent/path"), Some(&json!("references/check.md")));
+        let by_uri = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "skill://my-skill/references/check.md" }));
+        assert_eq!(text(&by_uri), "check one\n");
+        assert_eq!(by_uri.pointer("/result/structuredContent/path"), Some(&json!("references/check.md")));
+        let wrong_owner = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "skill://other/references/check.md" }));
+        assert!(wrong_owner.pointer("/result/isError") == Some(&json!(true)));
         let escape = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "../../feeder.db" }));
         assert_eq!(escape.pointer("/result/isError"), Some(&json!(true)));
 
@@ -843,6 +861,7 @@ mod tests {
         assert_eq!(resources.len(), 2);
         assert!(resources.iter().all(|resource| resource["digest"].as_str().unwrap().starts_with("sha256:")));
         assert_eq!(resources[1]["uri"], "skill://my-skill/references/check.md");
+        assert_eq!(resources[1]["path"], "references/check.md");
 
         let fetched = rpc(&mut server, 3, "skills/get", json!({ "uri": "skill://my-skill/SKILL.md" }));
         assert_eq!(fetched.pointer("/result/skill/uri"), Some(&json!("skill://my-skill/SKILL.md")));

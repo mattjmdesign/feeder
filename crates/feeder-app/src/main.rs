@@ -15,6 +15,7 @@ mod notebook;
 #[cfg(target_os = "macos")]
 mod notify;
 mod orb;
+mod planner;
 mod prose;
 mod scenes;
 mod skills;
@@ -61,11 +62,13 @@ pub enum Tab {
     Notebook,
     Curator,
     Skills,
+    Tasks,
+    Calendar,
 }
 
 impl Tab {
-    pub const PRIMARY: [Tab; 3] = [Tab::Feed, Tab::Notebook, Tab::Skills];
-    pub const ALL: [Tab; 4] = [Tab::Feed, Tab::Notebook, Tab::Skills, Tab::Curator];
+    pub const PRIMARY: [Tab; 4] = [Tab::Feed, Tab::Tasks, Tab::Notebook, Tab::Skills];
+    pub const ALL: [Tab; 5] = [Tab::Feed, Tab::Tasks, Tab::Notebook, Tab::Skills, Tab::Curator];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -73,6 +76,8 @@ impl Tab {
             Tab::Notebook => "Library",
             Tab::Curator => "Curator",
             Tab::Skills => "Skills",
+            Tab::Tasks => "Tasks",
+            Tab::Calendar => "Calendar",
         }
     }
 }
@@ -264,7 +269,7 @@ pub struct State {
     pub feed_pane: PaneState,
     pub notebook: notebook::Notebook,
     pub skills: skills::Skills,
-    pub curator_pane: PaneState,
+    pub planner: planner::Planner,
     curator_sign_in: curator_sign_in::SignIn,
     pub curator: curator_settings::Curator,
     window_visible: bool,
@@ -315,7 +320,7 @@ impl State {
             feed_pane: PaneState::new(252.0).range(200.0, 360.0),
             notebook: notebook::Notebook::default(),
             skills: skills::Skills::default(),
-            curator_pane: PaneState::new(252.0).range(200.0, 360.0),
+            planner: planner::Planner::default(),
             curator_sign_in: curator_sign_in::SignIn::default(),
             curator: curator_settings::Curator::load(),
             window_visible: true,
@@ -413,6 +418,7 @@ impl State {
         self.nav.orb_menu = None;
         self.nav.post_menu = None;
         self.notebook.action_menu_open = false;
+        self.skills.close_file_browser();
         self.curator.close_picker();
     }
 
@@ -1030,6 +1036,7 @@ impl State {
             Tab::Skills => {
                 self.skills.reset_to_all();
             }
+            Tab::Tasks | Tab::Calendar => {}
         }
         self.sync_search();
         instant
@@ -1345,6 +1352,9 @@ impl State {
         if let Some(suggestion) = snap.skill_suggestion {
             self.skills.set_suggestion(suggestion);
         }
+        if let Some(workspace) = snap.workspace {
+            self.planner.set_data(workspace);
+        }
         if let Some(pages) = snap.pages {
             self.notebook.set_pages(pages);
             if self.notebook.open.is_some_and(|id| self.notebook.page(id).is_none()) {
@@ -1488,13 +1498,17 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     cx.foreground(p.text);
     let k = style::kit(&p);
     let mut layer = Vec::new();
+    let show_onboarding =
+        s.nav.open.is_none() && (s.nav.onboarding_step.is_some() || s.error.is_some() || !s.loaded || s.projects.is_empty());
     let shell = if s.nav.open.is_none() && s.nav.tab == Tab::Notebook {
         notebook::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Curator {
         gardener::shell_view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Skills {
         skills::view(s, &p, &k, inset, reduced_motion, &mut layer)
-    } else if s.nav.open.is_none() && (s.nav.onboarding_step.is_some() || s.error.is_some() || !s.loaded || s.projects.is_empty()) {
+    } else if s.nav.open.is_none() && planner::is_planner(s.nav.tab) {
+        planner::view(s, &p, &k, inset, reduced_motion)
+    } else if show_onboarding {
         let header = chrome::bar(s, &p, &k, inset, el(), Some(widgets::tabs(s, &k)));
         let page = home::onboarding_or_empty(s, &p, &k);
         col().key("shell").w_full().h_full().child(header).child(page)
@@ -1508,7 +1522,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     layer.extend(chrome::delete_confirm(s, &p, &k));
     chrome::settings(s, &p, &k, &mut layer);
     layer.extend(chrome::toasts(s, &p, &k));
-    let base = el()
+    let feed_footer_gear =
+        s.nav.tab == Tab::Feed && !show_onboarding && s.feed_pane.is_open() && s.projects.iter().any(|summary| summary.project.archived);
+    let mut base = el()
         .key("root")
         .w_full()
         .h_full()
@@ -1520,8 +1536,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 tx.live_only();
             }
         })
-        .child(shell)
-        .child(chrome::settings_corner(s, &p, &k, &mut layer));
+        .child(shell);
+    if !feed_footer_gear {
+        base = base.child(chrome::settings_corner(s, &p, &k, &mut layer));
+    }
     rune_kit::root(base, layer)
 }
 

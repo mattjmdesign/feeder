@@ -1,0 +1,672 @@
+use rusqlite::{OptionalExtension, params};
+
+use crate::{Error, Result, Store, now_ms, reject_control_chars, secret_in};
+
+pub const MAX_RELAY_TITLE_CHARS: usize = 200;
+pub const MAX_RELAY_TEXT_CHARS: usize = 20_000;
+pub const MAX_RELAY_SOURCE_CHARS: usize = 80;
+pub const MAX_PRIORITY_CHARS: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskStatus {
+    Todo,
+    Doing,
+    Done,
+}
+
+impl TaskStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TaskStatus::Todo => "todo",
+            TaskStatus::Doing => "doing",
+            TaskStatus::Done => "done",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "todo" | "open" | "not_started" => Ok(TaskStatus::Todo),
+            "doing" | "in_progress" | "active" => Ok(TaskStatus::Doing),
+            "done" | "complete" | "completed" => Ok(TaskStatus::Done),
+            other => Err(Error::Invalid(format!("unknown task status `{other}`: expected todo, doing or done"))),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Task {
+    pub id: i64,
+    pub title: String,
+    pub notes: Option<String>,
+    pub project_id: Option<i64>,
+    pub status: TaskStatus,
+    pub priority: Option<String>,
+    pub due_at: Option<i64>,
+    pub url: Option<String>,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub completed_at: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewTask {
+    pub title: String,
+    pub notes: Option<String>,
+    pub project_id: Option<i64>,
+    pub status: Option<TaskStatus>,
+    pub priority: Option<String>,
+    pub due_at: Option<i64>,
+    pub url: Option<String>,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarEvent {
+    pub id: i64,
+    pub title: String,
+    pub notes: Option<String>,
+    pub location: Option<String>,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub all_day: bool,
+    pub project_id: Option<i64>,
+    pub task_id: Option<i64>,
+    pub url: Option<String>,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NewCalendarEvent {
+    pub title: String,
+    pub notes: Option<String>,
+    pub location: Option<String>,
+    pub starts_at: i64,
+    pub ends_at: i64,
+    pub all_day: bool,
+    pub project_id: Option<i64>,
+    pub task_id: Option<i64>,
+    pub url: Option<String>,
+    pub source: Option<String>,
+    pub external_id: Option<String>,
+}
+
+impl Store {
+    pub fn add_tasks(&self, tasks: Vec<NewTask>) -> Result<Vec<(Task, bool)>> {
+        self.in_transaction(|store| tasks.into_iter().map(|task| store.upsert_task(task)).collect())
+    }
+
+    pub fn add_task(&self, task: NewTask) -> Result<(Task, bool)> {
+        Ok(self.add_tasks(vec![task])?.pop().expect("one task in, one task out"))
+    }
+
+    fn upsert_task(&self, task: NewTask) -> Result<(Task, bool)> {
+        let title = clean_title(&task.title)?;
+        let notes = clean_optional_text(task.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
+        let priority = clean_priority(task.priority.as_deref())?;
+        let url = clean_url(task.url)?;
+        let source = clean_source(task.source.as_deref())?;
+        let external_id = clean_external_id(task.external_id.as_deref())?;
+        if external_id.is_some() && source.is_none() {
+            return Err(Error::Invalid("a source is required when external_id is set".into()));
+        }
+        if let (Some(source), Some(external_id)) = (source.as_deref(), external_id.as_deref())
+            && let Some(existing) = self.task_by_external(source, external_id)?
+        {
+            let status = task.status.unwrap_or(existing.status);
+            let now = now_ms();
+            self.conn.execute(
+                "UPDATE tasks SET title = ?1, notes = COALESCE(?2, notes), project_id = COALESCE(?3, project_id),
+                     status = ?4, priority = COALESCE(?5, priority), due_at = COALESCE(?6, due_at),
+                     url = COALESCE(?7, url), updated_at = ?8, completed_at = ?9 WHERE id = ?10",
+                params![
+                    title,
+                    notes,
+                    task.project_id,
+                    status.as_str(),
+                    priority,
+                    task.due_at,
+                    url,
+                    now,
+                    completed_at_for(status, existing.completed_at, now),
+                    existing.id
+                ],
+            )?;
+            return Ok((self.task(existing.id)?.expect("updated task exists"), false));
+        }
+        let status = task.status.unwrap_or(TaskStatus::Todo);
+        let now = now_ms();
+        self.conn.execute(
+                "INSERT INTO tasks (title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?11)",
+                params![
+                    title,
+                    notes,
+                    task.project_id,
+                    status.as_str(),
+                    priority,
+                    task.due_at,
+                    url,
+                    source,
+                    external_id,
+                    now,
+                    completed_at_for(status, None, now)
+                ],
+            )?;
+        let id = self.conn.last_insert_rowid();
+        Ok((self.task(id)?.expect("inserted task exists"), true))
+    }
+
+    pub fn task(&self, id: i64) -> Result<Option<Task>> {
+        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at FROM tasks WHERE id = ?1", params![id], task_row).optional()?)
+    }
+
+    fn task_by_external(&self, source: &str, external_id: &str) -> Result<Option<Task>> {
+        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at FROM tasks WHERE source = ?1 COLLATE NOCASE AND external_id = ?2", params![source, external_id], task_row).optional()?)
+    }
+
+    pub fn tasks(&self, status: Option<TaskStatus>, project_id: Option<i64>, limit: usize) -> Result<Vec<Task>> {
+        let limit = clamp_limit(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at
+             FROM tasks
+             WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR project_id = ?2)
+             ORDER BY (status = 'done') ASC, COALESCE(due_at, 9223372036854775807) ASC, created_at DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![status.map(TaskStatus::as_str), project_id, limit], task_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_task_status(&self, id: i64, status: TaskStatus) -> Result<Task> {
+        let existing = self.task(id)?.ok_or_else(|| Error::NotFound(format!("no task {id}")))?;
+        self.conn.execute(
+            "UPDATE tasks SET status = ?1, completed_at = ?2, updated_at = ?3 WHERE id = ?4",
+            params![status.as_str(), completed_at_for(status, existing.completed_at, now_ms()), now_ms(), id],
+        )?;
+        self.task(id)?.ok_or_else(|| Error::NotFound(format!("no task {id}")))
+    }
+
+    pub fn delete_task(&self, id: i64) -> Result<()> {
+        let changed = self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no task {id}")));
+        }
+        Ok(())
+    }
+
+    pub fn add_calendar_events(&self, events: Vec<NewCalendarEvent>) -> Result<Vec<(CalendarEvent, bool)>> {
+        self.in_transaction(|store| events.into_iter().map(|event| store.upsert_calendar_event(event)).collect())
+    }
+
+    pub fn add_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, bool)> {
+        Ok(self.add_calendar_events(vec![event])?.pop().expect("one event in, one event out"))
+    }
+
+    fn upsert_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, bool)> {
+        let title = clean_title(&event.title)?;
+        if event.ends_at <= event.starts_at {
+            return Err(Error::Invalid("an event must end after it starts".into()));
+        }
+        let notes = clean_optional_text(event.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
+        let location = clean_optional_text(event.location, "location", 500)?;
+        let url = clean_url(event.url)?;
+        let source = clean_source(event.source.as_deref())?;
+        let external_id = clean_external_id(event.external_id.as_deref())?;
+        if external_id.is_some() && source.is_none() {
+            return Err(Error::Invalid("a source is required when external_id is set".into()));
+        }
+        if let (Some(source), Some(external_id)) = (source.as_deref(), external_id.as_deref())
+            && let Some(existing) = self.event_by_external(source, external_id)?
+        {
+            self.conn.execute(
+                "UPDATE calendar_events SET title = ?1, notes = COALESCE(?2, notes), location = COALESCE(?3, location),
+                     starts_at = ?4, ends_at = ?5, all_day = ?6, project_id = COALESCE(?7, project_id),
+                     task_id = COALESCE(?8, task_id), url = COALESCE(?9, url), updated_at = ?10 WHERE id = ?11",
+                params![
+                    title,
+                    notes,
+                    location,
+                    event.starts_at,
+                    event.ends_at,
+                    i64::from(event.all_day),
+                    event.project_id,
+                    event.task_id,
+                    url,
+                    now_ms(),
+                    existing.id
+                ],
+            )?;
+            return Ok((self.calendar_event(existing.id)?.expect("updated event exists"), false));
+        }
+        let now = now_ms();
+        self.conn.execute(
+            "INSERT INTO calendar_events (title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+                params![
+                    title,
+                    notes,
+                    location,
+                    event.starts_at,
+                    event.ends_at,
+                    i64::from(event.all_day),
+                    event.project_id,
+                    event.task_id,
+                    url,
+                    source,
+                    external_id,
+                    now
+                ],
+            )?;
+        let id = self.conn.last_insert_rowid();
+        Ok((self.calendar_event(id)?.expect("inserted event exists"), true))
+    }
+
+    pub fn calendar_event(&self, id: i64) -> Result<Option<CalendarEvent>> {
+        Ok(self.conn.query_row("SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at FROM calendar_events WHERE id = ?1", params![id], event_row).optional()?)
+    }
+
+    fn event_by_external(&self, source: &str, external_id: &str) -> Result<Option<CalendarEvent>> {
+        Ok(self.conn.query_row("SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at FROM calendar_events WHERE source = ?1 COLLATE NOCASE AND external_id = ?2", params![source, external_id], event_row).optional()?)
+    }
+
+    pub fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>> {
+        self.calendar_events_filtered(from, to, None, 500)
+    }
+
+    pub fn calendar_events_filtered(&self, from: i64, to: i64, project_id: Option<i64>, limit: usize) -> Result<Vec<CalendarEvent>> {
+        let limit = clamp_limit(limit);
+        let mut stmt = self.conn.prepare(
+            "SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at
+             FROM calendar_events
+             WHERE starts_at < ?2 AND ends_at > ?1 AND (?3 IS NULL OR project_id = ?3)
+             ORDER BY starts_at ASC, id ASC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![from, to, project_id, limit], event_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn move_calendar_event(&self, id: i64, starts_at: i64, ends_at: i64) -> Result<CalendarEvent> {
+        if ends_at <= starts_at {
+            return Err(Error::Invalid("an event must end after it starts".into()));
+        }
+        let changed = self.conn.execute(
+            "UPDATE calendar_events SET starts_at = ?1, ends_at = ?2, updated_at = ?3 WHERE id = ?4",
+            params![starts_at, ends_at, now_ms(), id],
+        )?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no calendar event {id}")));
+        }
+        self.calendar_event(id)?.ok_or_else(|| Error::NotFound(format!("no calendar event {id}")))
+    }
+
+    pub fn delete_calendar_event(&self, id: i64) -> Result<()> {
+        let changed = self.conn.execute("DELETE FROM calendar_events WHERE id = ?1", params![id])?;
+        if changed == 0 {
+            return Err(Error::NotFound(format!("no calendar event {id}")));
+        }
+        Ok(())
+    }
+}
+
+fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    let status: String = row.get(4)?;
+    Ok(Task {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        notes: row.get(2)?,
+        project_id: row.get(3)?,
+        status: TaskStatus::parse(&status).unwrap_or(TaskStatus::Todo),
+        priority: row.get(5)?,
+        due_at: row.get(6)?,
+        url: row.get(7)?,
+        source: row.get(8)?,
+        external_id: row.get(9)?,
+        created_at: row.get(10)?,
+        updated_at: row.get(11)?,
+        completed_at: row.get(12)?,
+    })
+}
+
+fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarEvent> {
+    Ok(CalendarEvent {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        notes: row.get(2)?,
+        location: row.get(3)?,
+        starts_at: row.get(4)?,
+        ends_at: row.get(5)?,
+        all_day: row.get::<_, i64>(6)? != 0,
+        project_id: row.get(7)?,
+        task_id: row.get(8)?,
+        url: row.get(9)?,
+        source: row.get(10)?,
+        external_id: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn check_text(part: &str, value: &str) -> Result<()> {
+    reject_control_chars(part, value)?;
+    if let Some(secret) = secret_in(value) {
+        return Err(Error::Invalid(format!("{part} appears to contain {secret}; remove it")));
+    }
+    Ok(())
+}
+
+fn clean_title(value: &str) -> Result<String> {
+    let title = value.trim();
+    if title.is_empty() {
+        return Err(Error::Invalid("a title is required".into()));
+    }
+    if title.chars().count() > MAX_RELAY_TITLE_CHARS {
+        return Err(Error::Invalid(format!("titles are limited to {MAX_RELAY_TITLE_CHARS} characters")));
+    }
+    check_text("title", title)?;
+    Ok(title.to_string())
+}
+
+fn clean_source(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let source = value.trim();
+    if source.is_empty() {
+        return Err(Error::Invalid("a source cannot be blank".into()));
+    }
+    if source.chars().count() > MAX_RELAY_SOURCE_CHARS {
+        return Err(Error::Invalid(format!("sources are limited to {MAX_RELAY_SOURCE_CHARS} characters")));
+    }
+    check_text("source", source)?;
+    Ok(Some(source.to_string()))
+}
+
+fn clean_url(value: Option<String>) -> Result<Option<String>> {
+    let url = clean_text(value, 2_048)?;
+    let Some(url) = url else {
+        return Ok(None);
+    };
+    check_text("url", &url)?;
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return Err(Error::Invalid("urls must start with http:// or https://".into()));
+    }
+    Ok(Some(url))
+}
+
+fn clean_optional_text(value: Option<String>, part: &str, max: usize) -> Result<Option<String>> {
+    let text = clean_text(value, max)?;
+    if let Some(text) = text.as_deref() {
+        check_text(part, text)?;
+    }
+    Ok(text)
+}
+
+fn clean_external_id(value: Option<&str>) -> Result<Option<String>> {
+    let Some(id) = value.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(None);
+    };
+    if id.chars().count() > 200 {
+        return Err(Error::Invalid("external ids are limited to 200 characters".into()));
+    }
+    Ok(Some(id.to_string()))
+}
+
+fn clean_priority(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    if value.chars().count() > MAX_PRIORITY_CHARS {
+        return Err(Error::Invalid(format!("priorities are limited to {MAX_PRIORITY_CHARS} characters")));
+    }
+    Ok(Some(value.to_ascii_lowercase()))
+}
+
+fn clean_text(value: Option<String>, max: usize) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max {
+        return Err(Error::Invalid(format!("text is limited to {max} characters")));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+fn completed_at_for(status: TaskStatus, existing: Option<i64>, now: i64) -> Option<i64> {
+    match status {
+        TaskStatus::Done => existing.or(Some(now)),
+        TaskStatus::Todo | TaskStatus::Doing => None,
+    }
+}
+
+fn clamp_limit(limit: usize) -> i64 {
+    limit.clamp(1, 500) as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn store() -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("feeder-workspace-{}-{}", std::process::id(), fastrand::u32(..)));
+        let store = Store::open(&dir).unwrap();
+        (store, dir)
+    }
+
+    #[test]
+    fn task_and_event_upserts_normalise_ids_and_preserve_omitted_fields() {
+        let (store, dir) = store();
+        let (task, _) = store
+            .add_task(NewTask {
+                title: "Send the deck".into(),
+                priority: Some("high".into()),
+                due_at: Some(1_000),
+                source: Some("Linear".into()),
+                external_id: Some(" LIN-42 ".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        let (updated, created) = store
+            .add_task(NewTask {
+                title: "Send the deck".into(),
+                status: Some(TaskStatus::Done),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-42".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(updated.id, task.id);
+        assert_eq!(updated.priority.as_deref(), Some("high"));
+        assert_eq!(updated.due_at, Some(1_000));
+
+        let (event, _) = store
+            .add_calendar_event(NewCalendarEvent {
+                title: "Design review".into(),
+                notes: Some("Keep the agenda".into()),
+                starts_at: 1_000,
+                ends_at: 2_000,
+                source: Some("Calendar".into()),
+                external_id: Some(" evt-1 ".into()),
+                ..NewCalendarEvent::default()
+            })
+            .unwrap();
+        let (moved, created) = store
+            .add_calendar_event(NewCalendarEvent {
+                title: "Design review".into(),
+                starts_at: 2_000,
+                ends_at: 3_000,
+                source: Some("Calendar".into()),
+                external_id: Some("evt-1".into()),
+                ..NewCalendarEvent::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(moved.id, event.id);
+        assert_eq!(moved.notes.as_deref(), Some("Keep the agenda"));
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn tasks_upsert_by_source_and_complete_once() {
+        let (store, dir) = store();
+        let (task, created) = store
+            .add_task(NewTask {
+                title: "Send the deck".into(),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-42".into()),
+                due_at: Some(1_000),
+                ..NewTask::default()
+            })
+            .unwrap();
+        assert!(created);
+        assert_eq!(store.tasks(None, None, 10).unwrap().len(), 1);
+
+        let (same, created) = store
+            .add_task(NewTask {
+                title: "Send the deck".into(),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-42".into()),
+                status: Some(TaskStatus::Done),
+                ..NewTask::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(same.id, task.id);
+        assert_eq!(same.status, TaskStatus::Done);
+        assert!(same.completed_at.is_some());
+        assert_eq!(same.due_at, Some(1_000));
+
+        let reopened = store.set_task_status(task.id, TaskStatus::Todo).unwrap();
+        assert!(reopened.completed_at.is_none());
+        assert_eq!(store.tasks(Some(TaskStatus::Todo), None, 10).unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn calendar_events_upsert_and_filter_by_overlap() {
+        let (store, dir) = store();
+        let (event, created) = store
+            .add_calendar_event(NewCalendarEvent {
+                title: "Design review".into(),
+                starts_at: 1_000,
+                ends_at: 2_000,
+                source: Some("Calendar".into()),
+                external_id: Some("evt-1".into()),
+                ..NewCalendarEvent::default()
+            })
+            .unwrap();
+        assert!(created);
+        assert_eq!(store.calendar_events(0, 1_500).unwrap().len(), 1);
+        assert_eq!(store.calendar_events(2_001, 3_000).unwrap().len(), 0);
+
+        let (moved, created) = store
+            .add_calendar_event(NewCalendarEvent {
+                title: "Design review".into(),
+                starts_at: 1_500,
+                ends_at: 2_500,
+                source: Some("Calendar".into()),
+                external_id: Some("evt-1".into()),
+                ..NewCalendarEvent::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(moved.id, event.id);
+        assert_eq!(moved.starts_at, 1_500);
+        assert_eq!(store.calendar_events(0, 3_000).unwrap().len(), 1);
+
+        assert!(
+            store
+                .add_calendar_event(NewCalendarEvent { title: "Bad".into(), starts_at: 5, ends_at: 5, ..NewCalendarEvent::default() })
+                .is_err()
+        );
+        store.delete_calendar_event(event.id).unwrap();
+        assert!(store.calendar_events(0, 3_000).unwrap().is_empty());
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn batch_rolls_back_and_sources_match_case_insensitively() {
+        let (store, dir) = store();
+        let bad = store.add_tasks(vec![
+            NewTask { title: "Good".into(), source: Some("Work Claude".into()), external_id: Some("t-1".into()), ..NewTask::default() },
+            NewTask { title: "   ".into(), source: Some("Work Claude".into()), ..NewTask::default() },
+        ]);
+        assert!(bad.is_err());
+        assert!(store.tasks(None, None, 10).unwrap().is_empty());
+
+        let (task, _) = store
+            .add_task(NewTask {
+                title: "Good".into(),
+                source: Some("Work Claude".into()),
+                external_id: Some("t-1".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        let (same, created) = store
+            .add_task(NewTask {
+                title: "Good, updated".into(),
+                source: Some("work claude".into()),
+                external_id: Some("t-1".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(same.id, task.id);
+        assert_eq!(same.title, "Good, updated");
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn relay_rejects_secrets_control_characters_and_bad_urls() {
+        let (store, dir) = store();
+        let secret = store.add_task(NewTask { title: "Token ghp_abcdefghijklmnopqrstuvwxyz0123456789".into(), ..NewTask::default() });
+        assert!(secret.is_err());
+        let control = store.add_task(NewTask { title: "Bad\u{7}title".into(), ..NewTask::default() });
+        assert!(control.is_err());
+        let url = store.add_task(NewTask { title: "Link".into(), url: Some("file:///etc/passwd".into()), ..NewTask::default() });
+        assert!(url.is_err());
+        let (task, _) =
+            store.add_task(NewTask { title: "Link".into(), url: Some("https://asana.com/t/1".into()), ..NewTask::default() }).unwrap();
+        assert_eq!(task.url.as_deref(), Some("https://asana.com/t/1"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn external_ids_require_a_source() {
+        let (store, dir) = store();
+        assert!(store.add_task(NewTask { title: "No source".into(), external_id: Some("x-1".into()), ..NewTask::default() }).is_err());
+        assert!(
+            store
+                .add_calendar_event(NewCalendarEvent {
+                    title: "No source".into(),
+                    starts_at: 1,
+                    ends_at: 2,
+                    external_id: Some("x-1".into()),
+                    ..NewCalendarEvent::default()
+                })
+                .is_err()
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

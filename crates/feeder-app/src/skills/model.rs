@@ -7,7 +7,9 @@ use feeder_core::skills::{
     catalog_package, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
-use rune_kit::{PaneState, TreeModel};
+use rune_kit::TreeModel;
+
+use super::files::FileBrowser;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum StatusFilter {
@@ -177,7 +179,6 @@ struct SkillLoadDone {
 
 pub struct Skills {
     pub list: Vec<Skill>,
-    pub pane: PaneState,
     pub main_w: f32,
     pub tree: TreeModel<SkillNavNode>,
     pub query: TextEdit,
@@ -188,6 +189,7 @@ pub struct Skills {
     pub active_file: String,
     pub detail: Option<SkillDetail>,
     pub loading_file: Option<String>,
+    pub(super) file_browser: FileBrowser,
     pub syncing: bool,
     pub copy_seq: u64,
     pub collections: Vec<SkillCollection>,
@@ -215,7 +217,6 @@ impl Default for Skills {
     fn default() -> Self {
         Self {
             list: Vec::new(),
-            pane: PaneState::new(252.0).range(200.0, 360.0),
             main_w: 840.0,
             tree: TreeModel::new(),
             query: TextEdit::new(""),
@@ -226,6 +227,7 @@ impl Default for Skills {
             active_file: SKILL_FILE.to_string(),
             detail: None,
             loading_file: None,
+            file_browser: FileBrowser::default(),
             syncing: false,
             copy_seq: 1,
             collections: Vec::new(),
@@ -253,7 +255,11 @@ impl Default for Skills {
 
 impl Skills {
     pub fn is_typing(&self) -> bool {
-        self.query.focused
+        self.query.focused || self.file_browser.open && self.file_browser.query.focused
+    }
+
+    pub fn close_file_browser(&mut self) {
+        self.file_browser.close();
     }
 
     pub fn skill(&self, name: &str) -> Option<&Skill> {
@@ -484,6 +490,7 @@ impl Skills {
     }
 
     pub fn set_shelf(&mut self, shelf: SkillShelf) {
+        self.file_browser.close();
         let browse_installed = match shelf {
             SkillShelf::All => false,
             SkillShelf::Installed => true,
@@ -516,6 +523,7 @@ impl Skills {
     }
 
     pub fn open_skill(&mut self, name: &str, wake: Option<&Waker>) {
+        self.file_browser.close();
         if self.open.as_deref() == Some(name)
             && self.active_file == SKILL_FILE
             && self.detail.as_ref().is_some_and(|d| d.name == name && d.active_file == SKILL_FILE)
@@ -534,6 +542,7 @@ impl Skills {
     }
 
     pub fn open_file(&mut self, rel: &str, wake: Option<&Waker>) {
+        self.file_browser.close();
         if self.open.is_none() || self.active_file == rel && self.detail.as_ref().is_some_and(|d| d.active_file == rel) {
             return;
         }
@@ -610,6 +619,7 @@ impl Skills {
     }
 
     pub fn close(&mut self) {
+        self.file_browser.close();
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
         self.loading_file = None;
@@ -618,6 +628,9 @@ impl Skills {
     }
 
     pub fn escape(&mut self, wake: Option<&Waker>) -> bool {
+        if self.file_browser.close() {
+            return true;
+        }
         if self.review.is_some() || self.confirm_delete.is_some() {
             self.review = None;
             self.confirm_delete = None;

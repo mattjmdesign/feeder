@@ -3,6 +3,16 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.22
+
+- **Your tasks and calendar, in one local place.** Connect an agent that can see Asana, Linear or your work calendar, and have it relay open tasks and the week's events into Feeder over MCP. Nothing leaves this Mac, and no account is needed.
+- **Re-running the relay is safe.** Each item is keyed by its source and the source's own id, so tomorrow's run updates the same row instead of adding duplicates. A batch is all-or-nothing, and relayed text is checked for secrets and control characters.
+- **A Planner section with Tasks and Calendar.** The new left rail is shared by every screen and opens Tasks and Calendar inline. Tasks use a compact Linear-style list with priority, source, due date and an "Open in Asana/Linear" link when the source supplies one. The calendar shows a week or three days, overlapping events side by side, and a now line.
+- **Read-only where the source owns the data.** Imported tasks show their upstream status and stay read-only in Feeder; only local tasks get a checkbox. Freshness is shown in the Planner, with an amber warning when the last relay is more than a day old.
+- **Feed sidebar fix.** The settings button now sits above the Archived row instead of overlapping it.
+- **Skills read correctly in more MCP clients.** `read_skill` and `read_skill_file` include the file text in structured results, accept both relative paths and `skill://` URIs, and report the normalised path.
+- **Existing libraries upgrade safely.** The database moves to version 9 with a fixture test that opens a version 8 library and confirms saved updates and skills survive.
+
 ## 0.5.21
 
 - Fixed a startup error when opening an existing Feeder library after updating to 0.5.20. Feeder now upgrades the database so your saved updates and skills load again.

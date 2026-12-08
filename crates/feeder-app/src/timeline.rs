@@ -21,7 +21,7 @@ const AVATAR: f32 = 28.0;
 const GUTTER: f32 = 12.0;
 const PRELOAD: f32 = 1200.0;
 
-static ALL_ACTIVITY_ICON: Icon = Icon {
+pub(crate) static ALL_ACTIVITY_ICON: Icon = Icon {
     name: "feed-all-activity",
     view: 16.0,
     body: r#"<path d="M2.5 4.25h11M2.5 8h11M2.5 11.75h7.25" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" fill="none"/>"#,
@@ -73,10 +73,7 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
 
     let scroll_area = scroll_bar(k, "feed-scroll-area", &scroll_key, viewport).w_full().grow(1.0).min_h(0.0).transition(Transition::none());
     let main_area = col().key("feed-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(scroll_area);
-    let toolbar = Toolbar::new()
-        .leading(toolbar_breadcrumb(s, p, k))
-        .trailing(crate::widgets::tabs(s, k))
-        .trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k, reduced_motion, layer))
@@ -144,21 +141,11 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &m
     }
     let search = search_input.build(k).key("feed-search");
 
-    let unseen = s.unseen_count();
     let needs_count = s.projects.iter().filter(|sum| !sum.project.archived && sum.needs_you).count();
     let working_count = s.projects.iter().filter(|sum| !sum.project.archived && sum.active_pulse.is_some()).count();
 
-    let mut all_row = SidebarRow::new("All Activity")
-        .icon(&ALL_ACTIVITY_ICON)
-        .selected(s.nav.open.is_none() && s.nav.home_filter == HomeFilter::All)
-        .on_select(|s: &mut State, _| {
-            s.close_project();
-            s.nav.home_filter = HomeFilter::All;
-        });
-    if unseen > 0 {
-        all_row = all_row.badge(unseen.to_string());
-    }
-    let mut shelves = col().w_full().gap(2.0).role("list").label("Activity filters").child(all_row.build(k).key("feed-shelf-all"));
+    let mut shelves = col().w_full().gap(2.0).role("list").label("Activity filters");
+    let mut has_shelves = false;
 
     if needs_count > 0 || s.nav.home_filter == HomeFilter::NeedsYou {
         let mut needs_row = SidebarRow::new("Needs You")
@@ -172,6 +159,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &m
             needs_row = needs_row.badge(needs_count.to_string());
         }
         shelves = shelves.child(needs_row.build(k).key("feed-shelf-needs"));
+        has_shelves = true;
     }
 
     if working_count > 0 || s.nav.home_filter == HomeFilter::Working {
@@ -186,14 +174,20 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &m
             working_row = working_row.badge(working_count.to_string());
         }
         shelves = shelves.child(working_row.build(k).key("feed-shelf-working"));
+        has_shelves = true;
     }
 
-    let header = col().key("feed-sidebar-header").w_full().px(10.0).pt(4.0).pb(8.0).gap(8.0).child(search).child(shelves);
+    let mut header = col().key("feed-sidebar-header").w_full().px(10.0).pt(4.0).pb(8.0).gap(8.0).child(search);
+    if has_shelves {
+        header = header.child(shelves);
+    }
 
     let active = home::ordered_all_active(s);
     let archived: Vec<&ProjectSummary> = s.projects.iter().filter(|sum| sum.project.archived).collect();
 
-    let mut sb = col().key("feed-sidebar").w_full().h_full().gap(4.0).child(header);
+    let bottom_pad = if archived.is_empty() { crate::widgets::SETTINGS_CORNER_H } else { 0.0 };
+    let mut sb =
+        col().key("feed-sidebar").w_full().h_full().min_h(0.0).pb(bottom_pad).gap(4.0).child(crate::widgets::app_nav(s, k)).child(header);
     let mut head = SidebarHeader::new("Projects");
     if !active.is_empty() {
         head = head.count(active.len());
@@ -219,14 +213,16 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &m
     }
 
     if !archived.is_empty() {
-        let mut footer = col().key("feed-sidebar-footer").w_full().px(8.0).py(8.0).gap(4.0).child(Divider::horizontal().build(k)).child(
-            SidebarRow::new("Archived")
-                .badge(archived.len().to_string())
-                .selected(s.nav.show_archived)
-                .on_select(|s: &mut State, _| s.nav.show_archived = !s.nav.show_archived)
-                .build(k)
-                .key("feed-shelf-archived"),
-        );
+        let gear = row().key("feed-settings-corner").w_full().py(2.0).child(crate::chrome::menu(s, p, k, layer));
+        let mut footer =
+            col().key("feed-sidebar-footer").w_full().px(8.0).py(8.0).gap(4.0).child(gear).child(Divider::horizontal().build(k)).child(
+                SidebarRow::new("Archived")
+                    .badge(archived.len().to_string())
+                    .selected(s.nav.show_archived)
+                    .on_select(|s: &mut State, _| s.nav.show_archived = !s.nav.show_archived)
+                    .build(k)
+                    .key("feed-shelf-archived"),
+            );
         if s.nav.show_archived {
             let mut arch_list = col().w_full().max_h(160.0).gap(2.0).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(8.0);
             for sum in archived {

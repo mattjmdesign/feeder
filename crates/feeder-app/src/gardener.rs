@@ -1242,13 +1242,10 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
         col().w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child(scroll_area).child(composer(s, p, k, max_w, layer))
     };
     let main_area = col().key("curator-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(main_inner);
-    let toolbar = Toolbar::new()
-        .leading(toolbar_breadcrumb(s, p, k))
-        .trailing(crate::widgets::tabs(s, k))
-        .trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
 
     SplitView::new(main_area)
-        .sidebar(&s.curator_pane, |s: &mut State| &mut s.curator_pane, sidebar_view(s, p, k))
+        .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
         .toolbar(toolbar)
         .titlebar_inset(inset)
         .frame_inset(style::PANE_INSET)
@@ -1321,6 +1318,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .min_h(0.0)
         .pb(crate::widgets::SETTINGS_CORNER_H)
         .instant_changes()
+        .child(crate::widgets::app_nav(s, k))
         .child(header)
         .child(col().w_full().grow(1.0).min_h(0.0).child(thread_list(s, p, k)))
 }
