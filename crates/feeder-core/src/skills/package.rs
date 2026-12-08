@@ -127,6 +127,7 @@ mod tests {
             updated_at: 0,
             synced_at: None,
             shared_override: None,
+            on_request: false,
         }
     }
 

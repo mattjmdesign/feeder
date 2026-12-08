@@ -23,7 +23,6 @@ pub(super) fn has_tool(name: &str) -> bool {
 pub(super) fn tools() -> Vec<Value> {
     vec![json!({
         "name": "connection_health",
-        "title": "Connection health",
         "description": "Show this MCP server's health and which local agent tools are connected to Feeder.",
         "inputSchema": {
             "type": "object",

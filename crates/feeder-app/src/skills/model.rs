@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use feeder_core::skills::{
     DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillBlock, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion,
-    catalog_package, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
+    ToolActivity, catalog_package, client_name, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
 };
 use rune::{TextEdit, Waker};
 use rune_kit::TreeModel;
@@ -199,6 +199,9 @@ pub struct Skills {
     pub root_override: Option<PathBuf>,
     pub activity: Vec<SkillEvent>,
     pub activity_summary: SkillActivitySummary,
+    pub activity_hidden: Vec<String>,
+    pub show_other_clients: bool,
+    pub scene_activity: bool,
     pub installs: BTreeMap<String, Vec<SkillInstall>>,
     pub disabled: Vec<DisabledSkill>,
     pub blocks: Vec<SkillBlock>,
@@ -211,6 +214,12 @@ pub struct Skills {
     generation: u64,
     in_flight: Option<(u64, String, String, String)>,
     pending_load: Arc<Mutex<Option<SkillLoadDone>>>,
+}
+
+const RECOGNIZED_HOSTS: &[&str] = &["OpenBot", "T3 Code", "Amp"];
+
+pub fn is_other_client(tool: &ToolActivity) -> bool {
+    !crate::agents::has_logo(&tool.name) && !RECOGNIZED_HOSTS.iter().any(|host| host.eq_ignore_ascii_case(&tool.name))
 }
 
 impl Default for Skills {
@@ -237,6 +246,9 @@ impl Default for Skills {
             root_override: None,
             activity: Vec::new(),
             activity_summary: SkillActivitySummary::default(),
+            activity_hidden: Vec::new(),
+            show_other_clients: false,
+            scene_activity: false,
             installs: BTreeMap::new(),
             disabled: Vec::new(),
             blocks: Vec::new(),
@@ -337,8 +349,33 @@ impl Skills {
         if events == self.activity {
             return;
         }
-        self.activity_summary = SkillActivitySummary::from_events(&events);
         self.activity = events;
+        self.summarize_activity();
+    }
+
+    pub fn toggle_other_clients(&mut self) {
+        self.show_other_clients = !self.show_other_clients;
+        self.summarize_activity();
+    }
+
+    pub fn activity_shown(&self, event: &SkillEvent) -> bool {
+        let tool = self.activity_summary.tool_for(client_name(event));
+        self.show_other_clients || !self.activity_hidden.iter().any(|hidden| hidden == tool)
+    }
+
+    fn summarize_activity(&mut self) {
+        let all = SkillActivitySummary::from_events(&self.activity);
+        let hidden: Vec<&ToolActivity> = all.tools.iter().filter(|tool| is_other_client(tool)).collect();
+        self.activity_hidden = hidden.iter().map(|tool| tool.name.clone()).collect();
+        if self.show_other_clients || hidden.is_empty() {
+            self.activity_summary = all;
+            return;
+        }
+        let hidden_clients: HashSet<&str> = hidden.iter().flat_map(|tool| tool.clients.iter().map(String::as_str)).collect();
+        let kept: Vec<SkillEvent> = self.activity.iter().filter(|event| !hidden_clients.contains(client_name(event))).cloned().collect();
+        let mut summary = SkillActivitySummary::from_events(&kept);
+        summary.tools.extend(all.tools.into_iter().filter(is_other_client));
+        self.activity_summary = summary;
     }
 
     pub fn set_skills(&mut self, mut list: Vec<Skill>, wake: Option<&Waker>) {
@@ -1287,6 +1324,7 @@ mod tests {
             updated_at: 2000,
             synced_at: source.map(|_| 2000),
             shared_override: None,
+            on_request: false,
         }
     }
 
@@ -1699,6 +1737,94 @@ mod tests {
         assert_eq!(summary.reads, 1);
         assert_eq!(summary.median_micros, Some(750));
         assert_eq!(summary.read_after.get(&1).map(Vec::as_slice), Some(["motion-craft".to_string()].as_slice()));
+    }
+
+    #[test]
+    fn test_clients_stay_out_of_the_figures_until_shown() {
+        let read = |id: i64, client: &str| SkillEvent {
+            id,
+            at: id * 1_000,
+            client: Some(client.to_string()),
+            kind: SkillEventKind::Read,
+            query: None,
+            skill: Some("motion-craft".to_string()),
+            detail: None,
+            results: Vec::new(),
+            left_out: 0,
+            micros: 0,
+        };
+        let connect = SkillEvent {
+            id: 0,
+            at: 0,
+            client: Some("probe".to_string()),
+            kind: SkillEventKind::Connect,
+            query: None,
+            skill: None,
+            detail: Some("probe".to_string()),
+            results: Vec::new(),
+            left_out: 0,
+            micros: 0,
+        };
+        let mut skills = Skills::default();
+        skills.set_activity(vec![connect, read(1, "codex"), read(2, "probe"), read(3, "probe")]);
+
+        assert_eq!(skills.activity_hidden, vec!["probe".to_string()], "a connect event must not make an unknown client known");
+        assert_eq!(skills.activity_summary.reads, 1);
+        assert_eq!(skills.activity_summary.skills[0].tools, vec!["Codex".to_string()]);
+        assert!(skills.activity_shown(&skills.activity[1]));
+        assert!(!skills.activity_shown(&skills.activity[2]));
+        assert!(skills.activity_summary.tools.iter().any(|tool| tool.name == "probe"), "hidden clients can still be named");
+
+        skills.toggle_other_clients();
+        assert_eq!(skills.activity_summary.reads, 3);
+        assert!(skills.activity_shown(&skills.activity[2]));
+    }
+
+    #[test]
+    fn recognized_hosts_count_as_known_without_logos_or_connect_events() {
+        let read = |id: i64, client: &str| SkillEvent {
+            id,
+            at: id * 1_000,
+            client: Some(client.to_string()),
+            kind: SkillEventKind::Read,
+            query: None,
+            skill: Some("motion-craft".to_string()),
+            detail: None,
+            results: Vec::new(),
+            left_out: 0,
+            micros: 0,
+        };
+        let mut skills = Skills::default();
+        skills.set_activity(vec![
+            read(1, "claude-ai"),
+            read(2, "openbot"),
+            read(3, "t3-code"),
+            read(4, "amp"),
+            read(5, "probe"),
+            read(6, "harness-debate"),
+        ]);
+
+        assert_eq!(skills.activity_hidden, vec!["harness-debate".to_string(), "probe".to_string()]);
+        assert_eq!(skills.activity_summary.reads, 4);
+        for event in &skills.activity[..4] {
+            assert!(skills.activity_shown(event), "{:?} should be shown", event.client);
+        }
+        for event in &skills.activity[4..] {
+            assert!(!skills.activity_shown(event), "{:?} should be hidden", event.client);
+        }
+        let dummy = |name: &str| ToolActivity {
+            name: name.to_string(),
+            clients: vec![],
+            own_skills: None,
+            searches: 0,
+            matched: 0,
+            loads: 1,
+            last_seen: 0,
+        };
+        assert!(!is_other_client(&dummy("OpenBot")));
+        assert!(!is_other_client(&dummy("T3 Code")));
+        assert!(!is_other_client(&dummy("Amp")));
+        assert!(is_other_client(&dummy("probe")));
     }
 
     #[test]

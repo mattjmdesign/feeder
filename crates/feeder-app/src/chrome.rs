@@ -33,7 +33,7 @@ pub fn bar(s: &State, p: &Palette, k: &Kit, inset: f32, leading: El, trailing: O
     if let Some(t) = trailing {
         toolbar = toolbar.trailing(t);
     }
-    toolbar.trailing(curator_button(s, p)).build(k).key("bar")
+    toolbar.trailing(curator_button(s, p, k)).build(k).key("bar")
 }
 
 pub fn settings_corner(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {

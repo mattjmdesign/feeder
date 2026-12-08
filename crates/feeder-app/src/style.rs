@@ -17,6 +17,7 @@ pub struct Palette {
     pub selection: Color,
     pub amber: Color,
     pub live: Color,
+    pub accent: Color,
 }
 
 pub fn palette(dark: bool) -> Palette {
@@ -35,6 +36,7 @@ pub fn palette(dark: bool) -> Palette {
             selection: oklch(0.65, 0.14, 255.0).alpha(0.32),
             amber: oklch(0.78, 0.14, 72.0),
             live: oklch(0.74, 0.15, 152.0),
+            accent: oklch(0.65, 0.14, 255.0),
         }
     } else {
         Palette {
@@ -51,12 +53,13 @@ pub fn palette(dark: bool) -> Palette {
             selection: oklch(0.60, 0.16, 255.0).alpha(0.24),
             amber: oklch(0.60, 0.16, 68.0),
             live: oklch(0.54, 0.16, 152.0),
+            accent: oklch(0.60, 0.16, 255.0),
         }
     }
 }
 
 pub fn kit(p: &Palette) -> Kit {
-    let mut k = Kit::from_palette(PaletteSeed { bg: p.card, fg: p.text, accent: oklch(0.65, 0.14, 255.0) });
+    let mut k = Kit::from_palette(PaletteSeed { bg: p.card, fg: p.text, accent: p.accent });
     k.c.bg_deep = p.bg;
     if !p.dark {
         k.c.knob = p.card;
@@ -70,12 +73,20 @@ pub fn kit(p: &Palette) -> Kit {
 
 pub const PANE_INSET: f32 = 8.0;
 pub const PAGE_PAD: f32 = 24.0;
+pub const CARD_MIN_W: f32 = 408.0;
 
 pub fn pane_kit(k: &Kit, p: &Palette) -> Kit {
     let mut k = k.clone();
     k.radius.lg = 12.0;
     k.c.bg_deep = p.rail;
     k.c.border_muted = p.hairline;
+    k
+}
+
+pub fn section_kit(k: &Kit, p: &Palette) -> Kit {
+    let mut k = k.clone();
+    k.c.text_muted = p.text_3;
+    k.c.text_faint = p.text_3;
     k
 }
 

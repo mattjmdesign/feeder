@@ -20,7 +20,6 @@ use crate::watch::NotebookOp;
 use crate::{CopyTarget, State, ToastItem, ToastKind, agents};
 
 pub(crate) const INDEX_MAX_W: f32 = 720.0;
-const CARD_MIN_W: f32 = 408.0;
 const CARD_H: f32 = 112.0;
 const CARD_PAD: f32 = 8.0;
 const TILE: f32 = CARD_H - 2.0 * CARD_PAD;
@@ -719,7 +718,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .instant_changes()
         .child(scroll_area);
 
-    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p, k));
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
@@ -852,7 +851,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .instant_changes()
         .child(crate::widgets::app_nav(s, k))
         .child(header)
-        .child(el().w_full().px(8.0).child(topics_head.build(k)));
+        .child(el().w_full().px(8.0).child(topics_head.build(&style::section_kit(k, p))));
 
     if nb.tree.is_empty() {
         sb = sb.child(
@@ -979,7 +978,7 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
 fn card_grid(s: &State, pages: &[&Page], rank: usize, p: &Palette) -> El {
     let main_w = if s.notebook.main_w > 0.0 { s.notebook.main_w } else { (s.window_size[0] - 240.0).max(320.0) };
     let avail = (main_w - INDEX_PAD * 2.0).max(200.0);
-    let cols = (((avail + CARD_GAP) / (CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
+    let cols = (((avail + CARD_GAP) / (style::CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
     let card_w = ((avail - CARD_GAP * (cols - 1) as f32) / cols as f32).floor();
     let mut grid = col().w_full().gap(CARD_GAP);
     for chunk in pages.chunks(cols) {

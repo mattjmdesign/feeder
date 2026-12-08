@@ -1,5 +1,6 @@
 mod agent;
 pub mod atomic;
+pub mod backup;
 mod detect;
 pub mod gardener;
 mod guide;

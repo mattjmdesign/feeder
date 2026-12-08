@@ -72,7 +72,7 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
 
     let scroll_area = scroll_bar(k, "feed-scroll-area", &scroll_key, viewport).w_full().grow(1.0).min_h(0.0).transition(Transition::none());
     let main_area = col().key("feed-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(scroll_area);
-    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p, k));
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k, reduced_motion, layer))
@@ -191,7 +191,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit, reduced_motion: bool, layer: &m
     if !active.is_empty() {
         head = head.count(active.len());
     }
-    sb = sb.child(head.build(k).key("feed-projects-head"));
+    sb = sb.child(head.build(&style::section_kit(k, p)).key("feed-projects-head"));
 
     if active.is_empty() {
         sb = sb.child(

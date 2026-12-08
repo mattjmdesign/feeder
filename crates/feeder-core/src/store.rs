@@ -300,7 +300,7 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 impl Store {
     pub fn open_default() -> Result<Store> {
@@ -334,6 +334,8 @@ impl Store {
             tx.commit()?;
         }
         ensure_column(&conn, "tasks", "url", "TEXT")?;
+        ensure_column(&conn, "tasks", "removed_at", "INTEGER")?;
+        ensure_column(&conn, "skills", "on_request", "INTEGER NOT NULL DEFAULT 0")?;
         ensure_column(&conn, "calendar_events", "url", "TEXT")?;
         for (column, definition) in [("meeting_url", "TEXT"), ("color", "TEXT"), ("removed_at", "INTEGER")] {
             ensure_column(&conn, "calendar_events", column, definition)?;
@@ -1540,6 +1542,7 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
         CREATE INDEX IF NOT EXISTS calendar_by_start ON calendar_events(starts_at, id);
         CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
     )?;
+    ensure_column(conn, "tasks", "removed_at", "INTEGER")?;
     migrate_projects(conn)?;
     migrate_updates(conn, dir)?;
     conn.execute("CREATE INDEX IF NOT EXISTS updates_by_commit ON updates(project_id, commit_sha) WHERE commit_sha IS NOT NULL", [])?;
@@ -1918,6 +1921,27 @@ mod tests {
         assert!(created);
         assert_eq!(store.task(task.id).unwrap().unwrap().title, "After upgrade");
         assert_eq!(store.timeline(10).unwrap()[0].body, "Kept update");
+        drop(store);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn upgrades_version_nine_stores_without_task_or_skill_columns() {
+        let (store, dir) = temp_store("v9-columns-upgrade");
+        let (task, _) = store.add_task(crate::NewTask { title: "Survives the upgrade".into(), ..crate::NewTask::default() }).unwrap();
+        let draft = crate::skills::SkillDraft::new("upgrade-column", "Upgrade column fixture.", "Keep this body.");
+        store.create_skill(&draft).unwrap();
+        store
+            .connection()
+            .execute_batch("ALTER TABLE tasks DROP COLUMN removed_at; ALTER TABLE skills DROP COLUMN on_request; PRAGMA user_version = 9;")
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&dir).unwrap();
+        assert_eq!(store.task(task.id).unwrap().map(|task| task.title), Some("Survives the upgrade".to_string()));
+        assert!(store.skill("upgrade-column").unwrap().is_some_and(|skill| !skill.on_request));
+        let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
+        assert_eq!(version, 10);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }

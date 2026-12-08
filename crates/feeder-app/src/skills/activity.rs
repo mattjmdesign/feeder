@@ -1,10 +1,11 @@
 use feeder_core::ago;
-use feeder_core::skills::{SkillEvent, SkillEventKind, SkillHost};
+use feeder_core::skills::{SkillEvent, SkillEventKind, SkillUse, ToolActivity, client_name};
 use rune::{Color, Cursor, El, Icon, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit};
 
 use super::INDEX_MAX_W;
 use crate::State;
+use crate::agents;
 use crate::style::{self, Palette};
 
 pub(super) static ACTIVITY_ICON: Icon = Icon {
@@ -13,9 +14,14 @@ pub(super) static ACTIVITY_ICON: Icon = Icon {
     body: r#"<path d="M1.75 8.25h2.5l1.75-4.5 3.5 8.5 1.75-4h3" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-const RECENT_SHOWN: usize = 120;
+const RECENT_SHOWN: usize = 60;
+const TOP_SKILLS_SHOWN: usize = 6;
+const HIDDEN_NAMES_SHOWN: usize = 3;
+const COUNT_COLUMN_W: f32 = 64.0;
+const WHEN_COLUMN_W: f32 = 84.0;
 const TIME_COLUMN_W: f32 = 64.0;
-const HOST_COLUMN_W: f32 = 112.0;
+const ROW_MARK: f32 = 18.0;
+const SMALL_MARK: f32 = 14.0;
 
 pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
     let sk = &s.skills;
@@ -30,7 +36,7 @@ pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
                 .key("skills-activity-clear"),
         );
     }
-    let page = col().key("skills-activity").w_full().max_w(INDEX_MAX_W).gap(28.0).child(top);
+    let page = col().key("skills-activity").w_full().max_w(INDEX_MAX_W).gap(32.0).child(top);
     if sk.activity.is_empty() {
         return page.child(
             text("When a connected tool searches for a skill or loads one through Feeder, it shows up here.")
@@ -39,91 +45,245 @@ pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
                 .wrap(),
         );
     }
-    page.child(stats_row(s, p)).child(hosts_section(s, p)).child(recent_section(s, p))
-}
-
-fn stats_row(s: &State, p: &Palette) -> El {
-    let summary = &s.skills.activity_summary;
-    let share = |part: usize| (part * 100).checked_div(summary.searches).map_or_else(|| "–".to_string(), |percent| format!("{percent}%"));
-    let typical = summary.median_micros.map_or_else(|| "–".to_string(), format_duration);
-    row()
-        .key("skills-activity-stats")
-        .w_full()
-        .gap(12.0)
-        .flex_wrap()
-        .child(stat_tile("Searches", summary.searches.to_string(), p))
-        .child(stat_tile("Returned skills", share(summary.found), p))
-        .child(stat_tile("Followed by a skill load", share(summary.led_to_read), p))
-        .child(stat_tile("Typical lookup time", typical, p))
-}
-
-fn stat_tile(label: &str, value: String, p: &Palette) -> El {
-    col()
-        .grow(1.0)
-        .min_w(150.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(4.0)
-        .radius(12.0)
-        .fill(p.card)
-        .border(1.0, p.hairline)
-        .child(text(label.to_string()).font(style::META).color(p.text_3))
-        .child(text(value).font(style::DISPLAY).color(p.text))
-}
-
-fn section(title: &str, body: El, p: &Palette) -> El {
-    col().w_full().gap(12.0).child(text(title.to_string()).font(style::SECTION_TITLE).color(p.text)).child(body)
-}
-
-fn hosts_section(s: &State, p: &Palette) -> El {
-    let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
-    for (index, host) in s.skills.activity_summary.hosts.iter().filter(|host| host.connections > 0).enumerate() {
-        let mut item = row().key(format!("skills-host-{}", host.client)).w_full().px(16.0).py(12.0).gap(12.0).center_y();
-        if index > 0 {
-            item = item.border_sides([1.0, 0.0, 0.0, 0.0], p.hairline);
-        }
-        list = list.child(
-            item.child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
-                    .child(text(host.client.clone()).font(style::NAME).color(p.text))
-                    .child(text(host_line(host)).font(style::META).color(p.text_2).wrap()),
-            )
-            .child(text(format!("Last seen {}", ago(host.last_seen, s.now))).font(style::META).color(p.text_3)),
-        );
+    let mut page = page.child(figures(s, p)).child(tools_section(s, p, k));
+    if !sk.activity_summary.skills.is_empty() {
+        page = page.child(skills_section(s, p));
     }
-    section("Connected tools", list, p)
+    page.child(recent_section(s, p))
 }
 
-fn host_line(host: &SkillHost) -> String {
-    let visits = if host.connections == 1 { "1 connection".to_string() } else { format!("{} connections", host.connections) };
-    match &host.loads_own {
-        Some(tool) => {
-            let skills = if host.left_out == 1 { "1 skill".to_string() } else { format!("{} skills", host.left_out) };
-            format!("Recognised as {tool}. Leaves out {skills} it already loads · {visits}")
+fn card() -> El {
+    col().w_full().radius(12.0)
+}
+
+fn framed(body: El, p: &Palette) -> El {
+    body.fill(p.card).border(1.0, p.hairline).clip_rounded(12.0)
+}
+
+fn divided(item: El, index: usize, p: &Palette) -> El {
+    if index == 0 { item } else { item.border_sides([1.0, 0.0, 0.0, 0.0], p.hairline) }
+}
+
+fn figures(s: &State, p: &Palette) -> El {
+    let summary = &s.skills.activity_summary;
+    let useful = (summary.led_to_read * 100).checked_div(summary.searches).map_or_else(|| "–".to_string(), |percent| format!("{percent}%"));
+    let cells =
+        [("Skill loads", summary.reads.to_string()), ("Lookups", summary.searches.to_string()), ("Lookups that led to a load", useful)];
+    let separated = s.skills.main_w >= 560.0;
+    let mut strip = row().key("skills-activity-figures").w_full().flex_wrap();
+    for (index, (label, value)) in cells.into_iter().enumerate() {
+        let cell = col()
+            .grow(1.0)
+            .min_w(150.0)
+            .px(20.0)
+            .py(16.0)
+            .gap(2.0)
+            .child(text(value).font(style::DISPLAY).color(p.text))
+            .child(text(label.to_string()).font(style::META).color(p.text_2).wrap());
+        strip = strip.child(if index == 0 || !separated { cell } else { cell.border_sides([0.0, 0.0, 0.0, 1.0], p.hairline) });
+    }
+    framed(card().child(strip), p)
+}
+
+fn section_head(title: &str, action: Option<El>, p: &Palette) -> El {
+    let head = row().w_full().gap(12.0).center_y().child(text(title.to_string()).font(style::SECTION_TITLE).color(p.text));
+    match action {
+        Some(action) => head.child(rune::spacer()).child(action),
+        None => head,
+    }
+}
+
+fn count_cell(value: String, color: Color) -> El {
+    row().w(COUNT_COLUMN_W).justify_end().child(text(value).font(style::META).color(color))
+}
+
+fn tools_section(s: &State, p: &Palette, k: &Kit) -> El {
+    let sk = &s.skills;
+    let narrow = sk.main_w < 560.0;
+    let hidden = &sk.activity_hidden;
+    let action = (!hidden.is_empty()).then(|| {
+        let label = if sk.show_other_clients { "Hide Other Clients" } else { "Show Other Clients" };
+        Button::new(label)
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.skills.toggle_other_clients())
+            .build(k)
+            .key("skills-activity-others")
+    });
+    let shown: Vec<&ToolActivity> =
+        sk.activity_summary.tools.iter().filter(|tool| sk.show_other_clients || !hidden.contains(&tool.name)).collect();
+    let mut section = col().w_full().gap(12.0).child(section_head("Tools", action, p));
+    if shown.is_empty() {
+        let mut note = col()
+            .key("skills-tools-empty")
+            .w_full()
+            .gap(4.0)
+            .child(text("No known tools have connected yet.").font(style::BODY).color(p.text_2).wrap());
+        if !hidden.is_empty() && !sk.show_other_clients {
+            note = note.child(text(hidden_note(hidden)).font(style::META).color(p.text_3).wrap());
         }
-        None => format!("Unrecognized tool · sees the shared catalog · {visits}"),
+        return section.child(note);
+    }
+    let mut header = row()
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(12.0)
+        .child(text("Tool").font(style::META).color(p.text_3).grow(1.0))
+        .child(count_cell("Lookups".into(), p.text_3))
+        .child(count_cell("Loads".into(), p.text_3));
+    if !narrow {
+        header = header.child(row().w(WHEN_COLUMN_W).justify_end().child(text("Last used").font(style::META).color(p.text_3)));
+    }
+    let mut list = card().child(header.border_sides([0.0, 0.0, 1.0, 0.0], p.hairline));
+    for (index, tool) in shown.into_iter().enumerate() {
+        list = list.child(divided(tool_row(s, tool, p), index, p));
+    }
+    section = section.child(framed(list, p));
+    if !hidden.is_empty() && !sk.show_other_clients {
+        section = section.child(text(hidden_note(hidden)).font(style::META).color(p.text_3).wrap());
+    }
+    section
+}
+
+fn tool_row(s: &State, tool: &ToolActivity, p: &Palette) -> El {
+    let quiet = |value: usize| if value == 0 { p.text_3 } else { p.text };
+    let narrow = s.skills.main_w < 560.0;
+    let mut line = row()
+        .key(format!("skills-tool-{}", tool.name))
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0)
+        .center_y()
+        .child(row().w(ROW_MARK).center().child(agents::mark(&tool.name, p, ROW_MARK, s.agent_icon(&tool.name))))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(tool.name.clone()).font(style::NAME).color(p.text).truncate())
+                .child(text(tool_status(tool)).font(style::META).color(p.text_2).wrap()),
+        )
+        .child(count_cell(tool.searches.to_string(), quiet(tool.searches)))
+        .child(count_cell(tool.loads.to_string(), quiet(tool.loads)));
+    if !narrow {
+        line = line.child(row().w(WHEN_COLUMN_W).justify_end().child(text(ago(tool.last_seen, s.now)).font(style::META).color(p.text_3)));
+    }
+    line
+}
+
+fn tool_status(tool: &ToolActivity) -> String {
+    let doing = if tool.loads > 0 {
+        "Loads skills from Feeder"
+    } else if tool.searches > 0 {
+        "Searches Feeder but hasn't loaded a skill"
+    } else {
+        "Connected, hasn't searched yet"
+    };
+    match tool.own_skills {
+        Some(1) => format!("{doing} · 1 also installed locally"),
+        Some(own) if own > 1 => format!("{doing} · {own} also installed locally"),
+        _ => doing.to_string(),
+    }
+}
+
+fn hidden_note(hidden: &[String]) -> String {
+    let named = hidden.iter().take(HIDDEN_NAMES_SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let rest = hidden.len().saturating_sub(HIDDEN_NAMES_SHOWN);
+    let names = if rest == 0 { named } else { format!("{named} and {rest} more") };
+    if hidden.len() == 1 {
+        format!("Hiding {names}. It isn't a tool Feeder knows, so it's left out of the counts.")
+    } else {
+        format!("Hiding {names}. They aren't tools Feeder knows, so they're left out of the counts.")
+    }
+}
+
+fn skills_section(s: &State, p: &Palette) -> El {
+    let mut list = card();
+    for (index, used) in s.skills.activity_summary.skills.iter().take(TOP_SKILLS_SHOWN).enumerate() {
+        list = list.child(divided(skill_row(s, used, p), index, p));
+    }
+    col().w_full().gap(12.0).child(section_head("Most loaded skills", None, p)).child(framed(list, p))
+}
+
+fn skill_row(s: &State, used: &SkillUse, p: &Palette) -> El {
+    let mut marks = row().gap(6.0).center_y();
+    for tool in &used.tools {
+        marks = marks.child(agents::mark(tool, p, SMALL_MARK, s.agent_icon(tool)));
+    }
+    let open = used.skill.clone();
+    let loads = if used.loads == 1 { "1 load".to_string() } else { format!("{} loads", used.loads) };
+    row()
+        .key(format!("skills-used-{}", used.skill))
+        .role("button")
+        .label(format!("Open {}", used.skill))
+        .focusable(true)
+        .hover(p.hover)
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut State| s.skills_open(&open))
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .child(text(used.skill.clone()).font(style::NAME).color(p.text).truncate().grow(1.0).min_w(0.0))
+        .child(marks)
+        .child(row().w(WHEN_COLUMN_W).justify_end().child(text(loads).font(style::META).color(p.text_2)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EmptyRecent {
+    HiddenEvents,
+    OnlyHiddenConnections,
+    OnlyConnections,
+}
+
+fn empty_recent_state(sk: &crate::skills::Skills) -> EmptyRecent {
+    if sk.activity.iter().any(|event| event.kind != SkillEventKind::Connect && !sk.activity_shown(event)) {
+        return EmptyRecent::HiddenEvents;
+    }
+    let has_shown_tools = sk.activity_summary.tools.iter().any(|tool| sk.show_other_clients || !sk.activity_hidden.contains(&tool.name));
+    if !sk.show_other_clients && !sk.activity_hidden.is_empty() && !has_shown_tools {
+        EmptyRecent::OnlyHiddenConnections
+    } else {
+        EmptyRecent::OnlyConnections
+    }
+}
+
+fn empty_recent_note(kind: EmptyRecent) -> &'static str {
+    match kind {
+        EmptyRecent::HiddenEvents => "No searches or skill loads from known tools yet. Activity from other clients is hidden.",
+        EmptyRecent::OnlyHiddenConnections => "No searches or skill loads yet. Only hidden clients have connected.",
+        EmptyRecent::OnlyConnections => "No searches or skill loads yet. Connections are counted under Tools.",
     }
 }
 
 fn recent_section(s: &State, p: &Palette) -> El {
-    let mut list = col().w_full().radius(12.0).fill(p.card).border(1.0, p.hairline);
-    for (index, event) in s.skills.activity.iter().take(RECENT_SHOWN).enumerate() {
-        let mut item = row().key(format!("skills-event-{}", event.id)).w_full().px(16.0).py(10.0).gap(12.0);
-        if index > 0 {
-            item = item.border_sides([1.0, 0.0, 0.0, 0.0], p.hairline);
-        }
-        let host = event.client.clone().unwrap_or_else(|| "Unknown".to_string());
-        list = list.child(
-            item.child(text(ago(event.at, s.now)).font(style::META).color(p.text_3).w(TIME_COLUMN_W))
-                .child(text(host).font(style::META).color(p.text_3).truncate().w(HOST_COLUMN_W))
-                .child(event_body(s, event, p).grow(1.0).min_w(0.0))
-                .child(text(format_duration(event.micros)).font(style::META).color(p.text_3)),
-        );
+    let sk = &s.skills;
+    let events = sk.activity.iter().filter(|event| event.kind != SkillEventKind::Connect && sk.activity_shown(event)).take(RECENT_SHOWN);
+    let mut list = card();
+    let mut count = 0;
+    for (index, event) in events.enumerate() {
+        list = list.child(divided(event_row(s, event, p), index, p));
+        count += 1;
     }
-    section("Recent", list, p)
+    let body =
+        if count == 0 { text(empty_recent_note(empty_recent_state(sk))).font(style::BODY).color(p.text_2).wrap() } else { framed(list, p) };
+    col().w_full().gap(12.0).child(section_head("Recent", None, p)).child(body)
+}
+
+fn event_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
+    let tool = s.skills.activity_summary.tool_for(client_name(event)).to_string();
+    row()
+        .key(format!("skills-event-{}", event.id))
+        .w_full()
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .child(text(ago(event.at, s.now)).font(style::META).color(p.text_3).w(TIME_COLUMN_W))
+        .child(row().w(SMALL_MARK).h(20.0).center().child(agents::mark(&tool, p, SMALL_MARK, s.agent_icon(&tool))))
+        .child(event_body(s, event, p).grow(1.0).min_w(0.0))
 }
 
 fn event_body(s: &State, event: &SkillEvent, p: &Palette) -> El {
@@ -133,23 +293,15 @@ fn event_body(s: &State, event: &SkillEvent, p: &Palette) -> El {
             let lead = if event.kind == SkillEventKind::Search { "Searched" } else { "Suggested for" };
             col().gap(6.0).child(phrase(&[(lead, p.text_2), (&quoted, p.text)])).child(results_row(s, event, p))
         }
-        SkillEventKind::Overview => plain("Browsed the package overview", p),
+        SkillEventKind::Overview => plain("Browsed the skill packages", p),
         SkillEventKind::Package => {
             let package = event.query.clone().unwrap_or_default();
             col().gap(6.0).child(phrase(&[("Opened package", p.text_2), (&package, p.text)])).child(results_row(s, event, p))
         }
         SkillEventKind::Read => skill_line("Loaded", event.skill.as_deref().unwrap_or_default(), None, p),
         SkillEventKind::ReadFile => skill_line("Opened a file in", event.skill.as_deref().unwrap_or_default(), event.detail.as_deref(), p),
-        SkillEventKind::Listing => {
-            plain(&format!("Listed skills through the Skills extension · {}", event.detail.clone().unwrap_or_default()), p)
-        }
-        SkillEventKind::Connect => plain(
-            &match &event.detail {
-                Some(tool) => format!("Connected as {tool} · left out {} it already loads", event.left_out),
-                None => "Connected · unrecognized tool · sees the shared catalog".to_string(),
-            },
-            p,
-        ),
+        SkillEventKind::Listing => plain("Listed skills through the Skills extension", p),
+        SkillEventKind::Connect => plain("Connected", p),
     }
 }
 
@@ -171,42 +323,42 @@ fn skill_line(lead: &str, skill: &str, file: Option<&str>, p: &Palette) -> El {
     col()
         .role("button")
         .label(format!("Open {skill}"))
+        .focusable(true)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut State| s.skills_open(&name))
         .child(phrase(&[(lead, p.text_2), (skill, p.text), (&file, p.text_3)]))
 }
 
+fn chip(label: String, fill: Color, color: Color) -> El {
+    row().h(20.0).px(7.0).center_y().radius(6.0).fill(fill).child(text(label).font(style::META).color(color))
+}
+
 fn results_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
-    if matches!(event.kind, SkillEventKind::Search | SkillEventKind::Suggest)
+    if event.kind.finds_skills()
         && let Some(name) = &event.detail
     {
         return plain(&format!("Already available locally · {name}"), p);
     }
     if event.results.is_empty() {
-        return row().child(
-            row().h(20.0).px(7.0).center_y().radius(6.0).fill(p.amber.alpha(0.14)).child(text("No match").font(style::META).color(p.amber)),
-        );
+        return row().child(chip("No match".into(), p.amber.alpha(0.14), p.amber));
     }
     let loaded = s.skills.activity_summary.read_after.get(&event.id);
     let mut chips = row().gap(6.0).flex_wrap();
     for name in &event.results {
         let was_loaded = loaded.is_some_and(|names| names.contains(name));
-        let (fill, color) = if was_loaded { (p.live.alpha(0.16), p.live) } else { (p.hover, p.text_2) };
-        let label = if was_loaded { format!("{name} · loaded") } else { name.clone() };
+        let item = if was_loaded {
+            chip(format!("{name} · loaded"), p.accent.alpha(0.14), p.accent)
+        } else {
+            chip(name.clone(), p.hover, p.text_2)
+        };
         let open = name.clone();
         chips = chips.child(
-            row()
-                .key(format!("skills-event-{}-{name}", event.id))
+            item.key(format!("skills-event-{}-{name}", event.id))
                 .role("button")
                 .label(format!("Open {name}"))
-                .h(20.0)
-                .px(7.0)
-                .center_y()
-                .radius(6.0)
-                .fill(fill)
+                .focusable(true)
                 .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut State| s.skills_open(&open))
-                .child(text(label).font(style::META).color(color)),
+                .on_press(move |s: &mut State| s.skills_open(&open)),
         );
     }
     if event.left_out > 0 {
@@ -215,51 +367,68 @@ fn results_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
     chips
 }
 
-pub(super) fn format_duration(micros: u64) -> String {
-    if micros < 1_000 {
-        format!("{micros} µs")
-    } else if micros < 1_000_000 {
-        format!("{:.1} ms", micros as f64 / 1_000.0)
-    } else {
-        format!("{:.1} s", micros as f64 / 1_000_000.0)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn durations_read_in_the_right_unit() {
-        assert_eq!(format_duration(420), "420 µs");
-        assert_eq!(format_duration(1_500), "1.5 ms");
-        assert_eq!(format_duration(2_300_000), "2.3 s");
+    fn tool(searches: usize, loads: usize, own_skills: Option<usize>) -> ToolActivity {
+        ToolActivity { name: "Codex".into(), clients: vec!["codex".into()], own_skills, searches, matched: 0, loads, last_seen: 0 }
     }
 
     #[test]
-    fn duration_units_change_at_their_boundaries() {
-        assert_eq!(format_duration(0), "0 µs");
-        assert_eq!(format_duration(999), "999 µs");
-        assert_eq!(format_duration(1_000), "1.0 ms");
-        assert_eq!(format_duration(1_000_000), "1.0 s");
-        assert_eq!(format_duration(12_345), "12.3 ms");
-        assert_eq!(format_duration(1_500_000), "1.5 s");
+    fn tool_status_says_whether_skills_come_from_feeder() {
+        assert_eq!(tool_status(&tool(3, 2, None)), "Loads skills from Feeder");
+        assert_eq!(tool_status(&tool(3, 0, None)), "Searches Feeder but hasn't loaded a skill");
+        assert_eq!(tool_status(&tool(0, 0, None)), "Connected, hasn't searched yet");
     }
 
     #[test]
-    fn host_lines_say_whether_the_tool_was_recognised() {
-        let known = SkillHost { client: "codex".into(), loads_own: Some("Codex".into()), left_out: 3, connections: 2, last_seen: 0 };
-        assert_eq!(host_line(&known), "Recognised as Codex. Leaves out 3 skills it already loads · 2 connections");
-        let unknown = SkillHost { client: "x".into(), connections: 1, ..SkillHost::default() };
-        assert_eq!(host_line(&unknown), "Unrecognized tool · sees the shared catalog · 1 connection");
+    fn tool_status_mentions_the_tools_own_skills() {
+        assert_eq!(tool_status(&tool(0, 1, Some(22))), "Loads skills from Feeder · 22 also installed locally");
+        assert_eq!(tool_status(&tool(0, 1, Some(1))), "Loads skills from Feeder · 1 also installed locally");
+        assert_eq!(tool_status(&tool(0, 1, Some(0))), "Loads skills from Feeder");
     }
 
     #[test]
-    fn host_lines_use_singular_skill_and_plural_connection_counts() {
-        let one = SkillHost { client: "codex".into(), loads_own: Some("Codex".into()), left_out: 1, connections: 4, last_seen: 0 };
-        assert_eq!(host_line(&one), "Recognised as Codex. Leaves out 1 skill it already loads · 4 connections");
+    fn hidden_note_names_a_few_clients_then_counts_the_rest() {
+        let names = |list: &[&str]| list.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+        assert_eq!(hidden_note(&names(&["probe"])), "Hiding probe. It isn't a tool Feeder knows, so it's left out of the counts.");
+        assert_eq!(hidden_note(&names(&["a", "b"])), "Hiding a, b. They aren't tools Feeder knows, so they're left out of the counts.");
+        assert_eq!(
+            hidden_note(&names(&["a", "b", "c", "d", "e"])),
+            "Hiding a, b, c and 2 more. They aren't tools Feeder knows, so they're left out of the counts."
+        );
+    }
 
-        let none_seen = SkillHost { client: "cursor".into(), connections: 0, ..SkillHost::default() };
-        assert_eq!(host_line(&none_seen), "Unrecognized tool · sees the shared catalog · 0 connections");
+    #[test]
+    fn empty_recent_state_distinguishes_hidden_activity_from_connections() {
+        let event = |id: i64, client: &str, kind: SkillEventKind, skill: Option<&str>| SkillEvent {
+            id,
+            at: id * 1_000,
+            client: Some(client.to_string()),
+            kind,
+            query: (kind == SkillEventKind::Search).then(|| "motion".to_string()),
+            skill: skill.map(str::to_string),
+            detail: None,
+            results: Vec::new(),
+            left_out: 0,
+            micros: 0,
+        };
+        let mut skills = crate::skills::Skills::default();
+        skills.set_activity(vec![event(1, "probe", SkillEventKind::Search, None), event(2, "probe", SkillEventKind::Read, Some("a"))]);
+        assert_eq!(empty_recent_state(&skills), EmptyRecent::HiddenEvents);
+
+        skills.set_activity(vec![event(1, "probe", SkillEventKind::Connect, None)]);
+        assert_eq!(empty_recent_state(&skills), EmptyRecent::OnlyHiddenConnections);
+
+        skills.set_activity(vec![event(1, "codex", SkillEventKind::Connect, None), event(2, "probe", SkillEventKind::Search, None)]);
+        assert_eq!(empty_recent_state(&skills), EmptyRecent::HiddenEvents);
+
+        skills.set_activity(vec![event(1, "codex", SkillEventKind::Connect, None)]);
+        assert_eq!(empty_recent_state(&skills), EmptyRecent::OnlyConnections);
+
+        skills.set_activity(vec![event(1, "probe", SkillEventKind::Connect, None)]);
+        skills.toggle_other_clients();
+        assert_eq!(empty_recent_state(&skills), EmptyRecent::OnlyConnections);
     }
 }

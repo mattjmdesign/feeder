@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use rune::{Cursor, El, Tx, col, el, oklch, row, text};
-use rune_kit::{Divider, Kit, SegmentedControl, SidebarRow};
+use rune_kit::{Divider, Kit, SegmentedControl, SidebarRow, Spinner};
 
 use crate::style::{self, Palette};
 use crate::{State, Tab, orb};
@@ -45,14 +45,10 @@ fn curator_here(s: &State) -> bool {
     s.nav.open.is_none() && s.nav.tab == Tab::Curator
 }
 
-pub fn curator_button(s: &State, p: &Palette) -> El {
+pub fn curator_button(s: &State, p: &Palette, k: &Kit) -> El {
     let flags = s.notebook.gardener.open_flag_count;
     let active = curator_here(s);
-    let mut orb_box = el().size(16.0, 16.0);
-    if crate::curator_chat::is_busy(s) {
-        orb_box = orb_box.child(orb::pulse_halo(&CURATOR_ORB, 16.0, 0.65));
-    }
-    orb_box = orb_box.child(orb::orb(&CURATOR_ORB, 16.0));
+    let orb_box = el().size(16.0, 16.0).child(orb::orb(&CURATOR_ORB, 16.0));
     let mut b = row()
         .key("curator-button")
         .role("button")
@@ -70,6 +66,9 @@ pub fn curator_button(s: &State, p: &Palette) -> El {
         .on_press_tx(|s: &mut State, tx: &mut Tx| s.open_curator(tx))
         .child(orb_box)
         .child(text("Curator").font(style::CONTROL).color(if active { p.text } else { p.text_2 }));
+    if crate::curator_chat::is_busy(s) {
+        b = b.child(el().size(12.0, 12.0).center().child(Spinner::new().size(12.0).color(p.text_3).build(k)));
+    }
     b = if active { b.fill(p.card).border(1.0, p.text_3.alpha(0.45)) } else { b.border(1.0, p.hairline).hover(p.hover) };
     if flags > 0 {
         b = b.child(

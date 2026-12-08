@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value};
 
-pub use activity::{NewSkillEvent, SkillActivitySummary, SkillEvent, SkillEventKind, SkillHost};
+pub use activity::{NewSkillEvent, SkillActivitySummary, SkillEvent, SkillEventKind, SkillHost, SkillUse, ToolActivity, client_name};
 pub use delete::{BlockKind, SkillBlock};
 pub use disable::{
     DisablePlan, DisabledSkill, InstallKind, Moved, SkillInstall, agents_reached, and_list, scan_skill_installs, skill_installs,
@@ -40,7 +40,7 @@ const SKILL_COLS: &str = "s.id, s.name, s.description, s.source, s.source_hash, 
     (SELECT COUNT(*) FROM skill_files f WHERE f.skill_id = s.id),
     (SELECT COALESCE(SUM(f.size), 0) FROM skill_files f WHERE f.skill_id = s.id),
     s.created_at, s.updated_at, s.synced_at, s.source_repo,
-    (SELECT shared FROM skill_sharing WHERE name = s.name)";
+    (SELECT shared FROM skill_sharing WHERE name = s.name), s.on_request";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Skill {
@@ -57,6 +57,7 @@ pub struct Skill {
     pub updated_at: i64,
     pub synced_at: Option<i64>,
     pub shared_override: Option<bool>,
+    pub on_request: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,6 +229,7 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
         );",
     )?;
     crate::ensure_column(conn, "skills", "source_repo", "TEXT")?;
+    crate::ensure_column(conn, "skills", "on_request", "INTEGER NOT NULL DEFAULT 0")?;
     activity::migrate(conn)?;
     disable::migrate(conn)?;
     delete::migrate(conn)?;
@@ -249,6 +251,7 @@ fn skill_row(row: &Row<'_>) -> rusqlite::Result<Skill> {
         synced_at: row.get(10)?,
         source_repo: row.get(11)?,
         shared_override: row.get(12)?,
+        on_request: row.get(13)?,
     })
 }
 
@@ -345,7 +348,7 @@ impl Store {
         }
         let source = dir.canonicalize()?;
         let Some(existing) = self.skill(&parsed.name)? else {
-            self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source), roots)?;
+            self.install_tree(dir, &tree, &parsed, Some(&source), roots)?;
             return Ok(ImportOutcome::New(parsed.name));
         };
         if existing.content_hash == tree.hash {
@@ -368,19 +371,21 @@ impl Store {
                 incoming: source,
             }));
         }
-        self.install_tree(&parsed.name, dir, &tree, &parsed.description, Some(&source), roots)?;
+        self.install_tree(dir, &tree, &parsed, Some(&source), roots)?;
         Ok(ImportOutcome::Updated(parsed.name))
     }
 
     fn install_tree(
         &self,
-        name: &str,
         source_dir: &Path,
         tree: &SkillTree,
-        description: &str,
+        parsed: &Frontmatter,
         source: Option<&Path>,
         roots: &[SkillRoot],
     ) -> Result<()> {
+        let name = &parsed.name;
+        let description = &parsed.description;
+        let on_request = parsed.on_request;
         let staging = self.stage_tree(name, |staging| files::copy_tree(source_dir, staging, &tree.files))?;
         self.swap_in(name, &staging)?;
         let now = now_ms();
@@ -390,12 +395,13 @@ impl Store {
         self.in_transaction(|store| {
             let conn = store.connection();
             conn.execute(
-                "INSERT INTO skills (name, description, source, source_hash, content_hash, created_at, updated_at, synced_at, source_repo)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7)
+                "INSERT INTO skills (name, description, source, source_hash, content_hash, created_at, updated_at, synced_at, source_repo, on_request)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?6, ?7, ?8)
                  ON CONFLICT(name) DO UPDATE SET description = excluded.description, source = excluded.source,
                      source_hash = excluded.source_hash, content_hash = excluded.content_hash,
-                     updated_at = excluded.updated_at, synced_at = excluded.synced_at, source_repo = excluded.source_repo",
-                params![name, description, recorded, source_hash, tree.hash, now, source_repo],
+                     updated_at = excluded.updated_at, synced_at = excluded.synced_at, source_repo = excluded.source_repo,
+                     on_request = excluded.on_request",
+                params![name, description, recorded, source_hash, tree.hash, now, source_repo, on_request],
             )?;
             let id: i64 = conn.query_row("SELECT id FROM skills WHERE name = ?1", [name], |row| row.get(0))?;
             conn.execute("DELETE FROM skill_files WHERE skill_id = ?1", [id])?;
@@ -476,7 +482,7 @@ impl Store {
         if !force && skill.source_hash.as_deref() != Some(local.as_str()) {
             return Ok(SyncOutcome::Diverged);
         }
-        self.install_tree(&skill.name, source, &tree, &parsed.description, Some(source), roots)?;
+        self.install_tree(source, &tree, &parsed, Some(source), roots)?;
         Ok(SyncOutcome::Updated)
     }
 
@@ -526,8 +532,8 @@ impl Store {
         let inserted = self.in_transaction(|store| {
             let conn = store.connection();
             conn.execute(
-                "INSERT INTO skills (name, description, content_hash, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
+                "INSERT INTO skills (name, description, content_hash, created_at, updated_at, on_request)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 0)",
                 params![draft.name, description, tree.hash, now],
             )?;
             let id: i64 = conn.query_row("SELECT id FROM skills WHERE name = ?1", [&draft.name], |row| row.get(0))?;

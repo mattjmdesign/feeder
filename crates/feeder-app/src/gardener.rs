@@ -9,7 +9,7 @@ use feeder_gardener::{
 use rune::{Cursor, El, Icon, Key, KeyEvent, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, row, text};
 use rune_kit::diff::{FileDiff, LineKind};
 use rune_kit::search::Fold;
-use rune_kit::shell::{Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle};
+use rune_kit::shell::{RowStatus, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, Card, ControlSize, IconButton, IconButtonVariant, Kit, Spinner, SplitView, TextInput,
     Toolbar, scroll_bar,
@@ -95,15 +95,35 @@ impl State {
     }
 
     fn gardener_open_chat(&mut self, summary: &ChatSummary) {
-        if self.notebook.chat.phase == Phase::Working {
+        if self.notebook.chat.background_run() == Some(summary.run_id) {
+            let replaced = Arc::clone(&self.notebook.chat.session);
+            self.notebook.chat.restore_background();
+            drop_session_bg(replaced);
+            if let Some(w) = &self.watcher {
+                w.curator_chat(Some(summary.run_id));
+            }
             return;
         }
-        drop_session_bg(Arc::clone(&self.notebook.chat.session));
+        if current_run(&self.notebook.chat) == Some(summary.run_id) {
+            return;
+        }
+        let mut background = self.notebook.chat.background.take();
+        if self.notebook.chat.phase == Phase::Working {
+            if background.is_some() {
+                self.notebook.chat.background = background;
+                return;
+            }
+            self.notebook.chat.stash_running();
+            background = self.notebook.chat.background.take();
+        } else {
+            drop_session_bg(Arc::clone(&self.notebook.chat.session));
+        }
         if let Some(w) = &self.watcher {
             w.curator_chat(Some(summary.run_id));
         }
         let chat = &mut self.notebook.chat;
         *chat = Chat::default();
+        chat.background = background;
         chat.viewing = Some(summary.run_id);
         chat.loading_saved = true;
         chat.mode = summary.mode;
@@ -125,11 +145,22 @@ impl State {
     }
 
     fn gardener_delete_chat(&mut self, run_id: i64) {
+        if self.notebook.chat.background_run() == Some(run_id)
+            && let Some(chat) = self.notebook.chat.background.take()
+        {
+            chat.stop();
+            drop_session_bg(Arc::clone(&chat.session));
+        }
+        if self.notebook.chat.viewing == Some(run_id) || current_run(&self.notebook.chat) == Some(run_id) {
+            let session = Arc::clone(&self.notebook.chat.session);
+            self.notebook.chat.stop();
+            drop_session_bg(session);
+            let background = self.notebook.chat.background.take();
+            self.notebook.chat = Chat::default();
+            self.notebook.chat.background = background;
+        }
         self.gardener_send_op(NotebookOp::DeleteChat(run_id));
         self.notebook.gardener.chats.retain(|c| c.run_id != run_id);
-        if self.notebook.chat.viewing == Some(run_id) {
-            self.notebook.chat = Chat::default();
-        }
     }
 
     pub fn ask_curator(&mut self, question: String) {
@@ -138,7 +169,7 @@ impl State {
         self.nav.open = None;
         self.dismiss_menus();
         self.nav.tab = crate::Tab::Curator;
-        if self.notebook.chat.phase == Phase::Working {
+        if self.notebook.chat.phase == Phase::Working || self.notebook.chat.background_working().is_some() {
             return;
         }
         if self.notebook.chat.phase != Phase::Idle {
@@ -153,7 +184,10 @@ impl State {
         if self.notebook.chat.phase == Phase::Working {
             return;
         }
-        if matches!(self.notebook.chat.phase, Phase::Ready | Phase::Ended) && self.notebook.chat.scope != Scope::Project(project_id) {
+        if matches!(self.notebook.chat.phase, Phase::Ready | Phase::Ended)
+            && self.notebook.chat.scope != Scope::Project(project_id)
+            && self.notebook.chat.background.is_none()
+        {
             self.gardener_close();
         }
         self.notebook.chat.scope = Scope::Project(project_id);
@@ -180,7 +214,9 @@ impl State {
         while matches!(earlier.last(), Some(Item::Ended)) {
             earlier.pop();
         }
+        let background = chat.background.take();
         *chat = Chat::default();
+        chat.background = background;
         chat.items = earlier;
         chat.last_launch = Some(match job {
             Some(title) => LastLaunch::Job { title, prompt: message.clone() },
@@ -239,17 +275,14 @@ impl State {
     }
 
     pub(crate) fn gardener_stop(&mut self) {
-        let chat = &self.notebook.chat;
-        chat.stop_requested.store(true, Ordering::Release);
-        let session = Arc::clone(&chat.session);
-        std::thread::spawn(move || {
-            if let Some(s) = session.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                s.stop();
-            }
-        });
+        self.notebook.chat.stop();
     }
 
     fn gardener_close(&mut self) {
+        if let Some(chat) = self.notebook.chat.background.take() {
+            chat.stop();
+            drop_session_bg(Arc::clone(&chat.session));
+        }
         self.gardener_stop();
         drop_session_bg(Arc::clone(&self.notebook.chat.session));
         if let Some(w) = &self.watcher {
@@ -261,7 +294,11 @@ impl State {
     pub fn open_curator(&mut self, tx: &mut Tx) {
         let already_here = self.nav.open.is_none() && self.nav.tab == crate::Tab::Curator;
         self.select_tab(crate::Tab::Curator, tx);
-        if already_here && self.notebook.chat.viewing.is_some() && self.notebook.chat.phase != Phase::Working {
+        if already_here
+            && self.notebook.chat.viewing.is_some()
+            && self.notebook.chat.phase != Phase::Working
+            && self.notebook.chat.background.is_none()
+        {
             self.gardener_close();
         }
         if self.notebook.chat.phase != Phase::Working {
@@ -588,12 +625,17 @@ fn status_line(s: &State, p: &Palette) -> Option<El> {
 pub fn composer(s: &State, p: &Palette, k: &Kit, max_w: f32, layer: &mut Vec<El>) -> El {
     let chat = &s.notebook.chat;
     let backend = crate::curator_settings::selected(s);
-    let placeholder = match chat.phase {
-        Phase::Working => "Working…",
-        Phase::Ready | Phase::Ended => "Ask a follow-up…",
-        Phase::Idle => "Ask a question…",
+    let background_working = chat.background_working().is_some();
+    let placeholder = if chat.phase == Phase::Working {
+        "Working…"
+    } else if background_working {
+        "Working in another chat…"
+    } else if matches!(chat.phase, Phase::Ready | Phase::Ended) {
+        "Ask a follow-up…"
+    } else {
+        "Ask a question…"
     };
-    let disabled = backend.is_none() || chat.phase == Phase::Working;
+    let disabled = backend.is_none() || chat.phase == Phase::Working || background_working;
     let mut field = rune::text_input(&chat.input, style::BODY)
         .key("gardener-input")
         .w_full()
@@ -621,6 +663,7 @@ pub fn composer(s: &State, p: &Palette, k: &Kit, max_w: f32, layer: &mut Vec<El>
             .label(if matches!(chat.phase, Phase::Idle | Phase::Ended) { "Ask" } else { "Send" })
             .disabled(
                 backend.is_none()
+                    || background_working
                     || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
                     || draft.is_none(),
             )
@@ -1242,7 +1285,7 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
         col().w_full().grow(1.0).min_h(0.0).transition(Transition::none()).child(scroll_area).child(composer(s, p, k, max_w, layer))
     };
     let main_area = col().key("curator-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(main_inner);
-    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p, k));
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
@@ -1326,10 +1369,15 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
 pub fn thread_list(s: &State, p: &Palette, k: &Kit) -> El {
     let scope = s.notebook.chat.scope;
     let selected = current_run(&s.notebook.chat);
+    let working = s.notebook.chat.background_working().or_else(|| if s.notebook.chat.phase == Phase::Working { selected } else { None });
     let query = s.search.curator.text.trim();
     let fold = Fold::default();
+    let head_kit = style::section_kit(k, p);
+    let mut row_kit = k.clone();
+    row_kit.c.text_muted = p.text_2;
     let mut sidebar = Sidebar::new().label("Curator chats");
     let mut section: Option<(&str, Vec<El>)> = None;
+    let mut sections = 0usize;
     let mut matched = 0usize;
     for c in s
         .notebook
@@ -1344,13 +1392,16 @@ pub fn thread_list(s: &State, p: &Palette, k: &Kit) -> El {
         if section.as_ref().is_some_and(|(l, _)| *l != label)
             && let Some((l, rows)) = section.take()
         {
-            sidebar = sidebar.section(SidebarSection::new(l).key(format!("threads-{l}")).rows(rows));
+            sidebar = sidebar.child(thread_section(l, rows, &head_kit, &mut sections));
         }
         let summary = c.clone();
-        let row_el = SidebarRow::new(c.title.clone())
-            .selected(selected == Some(c.run_id))
+        let mut row = SidebarRow::new(c.title.clone()).selected(selected == Some(c.run_id));
+        if working == Some(c.run_id) {
+            row = row.status(RowStatus::Busy);
+        }
+        let row_el = row
             .on_select(move |s: &mut State, _tx: &mut Tx| s.gardener_open_chat(&summary))
-            .build(k)
+            .build(&row_kit)
             .key(format!("gardener-thread-{}", c.run_id));
         section.get_or_insert_with(|| (label, Vec::new())).1.push(row_el);
     }
@@ -1359,19 +1410,34 @@ pub fn thread_list(s: &State, p: &Palette, k: &Kit) -> El {
         return col().w_full().grow(1.0).px(16.0).py(12.0).child(text(msg).font(style::META).color(p.text_3).wrap());
     }
     if let Some((l, rows)) = section {
-        sidebar = sidebar.section(SidebarSection::new(l).key(format!("threads-{l}")).rows(rows));
+        sidebar = sidebar.child(thread_section(l, rows, &head_kit, &mut sections));
     }
     sidebar.build(k)
+}
+
+fn thread_section(label: &str, rows: Vec<El>, head_kit: &Kit, sections: &mut usize) -> El {
+    let gap = if *sections == 0 { 0.0 } else { 12.0 };
+    *sections += 1;
+    SidebarSection::new(label).key(format!("threads-{label}")).rows(rows).build(head_kit).mt(gap)
 }
 
 pub fn new_chat_row(k: &Kit) -> El {
     SidebarRow::new("New Chat")
         .icon(&crate::notebook::PLUS_ICON)
         .on_select(|s: &mut State, tx: &mut Tx| {
-            if s.notebook.chat.phase != Phase::Working {
+            if s.notebook.chat.phase == Phase::Working {
+                s.notebook.chat.stash_running();
+            } else if s.notebook.chat.background.is_some() {
+                let background = s.notebook.chat.background.take();
+                s.notebook.chat = Chat::default();
+                s.notebook.chat.background = background;
+            } else {
                 s.gardener_close();
-                tx.focus_when_shown("gardener-input", false);
             }
+            if let Some(w) = &s.watcher {
+                w.curator_chat(None);
+            }
+            tx.focus_when_shown("gardener-input", false);
         })
         .build(k)
         .key("gardener-new-chat")

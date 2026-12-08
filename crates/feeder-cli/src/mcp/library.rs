@@ -244,7 +244,6 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "search_library",
-            "title": "Search the Library",
             "description": "Search Feeder's shared Markdown Library across projects (or filter to one project plus shared notes). Omit query to browse. Returns titles and excerpts only; open full notes with read_library.",
             "inputSchema": {
                 "type": "object",
@@ -264,7 +263,6 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_library",
-            "title": "Read Library note(s)",
             "description": "Read one (`id`) or up to 5 (`ids`) Library notes in full Markdown.",
             "inputSchema": {
                 "type": "object",
@@ -278,8 +276,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "flag_knowledge",
-            "title": "Flag Library gap or lesson",
-            "description": "Search the Library first. Flag missing, wrong, or outdated knowledge (or a user correction or non-obvious fix) for Curator instead of writing notes directly. Put a full Markdown draft in `suggestion`.",
+            "description": "Search the Library first. Flag missing, wrong or outdated knowledge for Curator, with a full Markdown draft in `suggestion`.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

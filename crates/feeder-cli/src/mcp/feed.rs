@@ -1366,7 +1366,6 @@ pub(super) fn base64_encode(input: &[u8]) -> String {
 
 fn list_projects_schema() -> Value {
     json!({
-        "title": "List projects",
         "description": "List Feeder projects with update counts, unread replies, open to-dos, active pulses, and attention state. Pass `filter: \"pending\"` for unread human replies and open Decision/Blocked updates.",
         "inputSchema": {
             "type": "object",
@@ -1385,7 +1384,6 @@ fn list_projects_schema() -> Value {
 
 fn get_feed_schema() -> Value {
     json!({
-        "title": "Read a project's feed",
         "description": "Read a project's latest updates, brief, to-dos, and unread replies. Pass `task` keywords when starting work for matching Library notes and skills.",
         "inputSchema": {
             "type": "object",
@@ -1404,7 +1402,6 @@ fn get_feed_schema() -> Value {
 
 fn search_updates_schema() -> Value {
     json!({
-        "title": "Search or list Feed updates",
         "description": "Search updates across or within projects. Omit `query` for recent activity.",
         "inputSchema": {
             "type": "object",
@@ -1424,8 +1421,7 @@ fn search_updates_schema() -> Value {
 
 fn post_update_schema() -> Value {
     json!({
-        "title": "Post a Feed update",
-        "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next or Decision needed / Blocked) to a project feed, clearing active pulse. Can clear unread replies, update to-dos, mark helpful notes, and flag a lesson in one call.",
+        "description": "Post a 1-3 block Markdown update (<= 900 chars: Done / Why / Next) to a project feed. Can clear replies, update to-dos and flag a lesson in one call.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -1441,13 +1437,6 @@ fn post_update_schema() -> Value {
                     "items": { "type": "string" },
                     "maxItems": MAX_MEDIA_PER_UPDATE,
                     "description": "Up to 8 screenshot/clip paths."
-                },
-                "screenshot_path": { "type": "string", "description": "Single image path (legacy alias for `media`)." },
-                "screenshots": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "maxItems": MAX_MEDIA_PER_UPDATE,
-                    "description": "Image or clip paths (legacy alias for `media`)."
                 },
                 "mark_replies_read": { "type": "boolean" },
                 "helped_notes": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
@@ -1474,7 +1463,6 @@ fn post_update_schema() -> Value {
 
 fn reply_to_update_schema() -> Value {
     json!({
-        "title": "Reply to an update",
         "description": "Post an agent reply on an update and mark unread human replies on that update read by default.",
         "inputSchema": {
             "type": "object",
@@ -1493,7 +1481,6 @@ fn reply_to_update_schema() -> Value {
 
 fn edit_update_schema() -> Value {
     json!({
-        "title": "Edit an update",
         "description": "Replace an update's Markdown body by ID.",
         "inputSchema": {
             "type": "object",
@@ -1510,7 +1497,6 @@ fn edit_update_schema() -> Value {
 
 fn update_project_schema() -> Value {
     json!({
-        "title": "Update project state",
         "description": "Batch pulse, brief, attention dismissal, reply acks, and checklist updates for a project.",
         "inputSchema": {
             "type": "object",
@@ -1546,7 +1532,6 @@ fn update_project_schema() -> Value {
 
 fn delete_item_schema() -> Value {
     json!({
-        "title": "Delete an update or to-do",
         "description": "Permanently delete a Feed update (and its media) or a project to-do.",
         "inputSchema": {
             "type": "object",

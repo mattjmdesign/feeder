@@ -519,6 +519,7 @@ fn list(store: &Store, json: bool) -> CliResult<()> {
                     "bytes": s.bytes,
                     "source": s.source,
                     "source_repo": s.source_repo,
+                    "on_request": s.on_request,
                 })).collect::<Vec<_>>()
             })
         );
@@ -528,13 +529,14 @@ fn list(store: &Store, json: bool) -> CliResult<()> {
         println!("No skills yet. Gather them with `feeder skills install`.");
         return Ok(());
     }
-    println!("{:<32} {:<8} {:>6}  SOURCE", "NAME", "STATE", "FILES");
+    println!("{:<32} {:<8} {:>6} {:<10}  SOURCE", "NAME", "STATE", "FILES", "ACCESS");
     for skill in skills {
         println!(
-            "{:<32} {:<8} {:>6}  {}",
+            "{:<32} {:<8} {:>6} {:<10}  {}",
             terminal_text(&skill.name),
             state_label(skill.state()),
             skill.files,
+            if skill.on_request { "on request" } else { "shared" },
             skill.source_repo.as_ref().map_or_else(
                 || skill.source.as_ref().map_or_else(|| "manual".to_string(), |path| terminal_text(&path.display().to_string())),
                 |repo| format!("github.com/{repo}"),

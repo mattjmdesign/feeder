@@ -22,7 +22,6 @@ use crate::{CopyTarget, State, agents, feed};
 pub use model::*;
 
 const INDEX_MAX_W: f32 = 920.0;
-const CARD_MIN_TWO_COL_W: f32 = 660.0;
 const CARD_GAP: f32 = 12.0;
 const DOC_MAX_W: f32 = 760.0;
 const COMPACT_BREADCRUMB_W: f32 = 880.0;
@@ -177,7 +176,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
     if let Some(picker) = files::picker(s, k, p, layer) {
         leading = leading.child(picker);
     }
-    let toolbar = Toolbar::new().leading(leading).trailing(crate::widgets::curator_button(s, p));
+    let toolbar = Toolbar::new().leading(leading).trailing(crate::widgets::curator_button(s, p, k));
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
@@ -348,7 +347,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .child(crate::widgets::app_nav(s, k))
         .child(header);
 
-    sb = sb.child(SidebarHeader::new("Packages").build(k).key("skills-packages-head"));
+    sb = sb.child(SidebarHeader::new("Packages").build(&style::section_kit(k, p)).key("skills-packages-head"));
 
     if sk.sources.is_empty() {
         sb = sb.child(col().w_full().grow(1.0).px(16.0).py(12.0).child(
@@ -391,7 +390,6 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
 
 fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     let sk = &s.skills;
-    let max_w = INDEX_MAX_W;
     let query_active = !sk.query.text.trim().is_empty();
     let heading_title = match &sk.shelf {
         SkillShelf::All | SkillShelf::Installed if query_active => "Search results".to_string(),
@@ -403,7 +401,7 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
         SkillShelf::Disabled => "Removed".to_string(),
     };
 
-    let mut page = col().key("skills-index").w_full().max_w(max_w).gap(20.0);
+    let mut page = col().key("skills-index").w_full().max_w(INDEX_MAX_W).gap(20.0);
 
     let mut top = row().w_full().gap(12.0).center_y().child(text(heading_title).font(style::DISPLAY).color(p.text));
     let status_strip = status_filter_strip(sk, p, k);
@@ -534,15 +532,14 @@ fn status_filter_strip(sk: &Skills, p: &Palette, k: &Kit) -> Option<El> {
 }
 
 fn card_grid(s: &State, skills: &[&Skill], p: &Palette, k: &Kit) -> El {
-    let cols = if s.skills.main_w >= CARD_MIN_TWO_COL_W { 2 } else { 1 };
+    let avail = (s.skills.main_w.min(INDEX_MAX_W) - style::PAGE_PAD * 2.0).max(200.0);
+    let cols = (((avail + CARD_GAP) / (style::CARD_MIN_W + CARD_GAP)).floor() as usize).max(1);
+    let card_w = ((avail - CARD_GAP * (cols - 1) as f32) / cols as f32).floor();
     let mut grid = col().w_full().gap(CARD_GAP);
     for chunk in skills.chunks(cols) {
         let mut r = row().w_full().gap(CARD_GAP);
         for &skill in chunk {
-            r = r.child(skill_card(s, skill, p, k));
-        }
-        for _ in chunk.len()..cols {
-            r = r.child(el().grow(1.0).min_w(0.0));
+            r = r.child(skill_card(s, skill, p, k).w(card_w));
         }
         grid = grid.child(r);
     }
@@ -602,7 +599,6 @@ fn skill_card(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .label(format!("{name}, {}", skill.description))
         .focusable(true)
         .focus_ring(2.0, 0.0, k.c.border_focus)
-        .grow(1.0)
         .min_w(0.0)
         .px(16.0)
         .py(14.0)
@@ -765,6 +761,10 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
         strip = strip.child(status_pill("Edited locally", p.amber, p));
     }
 
+    if skill.on_request {
+        strip = strip.child(status_pill("On request only", p.accent, p));
+    }
+
     if let Some(d) = detail {
         for pair in d.frontmatter.iter().take(6) {
             strip = strip.child(
@@ -904,7 +904,7 @@ fn related_grid(related: &[&Skill], p: &Palette, k: &Kit) -> El {
             );
         }
         if pair.len() == 1 {
-            r = r.child(el().grow(1.0).min_w(0.0));
+            r = r.child(el().w(0.0).grow(1.0).min_w(0.0));
         }
         grid = grid.child(r);
     }

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use feeder_gardener::{Backend, Event, RunConfig, Scope, Session, SessionMode, StoredEvent, ToolCall};
@@ -51,6 +51,7 @@ pub struct Chat {
     pub scope: Scope,
     pub mode: SessionMode,
     pub viewing: Option<i64>,
+    pub background: Option<Box<Chat>>,
     pub loading_saved: bool,
     pub delete_confirm: bool,
     pub(crate) last_launch: Option<LastLaunch>,
@@ -76,6 +77,7 @@ impl Default for Chat {
             scope: Scope::Notebook,
             mode: SessionMode::Review,
             viewing: None,
+            background: None,
             loading_saved: false,
             delete_confirm: false,
             last_launch: None,
@@ -107,6 +109,12 @@ impl Chat {
     }
 
     pub fn drain(&mut self) -> bool {
+        let changed = self.drain_here();
+        let background = self.background.as_mut().is_some_and(|chat| chat.drain());
+        changed || background
+    }
+
+    fn drain_here(&mut self) -> bool {
         let saved = self.saved.lock().unwrap_or_else(|e| e.into_inner()).take();
         let reopened = saved.is_some();
         if let Some((run_id, stored)) = saved
@@ -132,6 +140,38 @@ impl Chat {
             }
         }
         changed
+    }
+
+    pub(crate) fn stash_running(&mut self) {
+        if self.phase != Phase::Working || self.background.is_some() {
+            return;
+        }
+        let running = std::mem::take(self);
+        self.background = Some(Box::new(running));
+    }
+
+    pub(crate) fn restore_background(&mut self) -> bool {
+        let Some(running) = self.background.take() else { return false };
+        *self = *running;
+        true
+    }
+
+    pub(crate) fn background_run(&self) -> Option<i64> {
+        self.background.as_deref().and_then(current_run)
+    }
+
+    pub(crate) fn background_working(&self) -> Option<i64> {
+        self.background.as_deref().filter(|chat| chat.phase == Phase::Working).and_then(current_run)
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop_requested.store(true, Ordering::Release);
+        let session = Arc::clone(&self.session);
+        std::thread::spawn(move || {
+            if let Some(s) = session.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                s.stop();
+            }
+        });
     }
 
     pub(crate) fn session_send(&self, message: String, wake: Option<Waker>) {
@@ -218,9 +258,67 @@ pub(crate) static SEND_ICON: Icon = Icon {
 
 pub(crate) fn is_busy(s: &State) -> bool {
     let chat = &s.notebook.chat;
-    chat.phase == Phase::Working || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
+    chat.phase == Phase::Working
+        || chat.background_working().is_some()
+        || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
 }
 
 pub(crate) fn current_run(chat: &Chat) -> Option<i64> {
     chat.viewing.or_else(|| chat.last_run.lock().ok().and_then(|g| *g))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn working_chat(run_id: i64) -> Chat {
+        let mut chat = Chat { phase: Phase::Working, ..Chat::default() };
+        chat.items.push(Item::You("hello".into()));
+        *chat.last_run.lock().unwrap() = Some(run_id);
+        chat
+    }
+
+    #[test]
+    fn stashing_keeps_the_running_chat_out_of_view() {
+        let mut chat = working_chat(7);
+        chat.stash_running();
+        assert_eq!(chat.phase, Phase::Idle);
+        assert!(chat.items.is_empty());
+        assert_eq!(chat.background_run(), Some(7));
+        let background = chat.background.as_ref().unwrap();
+        assert_eq!(background.items, [Item::You("hello".into())]);
+        assert_eq!(background.phase, Phase::Working);
+    }
+
+    #[test]
+    fn draining_reaches_the_background_chat() {
+        let mut chat = working_chat(7);
+        chat.stash_running();
+        let background = chat.background.as_mut().unwrap();
+        background.inbox.lock().unwrap().extend([Event::Text("still ".into()), Event::Text("running".into())]);
+        assert!(chat.drain());
+        assert_eq!(chat.background.as_ref().unwrap().items.last(), Some(&Item::Reply("still running".into())));
+    }
+
+    #[test]
+    fn a_finished_background_chat_stops_showing_as_working() {
+        let mut chat = working_chat(7);
+        chat.stash_running();
+        chat.background.as_mut().unwrap().inbox.lock().unwrap().push(Event::Ended);
+        assert!(chat.drain());
+        assert_eq!(chat.background_run(), Some(7));
+        assert_eq!(chat.background_working(), None);
+    }
+
+    #[test]
+    fn restoring_brings_the_running_chat_back() {
+        let mut chat = working_chat(7);
+        chat.items.push(Item::Reply("partial".into()));
+        chat.stash_running();
+        assert!(chat.restore_background());
+        assert_eq!(chat.phase, Phase::Working);
+        assert_eq!(chat.background_run(), None);
+        assert_eq!(chat.items, [Item::You("hello".into()), Item::Reply("partial".into())]);
+        assert!(!chat.restore_background());
+    }
 }

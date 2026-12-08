@@ -421,6 +421,7 @@ impl State {
         self.skills.close_file_browser();
         self.curator.close_picker();
         self.planner.event_menu = None;
+        self.planner.task_menu = None;
     }
 
     pub fn has_active_pulse(&self) -> bool {
@@ -990,13 +991,13 @@ impl State {
                 self.notebook.editor = Some(notebook::Editor::from_failed_draft(None, draft, error));
                 self.notebook.open = None;
                 self.nav.tab = Tab::Notebook;
-                tx.focus_when_shown("nb-editor-title", false);
+                tx.focus_when_shown("nb-f-title", false);
             }
             watch::FailedWrite::RevisePage { id, draft } => {
                 self.notebook.editor = Some(notebook::Editor::from_failed_draft(Some(id), draft, error));
                 self.notebook.open = None;
                 self.nav.tab = Tab::Notebook;
-                tx.focus_when_shown("nb-editor-title", false);
+                tx.focus_when_shown("nb-f-title", false);
             }
         }
     }
@@ -1338,7 +1339,9 @@ impl State {
             let wake = self.wake.clone();
             self.skills.set_skills(skills, wake.as_ref());
         }
-        if let Some(events) = snap.skill_activity {
+        if let Some(events) = snap.skill_activity
+            && !self.skills.scene_activity
+        {
             self.skills.set_activity(events);
         }
         if let Some(installs) = snap.skill_installs {
@@ -1541,7 +1544,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !feed_footer_gear {
         base = base.child(chrome::settings_corner(s, &p, &k, &mut layer));
     }
-    rune_kit::root(base, layer)
+    rune_kit::root(base, layer.into_iter().map(El::raise))
 }
 
 fn setup(s: &mut State, wake: Waker) {

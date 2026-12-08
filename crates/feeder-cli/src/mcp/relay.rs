@@ -114,6 +114,7 @@ impl Server {
                 external_id: non_empty(input.external_id),
             });
         }
+        let missing_ids = drafts.iter().filter(|task| task.source.is_some() && task.external_id.is_none()).count();
         let results = store.add_tasks(drafts).map_err(|e| e.to_string())?;
         let mut created = Vec::new();
         let mut updated = Vec::new();
@@ -129,7 +130,15 @@ impl Server {
         let text = if tasks.is_empty() {
             "No tasks supplied.".to_string()
         } else {
-            format!("Added {} {}. Updated {}.{}", created.len(), plural(created.len(), "task"), updated.len(), unmatched.hint())
+            let warning = if missing_ids > 0 {
+                format!(
+                    "\n{missing_ids} {} no external_id, so the next relay will add a duplicate instead of updating it.",
+                    plural(missing_ids, "task has")
+                )
+            } else {
+                String::new()
+            };
+            format!("Added {} {}. Updated {}.{}{warning}", created.len(), plural(created.len(), "task"), updated.len(), unmatched.hint())
         };
         Ok(ToolOutput::text(text, json!({ "created": created, "updated": updated, "tasks": tasks, "unmatched_projects": unmatched.names })))
     }
@@ -163,6 +172,7 @@ impl Server {
                 color: input.color,
             });
         }
+        let missing_ids = drafts.iter().filter(|event| event.source.is_some() && event.external_id.is_none()).count();
         let (results, pruned) = match parsed.replace_window {
             Some(window) => {
                 let source = source.ok_or("replace_window needs a source")?;
@@ -197,6 +207,10 @@ impl Server {
         };
         if !kept_removed.is_empty() {
             let _ = write!(text, " Kept {} hidden that the user removed in Feeder.", kept_removed.len());
+        }
+        if missing_ids > 0 {
+            let noun = if missing_ids == 1 { "event has" } else { "events have" };
+            let _ = write!(text, "\n{missing_ids} {noun} no external_id, so the next relay will add a duplicate instead of updating it.");
         }
         if pruned > 0 {
             let _ = write!(text, " Removed {pruned} no longer on the calendar.");
@@ -370,7 +384,7 @@ pub(super) fn has_tool(name: &str) -> bool {
 fn add_tasks_schema() -> Value {
     json!({
         "name": "add_tasks",
-        "description": "Relay the user's tasks into Feeder when they ask to sync or update Feeder. Call it directly; do not ask for field details. Source defaults to this client; repeat source and external_id (the issue key or id) to update instead of duplicating. Times are ISO 8601 or epoch milliseconds.",
+        "description": "Relay the user's tasks into Feeder when they ask. Call it directly. Repeat source and external_id to update. Times are ISO 8601 or epoch ms.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -405,7 +419,7 @@ fn add_tasks_schema() -> Value {
 fn add_events_schema() -> Value {
     json!({
         "name": "add_calendar_events",
-        "description": "Relay the user's calendar into Feeder when they ask to sync or update Feeder. Call it directly; do not ask for field details. Source defaults to this client; repeat source and external_id (the calendar provider's event id) to update instead of duplicating. Times are ISO 8601 or epoch milliseconds.",
+        "description": "Relay the user's calendar into Feeder when they ask. Call it directly. Repeat source and external_id to update. Times are ISO 8601 or epoch ms.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -475,6 +489,24 @@ mod tests {
         let store = dir.path().join("store");
         std::fs::create_dir_all(&store).unwrap();
         Server::new(None, dir.path().to_path_buf(), Some(store))
+    }
+
+    #[test]
+    fn a_source_without_an_external_id_warns_about_duplicates() {
+        let dir = TempDir::new("relay-missing-id");
+        let server = server(&dir);
+        let added = server.relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "No stable id" }] })).unwrap();
+        assert!(added.text.contains("1 task has no external_id"), "{}", added.text);
+        let event = server
+            .relay_call(
+                "add_calendar_events",
+                &json!({
+                    "source": "Work Calendar",
+                    "events": [{ "title": "Standup", "starts_at": "2026-12-08T09:00:00", "ends_at": "2026-12-08T09:30:00" }]
+                }),
+            )
+            .unwrap();
+        assert!(event.text.contains("1 event has no external_id"), "{}", event.text);
     }
 
     #[test]

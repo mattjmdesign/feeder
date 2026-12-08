@@ -172,7 +172,6 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "list_skills",
-            "title": "List skills",
             "description": "Find skills: `query` ranks matches for a task, `package` lists a package, neither gives an overview.",
             "inputSchema": {
                 "type": "object",
@@ -187,7 +186,6 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill",
-            "title": "Read a skill",
             "description": "Load one skill's SKILL.md and its file manifest. Open supporting files with read_skill_file.",
             "inputSchema": {
                 "type": "object",
@@ -199,7 +197,6 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill_file",
-            "title": "Read a skill file",
             "description": "Read one file inside a skill. Use the relative path from read_skill's file list, or the skill:// URI from the manifest.",
             "inputSchema": {
                 "type": "object",
@@ -214,7 +211,6 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "skills_status",
-            "title": "Skills status",
             "description": "Check installed skills against their upstream folders: current, update available, locally edited, missing, or manual.",
             "inputSchema": {
                 "type": "object",
@@ -227,8 +223,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "manage_skills",
-            "title": "Manage skills",
-            "description": "Install skills from a folder (or every detected agent folder), update from upstream, remove one, or create a hand-written skill.",
+            "description": "Install from a folder or every agent folder, update from upstream, remove, or create a skill.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -270,7 +265,8 @@ impl Server {
     }
 
     pub(super) fn visible_skills(&self, store: &Store) -> Result<VisibleSkills, String> {
-        let shared: Vec<Skill> = store.skills().map_err(|e| e.to_string())?.into_iter().filter(Skill::is_shared).collect();
+        let shared: Vec<Skill> =
+            store.skills().map_err(|e| e.to_string())?.into_iter().filter(|skill| skill.is_shared() && !skill.on_request).collect();
         let native = self
             .client
             .as_deref()
@@ -464,7 +460,16 @@ impl Server {
                 parsed.reject_unused(&["path", "force", "skip"])?;
                 let skip = parsed.skip.unwrap_or_default();
                 let report = match parsed.path.as_deref() {
-                    Some(path) => store.import_skills_excluding(&self.base(Some(path)), force, &skip),
+                    Some(path) => {
+                        let root = self.base(Some(path));
+                        if super::is_blocked_project_root(&root) {
+                            return Err(format!(
+                                "refusing to import skills from {}: choose a folder inside a project or agent folder",
+                                root.display()
+                            ));
+                        }
+                        store.import_skills_excluding(&root, force, &skip)
+                    }
                     None => store.import_default_skills_excluding(force, &skip),
                 }
                 .map_err(|e| e.to_string())?;
@@ -807,6 +812,16 @@ mod tests {
     }
 
     #[test]
+    fn install_refuses_the_filesystem_root() {
+        let store_dir = TempDir::new("mcp-skills-root-store");
+        let work_dir = TempDir::new("mcp-skills-root-work");
+        let mut server = Server::new(None, work_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        let refused = call(&mut server, "manage_skills", json!({ "action": "install", "path": "/" }));
+        assert_eq!(refused.pointer("/result/isError"), Some(&json!(true)), "{refused}");
+        assert!(text(&refused).contains("refusing to import skills"), "{}", text(&refused));
+    }
+
+    #[test]
     fn skills_round_trip_through_tools_and_the_official_extension() {
         let store_dir = TempDir::new("mcp-skills-store");
         let work_dir = TempDir::new("mcp-skills-work");
@@ -958,6 +973,38 @@ mod tests {
     fn write_skill(dir: &Path, name: &str, description: &str) {
         std::fs::create_dir_all(dir.join(name)).unwrap();
         std::fs::write(dir.join(name).join(SKILL_FILE), format!("---\nname: {name}\ndescription: {description}\n---\nBody\n")).unwrap();
+    }
+
+    #[test]
+    fn on_request_skills_stay_out_of_catalogs_but_load_by_name() {
+        let store_dir = TempDir::new("mcp-on-request-store");
+        let work_dir = TempDir::new("mcp-on-request-work");
+        let root = work_dir.path().join("grilling");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(SKILL_FILE),
+            "---\nname: grilling\ndescription: Ask hard questions.\ndisable-model-invocation: true\n---\n\nBody.\n",
+        )
+        .unwrap();
+        let mut server = Server::new(None, work_dir.path().to_path_buf(), Some(store_dir.path().to_path_buf()));
+        let installed = call(&mut server, "manage_skills", json!({ "action": "install", "path": root }));
+        assert_eq!(installed.pointer("/result/isError"), Some(&json!(false)), "{installed}");
+
+        let listed = call(&mut server, "list_skills", json!({}));
+        assert!(!text(&listed).contains("grilling"), "{}", text(&listed));
+        let extension = rpc(&mut server, 2, "skills/list", json!({}));
+        let names: Vec<_> = extension
+            .pointer("/result/skills")
+            .and_then(Value::as_array)
+            .unwrap()
+            .iter()
+            .filter_map(|skill| skill["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"grilling"), "{names:?}");
+
+        let read = call(&mut server, "read_skill", json!({ "name": "grilling" }));
+        assert_eq!(read.pointer("/result/isError"), Some(&json!(false)), "on-request skills still load by name: {read}");
+        assert!(text(&read).contains("Body."));
     }
 
     #[test]

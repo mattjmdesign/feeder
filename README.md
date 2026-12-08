@@ -71,7 +71,6 @@ Open **Curator** (⌘4, or click its orb in the top-right corner) to ask a quest
   or updated notes, citing the updates they came from. Press **Apply** to save a proposal to the
   Library or **Dismiss** to skip it. Curator checks for an existing note first and leaves gaps open
   when the evidence is unclear. Every applied edit can be reverted.
-- **Find Duplicate Notes** links to overlapping pages so you can decide what to keep.
 
 Open Curator from a project's **Update Notes** button to limit the session to that project.
 You can ask follow-up questions in the same session or press **Stop** to end it.
@@ -151,7 +150,8 @@ and references on demand. Use standard MCP `resources/read` for binary files. Ex
 add it in a separate client profile or use it in a profile that only needs Skills.
 
 Skills → Activity in the app shows how agents use the hub: which tools connected, what they
-searched for, what came back, and which skills they loaded. The log stays on this Mac.
+searched for, what came back, and which skills they loaded. Clients Feeder doesn't recognise are
+left out of the counts until you choose **Show Other Clients**. The log stays on this Mac.
 
 #### Pruning skills
 
@@ -199,9 +199,33 @@ Use HTTPS for the browser connection so the token and your project data stay enc
 
 ## Backup and restore
 
-1. Quit Feeder and stop any connected agents or web companion using its data.
-2. Copy the entire `~/Library/Application Support/feeder` folder to your backup location. Keep the database and attachments together.
-3. To restore, quit those same tools, move the current data folder aside, and put the backed-up folder in its place. Open Feeder and check your Feed and Library before discarding the old folder.
+`feeder backup` writes one portable folder with a consistent copy of the SQLite database, your
+attachments, the skills hub and its disabled skills, plus `settings.json` and Curator preferences.
+It also writes a `feeder-backup.json` manifest with a SHA-256 checksum and size for every file.
+
+```sh
+feeder backup ~/Backups/feeder-2026-12-07
+feeder backup --verify ~/Backups/feeder-2026-12-07
+```
+
+`--verify` checks the manifest, refuses a backup made by a newer Feeder, opens the archived
+database read-only for `PRAGMA integrity_check`, and checks every checksum and size. Restore checks
+the same things before writing, builds the folder beside the destination and renames it into place:
+
+```sh
+feeder restore ~/Backups/feeder-2026-12-07 --dest ~/Desktop/feeder-restore
+```
+
+`restore` refuses a destination that already has anything in it, so it never overwrites the live
+store. Quit Feeder and every connected agent or web companion before you swap the restored folder
+into place, then open Feeder and check your Feed and Library before discarding the old folder.
+The database copy is consistent even while Feeder is running, but quitting first gives an exact
+copy of media and skill files too.
+
+Backups can contain Curator profile data and tool sign-ins. Keep the archive private.
+
+You can still copy `~/Library/Application Support/feeder` by hand as a fallback, but move it while
+Feeder and connected agents are stopped so the database and attachments stay together.
 
 ## Uninstall
 

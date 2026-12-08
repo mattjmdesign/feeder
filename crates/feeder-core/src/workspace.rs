@@ -51,6 +51,7 @@ pub struct Task {
     pub created_at: i64,
     pub updated_at: i64,
     pub completed_at: Option<i64>,
+    pub removed_at: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -144,6 +145,9 @@ impl Store {
         if let (Some(source), Some(external_id)) = (source.as_deref(), external_id.as_deref())
             && let Some(existing) = self.task_by_external(source, external_id)?
         {
+            if existing.removed_at.is_some() {
+                return Ok((existing, false));
+            }
             let status = task.status.unwrap_or(existing.status);
             let now = now_ms();
             self.conn.execute(
@@ -189,19 +193,19 @@ impl Store {
     }
 
     pub fn task(&self, id: i64) -> Result<Option<Task>> {
-        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at FROM tasks WHERE id = ?1", params![id], task_row).optional()?)
+        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at, removed_at FROM tasks WHERE id = ?1 AND removed_at IS NULL", params![id], task_row).optional()?)
     }
 
     fn task_by_external(&self, source: &str, external_id: &str) -> Result<Option<Task>> {
-        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at FROM tasks WHERE source = ?1 COLLATE NOCASE AND external_id = ?2", params![source, external_id], task_row).optional()?)
+        Ok(self.conn.query_row("SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at, removed_at FROM tasks WHERE source = ?1 COLLATE NOCASE AND external_id = ?2", params![source, external_id], task_row).optional()?)
     }
 
     pub fn tasks(&self, status: Option<TaskStatus>, project_id: Option<i64>, limit: usize) -> Result<Vec<Task>> {
         let limit = clamp_limit(limit);
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at
+            "SELECT id, title, notes, project_id, status, priority, due_at, url, source, external_id, created_at, updated_at, completed_at, removed_at
              FROM tasks
-             WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR project_id = ?2)
+             WHERE removed_at IS NULL AND (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR project_id = ?2)
              ORDER BY (status = 'done') ASC, COALESCE(due_at, 9223372036854775807) ASC, created_at DESC, id DESC
              LIMIT ?3",
         )?;
@@ -219,7 +223,12 @@ impl Store {
     }
 
     pub fn delete_task(&self, id: i64) -> Result<()> {
-        let changed = self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?;
+        let existing = self.task(id)?.ok_or_else(|| Error::NotFound(format!("no task {id}")))?;
+        let changed = if existing.external_id.is_some() || existing.source.is_some() {
+            self.conn.execute("UPDATE tasks SET removed_at = ?1, updated_at = ?1 WHERE id = ?2", params![now_ms(), id])?
+        } else {
+            self.conn.execute("DELETE FROM tasks WHERE id = ?1", params![id])?
+        };
         if changed == 0 {
             return Err(Error::NotFound(format!("no task {id}")));
         }
@@ -415,6 +424,7 @@ fn task_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
         created_at: row.get(10)?,
         updated_at: row.get(11)?,
         completed_at: row.get(12)?,
+        removed_at: row.get(13)?,
     })
 }
 
@@ -654,6 +664,40 @@ mod tests {
         let reopened = store.set_task_status(task.id, TaskStatus::Todo).unwrap();
         assert!(reopened.completed_at.is_none());
         assert_eq!(store.tasks(Some(TaskStatus::Todo), None, 10).unwrap().len(), 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn removing_a_relayed_task_keeps_it_hidden_when_the_source_sends_it_again() {
+        let (store, dir) = store();
+        let (task, _) = store
+            .add_task(NewTask {
+                title: "Stale assignment".into(),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-7".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        store.delete_task(task.id).unwrap();
+        assert!(store.tasks(None, None, 10).unwrap().is_empty());
+        assert!(store.task(task.id).unwrap().is_none());
+
+        let (again, created) = store
+            .add_task(NewTask {
+                title: "Stale assignment".into(),
+                source: Some("Linear".into()),
+                external_id: Some("LIN-7".into()),
+                ..NewTask::default()
+            })
+            .unwrap();
+        assert!(!created);
+        assert_eq!(again.id, task.id);
+        assert!(store.tasks(None, None, 10).unwrap().is_empty(), "a removed relayed task stays hidden");
+
+        let (manual, _) = store.add_task(NewTask { title: "Write the note".into(), ..NewTask::default() }).unwrap();
+        store.delete_task(manual.id).unwrap();
+        assert!(store.task(manual.id).unwrap().is_none(), "a manual task is deleted for good");
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

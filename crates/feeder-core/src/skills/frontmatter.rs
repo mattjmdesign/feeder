@@ -10,6 +10,7 @@ pub struct Frontmatter {
     pub name: String,
     pub description: String,
     pub body: String,
+    pub on_request: bool,
 }
 
 pub fn parse(text: &str) -> Result<Frontmatter> {
@@ -36,7 +37,16 @@ pub fn parse(text: &str) -> Result<Frontmatter> {
     let name = text_field(&fields, "name")?;
     validate_name(&name)?;
     let description = text_field(&fields, "description")?;
-    Ok(Frontmatter { fields, name, description, body })
+    let on_request = flag(&fields, "disable-model-invocation");
+    Ok(Frontmatter { fields, name, description, body, on_request })
+}
+
+fn flag(fields: &Map<String, Value>, key: &str) -> bool {
+    match fields.get(key) {
+        Some(Value::Bool(value)) => *value,
+        Some(Value::String(value)) => value.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 fn text_field(fields: &Map<String, Value>, key: &str) -> Result<String> {
@@ -80,6 +90,16 @@ mod tests {
         assert_eq!(parsed.fields["metadata"]["version"], 2);
         assert_eq!(parsed.fields["metadata"]["tags"][1], "lint");
         assert_eq!(parsed.body, "# Rust\n\nBody.\n");
+    }
+
+    #[test]
+    fn disable_model_invocation_marks_a_skill_on_request() {
+        let parsed = parse("---\nname: grilling\ndescription: Ask hard questions.\ndisable-model-invocation: true\n---\nBody").unwrap();
+        assert!(parsed.on_request);
+        let quoted = parse("---\nname: grilling\ndescription: Ask hard questions.\ndisable-model-invocation: \"true\"\n---\nBody").unwrap();
+        assert!(quoted.on_request);
+        let off = parse("---\nname: grilling\ndescription: Ask hard questions.\ndisable-model-invocation: false\n---\nBody").unwrap();
+        assert!(!off.on_request);
     }
 
     #[test]

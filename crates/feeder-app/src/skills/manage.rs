@@ -279,6 +279,7 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
                 tools = tools.child(
                     el().key(format!("skill-installed-{}", install.tool))
                         .role("button")
+                        .focusable(true)
                         .size(28.0, 28.0)
                         .radius(7.0)
                         .center()

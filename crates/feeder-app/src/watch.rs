@@ -50,6 +50,7 @@ enum Msg {
 pub enum WorkspaceOp {
     Task(i64, TaskStatus),
     AddTask(String, TaskStatus),
+    DeleteTask(i64),
     RemoveEvent(i64),
 }
 
@@ -275,6 +276,7 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
             .add_task(feeder_core::NewTask { title, status: Some(status), ..feeder_core::NewTask::default() })
             .err()
             .map(|e| format!("Couldn't add the task: {e}")),
+        WriteOp::Workspace(WorkspaceOp::DeleteTask(id)) => s.delete_task(id).err().map(|e| format!("Couldn't delete the task: {e}")),
         WriteOp::Workspace(WorkspaceOp::RemoveEvent(id)) => {
             s.delete_calendar_event(id).err().map(|e| format!("Couldn't remove the event: {e}"))
         }

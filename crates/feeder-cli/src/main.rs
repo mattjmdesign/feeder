@@ -1,3 +1,4 @@
+mod backup;
 mod commands;
 mod error;
 mod gardener;
@@ -338,6 +339,22 @@ enum Command {
     Guide,
     #[command(about = "Print where the store lives.")]
     Where,
+    #[command(about = "Write a portable backup of Feeder's database, media, skills and settings.")]
+    Backup {
+        #[arg(help = "Folder to write the backup into. It must be missing or empty.")]
+        dir: PathBuf,
+        #[arg(help = "Check an existing backup instead of writing one.")]
+        #[arg(long)]
+        verify: bool,
+    },
+    #[command(about = "Restore a backup into an empty folder without overwriting a live store.")]
+    Restore {
+        #[arg(help = "Backup folder to restore.")]
+        dir: PathBuf,
+        #[arg(help = "Folder to write the restored data into. It must be missing or empty.")]
+        #[arg(long)]
+        dest: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -420,6 +437,8 @@ fn main() -> ExitCode {
             println!("{}", feeder_core::data_dir().display());
             Ok(())
         }
+        Command::Backup { dir, verify } => backup::run(&dir, verify),
+        Command::Restore { dir, dest } => backup::restore(&dir, &dest),
         command => run(command),
     };
     match result {
@@ -490,9 +509,13 @@ fn run(command: Command) -> CliResult<()> {
         Command::Seen { project, all } => commands::seen(&store, project.as_deref(), all, &mut std::io::stdout().lock()),
         Command::Dismiss { project, id } => commands::dismiss(&store, project.as_deref(), id, &mut std::io::stdout().lock()),
         Command::Remove { project, yes } => commands::remove(&store, &project, yes, &mut std::io::stdout().lock()),
-        Command::Mcp { .. } | Command::Serve { .. } | Command::Where | Command::Guide | Command::Setup { .. } => {
-            Err("this command runs before the store opens".into())
-        }
+        Command::Mcp { .. }
+        | Command::Serve { .. }
+        | Command::Where
+        | Command::Guide
+        | Command::Setup { .. }
+        | Command::Backup { .. }
+        | Command::Restore { .. } => Err("this command runs before the store opens".into()),
     }
 }
 

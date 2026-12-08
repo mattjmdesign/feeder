@@ -94,6 +94,25 @@ pub struct SkillHost {
     pub last_seen: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolActivity {
+    pub name: String,
+    pub clients: Vec<String>,
+    pub own_skills: Option<usize>,
+    pub searches: usize,
+    pub matched: usize,
+    pub loads: usize,
+    pub last_seen: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillUse {
+    pub skill: String,
+    pub loads: usize,
+    pub tools: Vec<String>,
+    pub last_loaded: i64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SkillActivitySummary {
     pub searches: usize,
@@ -102,10 +121,101 @@ pub struct SkillActivitySummary {
     pub reads: usize,
     pub median_micros: Option<u64>,
     pub hosts: Vec<SkillHost>,
+    pub tools: Vec<ToolActivity>,
+    pub skills: Vec<SkillUse>,
     pub read_after: HashMap<i64, Vec<String>>,
 }
 
+pub fn client_name(event: &SkillEvent) -> &str {
+    event.client.as_deref().filter(|name| !name.trim().is_empty()).unwrap_or("Unknown")
+}
+
+fn known_tool_name(client: &str) -> Option<&'static str> {
+    if let Some(home) = super::homes::for_client(client) {
+        return Some(home.label);
+    }
+    let normalized = client.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "claude-ai" | "claude-desktop" | "claude desktop" => Some("Claude"),
+        "openbot" => Some("OpenBot"),
+        "t3-code" | "t3code" | "t3 code" => Some("T3 Code"),
+        "amp" => Some("Amp"),
+        "windsurf" => Some("Windsurf"),
+        "zed" => Some("Zed"),
+        "copilot" | "github-copilot" => Some("Copilot"),
+        "agy" => Some("Antigravity"),
+        _ if normalized.contains("claude") && normalized.contains("desktop") => Some("Claude"),
+        _ => None,
+    }
+}
+
 impl SkillActivitySummary {
+    pub fn tool_for<'a>(&'a self, client: &'a str) -> &'a str {
+        self.tools.iter().find(|tool| tool.clients.iter().any(|known| known == client)).map_or(client, |tool| tool.name.as_str())
+    }
+
+    fn tally_tools(events: &[&SkillEvent], hosts: &[SkillHost]) -> (Vec<ToolActivity>, Vec<SkillUse>) {
+        let tool_of = |client: &str| -> String {
+            hosts
+                .iter()
+                .find(|host| host.client == client)
+                .and_then(|host| host.loads_own.clone())
+                .or_else(|| known_tool_name(client).map(str::to_string))
+                .unwrap_or_else(|| client.to_string())
+        };
+        let mut tools: Vec<ToolActivity> = Vec::new();
+        let mut skills: Vec<SkillUse> = Vec::new();
+        for event in events {
+            let client = client_name(event);
+            let name = tool_of(client);
+            let index = tools.iter().position(|tool| tool.name == name).unwrap_or_else(|| {
+                tools.push(ToolActivity {
+                    name: name.clone(),
+                    clients: Vec::new(),
+                    own_skills: None,
+                    searches: 0,
+                    matched: 0,
+                    loads: 0,
+                    last_seen: event.at,
+                });
+                tools.len() - 1
+            });
+            let tool = &mut tools[index];
+            if !tool.clients.iter().any(|known| known == client) {
+                tool.clients.push(client.to_string());
+            }
+            tool.last_seen = tool.last_seen.max(event.at);
+            match event.kind {
+                SkillEventKind::Connect if event.detail.is_some() => tool.own_skills = Some(event.left_out),
+                kind if kind.finds_skills() => {
+                    tool.searches += 1;
+                    tool.matched += usize::from(!event.results.is_empty());
+                }
+                SkillEventKind::Read => {
+                    tool.loads += 1;
+                    if let Some(skill) = event.skill.as_deref().filter(|skill| !skill.is_empty()) {
+                        let used = match skills.iter().position(|used| used.skill == skill) {
+                            Some(found) => &mut skills[found],
+                            None => {
+                                skills.push(SkillUse { skill: skill.to_string(), loads: 0, tools: Vec::new(), last_loaded: event.at });
+                                skills.last_mut().expect("a skill use was just pushed")
+                            }
+                        };
+                        used.loads += 1;
+                        used.last_loaded = used.last_loaded.max(event.at);
+                        if !used.tools.contains(&name) {
+                            used.tools.push(name.clone());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        tools.sort_by_key(|tool| std::cmp::Reverse(tool.last_seen));
+        skills.sort_by_key(|used| (std::cmp::Reverse(used.loads), std::cmp::Reverse(used.last_loaded)));
+        (tools, skills)
+    }
+
     pub fn from_events(events: &[SkillEvent]) -> Self {
         let mut oldest_first: Vec<&SkillEvent> = events.iter().collect();
         oldest_first.sort_by_key(|event| (event.at, event.id));
@@ -113,7 +223,7 @@ impl SkillActivitySummary {
         let mut timings: Vec<u64> = Vec::new();
         let mut hosts: HashMap<String, SkillHost> = HashMap::new();
         for (index, event) in oldest_first.iter().enumerate() {
-            let client = event.client.clone().unwrap_or_else(|| "Unknown".to_string());
+            let client = client_name(event).to_string();
             let host = hosts.entry(client.clone()).or_insert_with(|| SkillHost { client: client.clone(), ..SkillHost::default() });
             host.last_seen = host.last_seen.max(event.at);
             match event.kind {
@@ -142,6 +252,7 @@ impl SkillActivitySummary {
         summary.median_micros = timings.get(timings.len() / 2).copied();
         let mut hosts: Vec<SkillHost> = hosts.into_values().collect();
         hosts.sort_by_key(|host| std::cmp::Reverse(host.last_seen));
+        (summary.tools, summary.skills) = Self::tally_tools(&oldest_first, &hosts);
         summary.hosts = hosts;
         summary
     }
@@ -301,6 +412,89 @@ mod tests {
         assert_eq!(summary.hosts[0].connections, 2);
         assert_eq!(summary.hosts[0].left_out, 7);
         assert_eq!(summary.hosts[0].loads_own.as_deref(), Some("Codex"));
+    }
+
+    #[test]
+    fn tools_merge_their_clients_and_count_searches_and_loads() {
+        let mut connect = event(1, 0, "claude-code", SkillEventKind::Connect, None, &[]);
+        connect.detail = Some("Claude Code".into());
+        connect.left_out = 22;
+        let events = vec![
+            connect,
+            event(2, 10, "claude-code", SkillEventKind::Search, None, &["animate"]),
+            event(3, 20, "claude-code", SkillEventKind::Read, Some("animate"), &[]),
+            event(4, 30, "claude-code", SkillEventKind::Search, None, &[]),
+            event(5, 40, "probe", SkillEventKind::Read, Some("animate"), &[]),
+            event(6, 50, "claude-code", SkillEventKind::ReadFile, Some("animate"), &[]),
+        ];
+        let summary = SkillActivitySummary::from_events(&events);
+        assert_eq!(summary.tools.len(), 2);
+        let claude = summary.tools.iter().find(|tool| tool.name == "Claude Code").expect("claude is listed by its tool name");
+        assert_eq!((claude.searches, claude.matched, claude.loads, claude.own_skills), (2, 1, 1, Some(22)));
+        assert_eq!(claude.last_seen, 50);
+        assert_eq!(summary.tool_for("claude-code"), "Claude Code");
+        let probe = summary.tools.iter().find(|tool| tool.name == "probe").expect("an unrecognised client keeps its own name");
+        assert_eq!(probe.own_skills, None);
+        assert_eq!(summary.tools[0].name, "Claude Code", "the most recently seen tool comes first");
+    }
+
+    #[test]
+    fn most_loaded_skills_say_which_tools_used_them() {
+        let events = vec![
+            event(1, 0, "codex", SkillEventKind::Read, Some("pdf"), &[]),
+            event(2, 10, "codex", SkillEventKind::Read, Some("animate"), &[]),
+            event(3, 20, "opencode", SkillEventKind::Read, Some("animate"), &[]),
+            event(4, 30, "codex", SkillEventKind::Read, Some("animate"), &[]),
+            event(5, 40, "codex", SkillEventKind::ReadFile, Some("pdf"), &[]),
+        ];
+        let summary = SkillActivitySummary::from_events(&events);
+        let names: Vec<(&str, usize)> = summary.skills.iter().map(|used| (used.skill.as_str(), used.loads)).collect();
+        assert_eq!(names, vec![("animate", 3), ("pdf", 1)], "file opens don't count as loads");
+        assert_eq!(summary.skills[0].tools, vec!["Codex".to_string(), "OpenCode".to_string()]);
+        assert_eq!(summary.skills[0].last_loaded, 30);
+    }
+
+    #[test]
+    fn known_clients_resolve_without_connect_and_unknown_probes_stay_raw() {
+        let events = vec![
+            event(1, 10, "claude-code", SkillEventKind::Search, None, &["animate"]),
+            event(2, 20, "codex-mcp-client", SkillEventKind::Search, None, &["animate"]),
+            event(3, 30, "codex", SkillEventKind::Read, Some("animate"), &[]),
+            event(4, 40, "opencode", SkillEventKind::Read, Some("animate"), &[]),
+            event(5, 50, "claude-ai", SkillEventKind::Read, Some("animate"), &[]),
+            event(6, 60, "openbot", SkillEventKind::Read, Some("animate"), &[]),
+            event(7, 70, "t3-code", SkillEventKind::Read, Some("animate"), &[]),
+            event(8, 80, "amp", SkillEventKind::Read, Some("animate"), &[]),
+            event(9, 90, "probe", SkillEventKind::Read, Some("animate"), &[]),
+            event(10, 100, "harness-debate", SkillEventKind::Search, None, &[]),
+            event(11, 110, "amp-probe", SkillEventKind::Search, None, &[]),
+        ];
+        let summary = SkillActivitySummary::from_events(&events);
+        assert_eq!(summary.tool_for("claude-code"), "Claude Code");
+        assert_eq!(summary.tool_for("codex-mcp-client"), "Codex");
+        assert_eq!(summary.tool_for("codex"), "Codex");
+        let codex = summary.tools.iter().find(|tool| tool.name == "Codex").expect("codex clients merge");
+        assert_eq!((codex.searches, codex.loads), (1, 1));
+        assert_eq!(codex.clients, vec!["codex-mcp-client".to_string(), "codex".to_string()]);
+        assert_eq!(summary.tool_for("opencode"), "OpenCode");
+        assert_eq!(summary.tool_for("claude-ai"), "Claude");
+        assert_eq!(summary.tool_for("openbot"), "OpenBot");
+        assert_eq!(summary.tool_for("t3-code"), "T3 Code");
+        assert_eq!(summary.tool_for("amp"), "Amp");
+        assert_eq!(summary.tool_for("probe"), "probe");
+        assert_eq!(summary.tool_for("harness-debate"), "harness-debate");
+        assert_eq!(summary.tool_for("amp-probe"), "amp-probe");
+    }
+
+    #[test]
+    fn a_blank_client_is_grouped_as_unknown() {
+        let blank = event(1, 0, "  ", SkillEventKind::Read, Some("pdf"), &[]);
+        let mut missing = event(2, 10, "", SkillEventKind::Read, Some("pdf"), &[]);
+        missing.client = None;
+        let summary = SkillActivitySummary::from_events(&[blank, missing]);
+        assert_eq!(summary.tools.len(), 1);
+        assert_eq!(summary.tools[0].name, "Unknown");
+        assert_eq!(summary.tools[0].loads, 2);
     }
 
     #[test]

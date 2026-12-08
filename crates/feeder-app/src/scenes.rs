@@ -42,6 +42,65 @@ fn skills_design_demo(s: &mut State) {
     s.skills.set_shelf(crate::skills::SkillShelf::Collection("domain:design-motion".into()));
 }
 
+fn skills_activity_demo(s: &mut State) {
+    use feeder_core::skills::{SkillEvent, SkillEventKind};
+    let now = s.now;
+    let event = |id: i64, minutes: i64, client: &str, kind: SkillEventKind, skill: Option<&str>, query: Option<&str>, results: &[&str]| {
+        SkillEvent {
+            id,
+            at: now - minutes * 60_000,
+            client: Some(client.to_string()),
+            kind,
+            query: query.map(str::to_string),
+            skill: skill.map(str::to_string),
+            detail: None,
+            results: results.iter().map(|name| (*name).to_string()).collect(),
+            left_out: 0,
+            micros: 40_000,
+        }
+    };
+    s.nav.tab = Tab::Skills;
+    s.skills.scene_activity = true;
+    s.skills.set_activity(vec![
+        event(1, 240, "claude-code", SkillEventKind::Connect, None, None, &[]),
+        event(
+            2,
+            180,
+            "claude-code",
+            SkillEventKind::Search,
+            None,
+            Some("improve a complex interaction"),
+            &["emil-design-eng", "interface-details"],
+        ),
+        event(3, 179, "claude-code", SkillEventKind::Read, Some("emil-design-eng"), None, &[]),
+        event(4, 120, "codex", SkillEventKind::Search, None, Some("review rust before release"), &["rust-review", "rust-best-practices"]),
+        event(5, 119, "codex", SkillEventKind::Read, Some("rust-review"), None, &[]),
+        event(6, 60, "opencode", SkillEventKind::Search, None, Some("experience first tradeoffs"), &["principle-experience-first"]),
+        event(7, 59, "opencode", SkillEventKind::Read, Some("principle-experience-first"), None, &[]),
+        event(8, 12, "probe", SkillEventKind::Read, Some("probe-skill"), None, &[]),
+    ]);
+    s.skills.set_shelf(crate::skills::SkillShelf::Activity);
+}
+
+fn curator_background_demo(s: &mut State) {
+    use crate::curator_chat::{Chat, Item, Phase};
+    s.nav.tab = Tab::Curator;
+    let mut running = Chat { phase: Phase::Working, backend: Some(feeder_core::gardener::Backend::ClaudeCode), ..Chat::default() };
+    running.items.push(Item::You("Review the last three updates and flag anything stale.".into()));
+    running.items.push(Item::Reply("Checking the project brief against the latest evidence.".into()));
+    *running.last_run.lock().unwrap() = Some(41);
+    s.notebook.chat.background = Some(Box::new(running));
+    s.notebook.preview_chats = Some(vec![feeder_core::gardener::ChatSummary {
+        run_id: 41,
+        started_at: s.now - 4 * 60_000,
+        mode: feeder_core::gardener::SessionMode::Review,
+        scope: feeder_core::gardener::Scope::Notebook,
+        title: "Review the last three updates".into(),
+        edits: 0,
+        truncated: false,
+    }]);
+}
+
 fn feed_project_demo(s: &mut State) {
     s.nav.tab = Tab::Feed;
     s.nav.auto_open_first_project = true;
@@ -100,10 +159,7 @@ pub fn scenes() -> &'static [Scene] {
         ("tasks-done", tasks_done_demo),
         ("calendar", |s| s.nav.tab = Tab::Calendar),
         ("skills-design", skills_design_demo),
-        ("skills-activity", |s| {
-            s.nav.tab = Tab::Skills;
-            s.skills.set_shelf(crate::skills::SkillShelf::Activity);
-        }),
+        ("skills-activity", skills_activity_demo),
         ("skills-detail", |s| skills_detail_demo(s, None)),
         ("skills-review", skills_review_demo),
         ("skills-package-review", skills_package_review_demo),
@@ -131,6 +187,7 @@ pub fn scenes() -> &'static [Scene] {
             }));
             gardener::replay(&mut s.notebook.chat, feeder_core::gardener::Backend::ClaudeCode, events);
         }),
+        ("notebook-curator-background", curator_background_demo),
         ("notebook-curator-history", |s| {
             use feeder_core::gardener::{ChatSummary, Scope, SessionMode};
             s.nav.tab = Tab::Curator;

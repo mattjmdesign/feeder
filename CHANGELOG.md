@@ -3,6 +3,16 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.24
+
+- **Skills Activity tells you what's actually happening.** Three numbers up top, one row per tool with its lookups and loads, the skills agents load most, and a recent list. Clients Feeder doesn't recognise stay out of the counts until you choose **Show Other Clients**.
+- **Curator keeps working while you read.** Start a review, open another chat, and the running one keeps going with a busy mark in the sidebar. The composer says **Working in another chat…** until it finishes.
+- **Planner tasks behave like cards.** Each task has its own menu: move it, open its link, or remove it. Relayed tasks can be removed too, and a removed task stays gone when the source sends it again. Narrow windows stack the board instead of squeezing three columns.
+- **Skills can be on request only.** A skill with `disable-model-invocation: true` stays out of ordinary searches and listings, so agents only load it when you name it.
+- **Copy Context is a real handoff.** It now includes the project brief and folder, absolute dates, and each update's branch, commit and diff.
+- **Backups you can verify.** `feeder backup <folder>` writes a consistent database copy, media, skills and preferences with a checksum manifest. `feeder backup --verify` checks it, and `feeder restore` refuses to overwrite a non-empty folder.
+- **Safer skill imports.** The MCP install action refuses the filesystem root, and the tool list is lighter so agents spend less context before they start.
+
 ## 0.5.23
 
 - **Add your own tasks.** A New task button and a `+` on each group let you add tasks by hand, next to the ones your agents relay.

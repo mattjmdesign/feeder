@@ -511,11 +511,39 @@ pub fn day_divider(label: &str, p: &Palette, spaced: bool) -> El {
 
 fn handoff_markdown(summary: &ProjectSummary, feed: &[FeedUpdate], now: i64) -> String {
     let mut out = format!("# {}\n", summary.project.name);
+    if let Some(path) = &summary.project.path {
+        let _ = writeln!(out, "\nProject folder: `{}`", path.display());
+    }
+    if let Some(brief) = summary.project.brief.as_deref().map(str::trim).filter(|brief| !brief.is_empty()) {
+        let _ = write!(out, "\n## Project brief\n\n{brief}\n");
+    }
+    let _ = writeln!(out, "\nCopied {}.", handoff_stamp(now, now));
     for u in feed.iter().take(3) {
-        let branch = u.branch.as_deref().map_or_default(|b| format!(" · `{b}`"));
-        let _ = write!(out, "\n## {} · {}{branch}\n{}\n", u.agent, ago(u.created_at, now), u.body);
+        let _ = write!(
+            out,
+            "\n## {} · {}{}\n",
+            u.agent,
+            handoff_stamp(u.created_at, now),
+            u.branch.as_deref().map_or_default(|b| format!(" · `{b}`"))
+        );
+        let mut provenance = Vec::new();
+        if let Some(sha) = u.commit_sha.as_deref().filter(|sha| !sha.is_empty()) {
+            provenance.push(format!("commit `{sha}`"));
+        }
+        if let Some(diff) = u.diff_stat.as_deref().filter(|diff| !diff.is_empty()) {
+            provenance.push(diff.to_string());
+        }
+        if !provenance.is_empty() {
+            let _ = writeln!(out, "{}", provenance.join(" · "));
+        }
+        let _ = write!(out, "\n{}\n", u.body.trim());
     }
     out
+}
+
+fn handoff_stamp(ms: i64, now: i64) -> String {
+    let time = feeder_core::local_time(ms);
+    format!("{} {:02}:{:02}", day_label(ms, now), time.minute_of_day / 60, time.minute_of_day % 60)
 }
 
 fn title(s: &State, p: &Palette, name: &str) -> El {
@@ -1016,9 +1044,8 @@ pub fn media_view(s: &State, p: &Palette, u: &FeedUpdate, width: f32) -> Option<
         return render_slide(s, p, slide, width, None).map(|(el, _)| el);
     }
     let frame_h = (width * CAROUSEL_RATIO).min(SHOT_MAX_H);
-    let (slide_el, frame_h) = render_slide(s, p, slide, width, Some(frame_h))?;
+    let (slide_el, _) = render_slide(s, p, slide, width, Some(frame_h))?;
 
-    let btn_y = ((frame_h - 30.0) * 0.5).max(8.0);
     let arrow_btn = |key: String, glyph: &'static Icon, label: &'static str, delta: isize| {
         el().key(key)
             .role("button")
@@ -1048,8 +1075,18 @@ pub fn media_view(s: &State, p: &Palette, u: &FeedUpdate, width: f32) -> Option<
 
     let frame = slide_el
         .child(counter)
-        .child(arrow_btn(format!("car-prev-{uid}"), &CHEVRON_LEFT, "Previous slide", -1).absolute(10.0, btn_y))
-        .child(arrow_btn(format!("car-next-{uid}"), &CHEVRON_RIGHT, "Next slide", 1).pin(None, Some(btn_y), Some(10.0), None));
+        .child(col().pin(Some(10.0), Some(0.0), None, Some(0.0)).justify_center().child(arrow_btn(
+            format!("car-prev-{uid}"),
+            &CHEVRON_LEFT,
+            "Previous slide",
+            -1,
+        )))
+        .child(col().pin(None, Some(0.0), Some(10.0), Some(0.0)).justify_center().child(arrow_btn(
+            format!("car-next-{uid}"),
+            &CHEVRON_RIGHT,
+            "Next slide",
+            1,
+        )));
 
     let mut dots = row().key(format!("car-dots-{uid}")).w_full().center().pt(2.0);
     for i in 0..total {
@@ -1102,7 +1139,8 @@ fn render_slide(s: &State, p: &Palette, slide: &crate::MediaSlide, width: f32, f
         let node = el()
             .key(format!("vid-{mid}"))
             .w_full()
-            .h(natural_h)
+            .aspect_ratio(width / natural_h)
+            .max_h(natural_h)
             .radius(10.0)
             .border(1.0, p.hairline)
             .fill(p.bg.alpha(0.5))
@@ -1145,30 +1183,10 @@ fn render_slide(s: &State, p: &Palette, slide: &crate::MediaSlide, width: f32, f
     if let Some(img) = s.lightbox.shots.get(&mid) {
         if let Some([w, h]) = img.size() {
             let ratio = w.max(1) as f32 / h.max(1) as f32;
-            if let Some(frame_h) = frame {
-                let fit = (width / w.max(1) as f32).min(frame_h / h.max(1) as f32);
-                let (shot_w, shot_h) = (w as f32 * fit, h as f32 * fit);
-                return Some((
-                    button
-                        .h(frame_h)
-                        .fill(p.bg.alpha(0.5))
-                        .center()
-                        .child(el().w(shot_w).h(shot_h).pixels_fit(img.pixels(), SurfaceFit::Fit)),
-                    frame_h,
-                ));
-            }
-            let natural_h = width / ratio;
-            if natural_h <= SHOT_MAX_H {
-                return Some((button.h(natural_h).pixels_fit(img.pixels(), SurfaceFit::Fit), natural_h));
-            }
-            let shot_w = SHOT_MAX_H * ratio;
+            let box_h = frame.unwrap_or_else(|| (width / ratio).min(SHOT_MAX_H));
             return Some((
-                button
-                    .h(SHOT_MAX_H)
-                    .fill(p.bg.alpha(0.5))
-                    .center()
-                    .child(el().w(shot_w).h(SHOT_MAX_H).pixels_fit(img.pixels(), SurfaceFit::Fit)),
-                SHOT_MAX_H,
+                button.aspect_ratio(width / box_h).max_h(box_h).fill(p.bg.alpha(0.5)).pixels_fit(img.pixels(), SurfaceFit::Fit),
+                box_h,
             ));
         } else if let Some(err) = img.error() {
             let box_h = frame.unwrap_or_else(|| {
@@ -1216,5 +1234,65 @@ fn render_slide(s: &State, p: &Palette, slide: &crate::MediaSlide, width: f32, f
         Some((button.h(box_h).fill(p.hover).center().child(text("Loading…").font(style::META).color(p.text_3)), box_h))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use feeder_core::{Pattern, Project};
+
+    #[test]
+    fn handoff_carries_the_brief_absolute_time_and_commit_evidence() {
+        let now = 1_796_700_000_000;
+        let summary = ProjectSummary {
+            project: Project {
+                id: 1,
+                slug: "feeder".into(),
+                name: "Feeder".into(),
+                path: Some(std::path::PathBuf::from("/tmp/feeder")),
+                orb: Orb { seed: 1, hues: [20.0, 40.0, 60.0], chroma: 0.1, angle: 0.2, pattern: Pattern::Pearl },
+                created_at: now,
+                archived: false,
+                seen_at: None,
+                pinned: false,
+                brief: Some("Keep the Mac app dependable.".into()),
+            },
+            updates: 1,
+            last_update_id: Some(9),
+            last_at: Some(now),
+            last_agent: Some("Codex".into()),
+            last_via: None,
+            last_body: Some("Done.".into()),
+            pending: None,
+            needs_you: false,
+            unread_replies: 0,
+            open_todos: 0,
+            active_pulse: None,
+        };
+        let update = FeedUpdate {
+            id: 9,
+            project_id: 1,
+            agent: "Codex".into(),
+            body: "Done: fixed the handoff.".into(),
+            screenshot: None,
+            media_w: None,
+            media_h: None,
+            media: Vec::new(),
+            branch: Some("main".into()),
+            created_at: now,
+            diff_stat: Some("+3/-1".into()),
+            commit_sha: Some("abc1234".into()),
+            attention_dismissed_at: None,
+            via: None,
+        };
+        let text = handoff_markdown(&summary, &[update], now);
+        assert!(text.contains("Project folder: `/tmp/feeder`"), "{text}");
+        assert!(text.contains("## Project brief\n\nKeep the Mac app dependable."), "{text}");
+        assert!(text.contains("Copied Today"), "{text}");
+        assert!(text.contains("## Codex · Today"), "{text}");
+        assert!(text.contains("commit `abc1234` · +3/-1"), "{text}");
+        assert!(text.contains("Done: fixed the handoff."), "{text}");
+        assert!(!text.contains("ago"), "handoff uses absolute times, not relative ones: {text}");
     }
 }

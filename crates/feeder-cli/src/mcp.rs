@@ -532,7 +532,12 @@ mod tests {
         let tools = listed.pointer("/result/tools").and_then(Value::as_array).unwrap();
         assert_eq!(tools.len(), 20);
         let serialized_len = serde_json::to_string(tools).unwrap().len();
-        assert!(serialized_len <= 15_000, "tools/list too large: {serialized_len} bytes");
+        let initial = serialized_len + instructions.len();
+        assert!(
+            initial <= 15_000,
+            "initial context too large: {initial} bytes ({serialized_len} tools + {} instructions)",
+            instructions.len()
+        );
 
         let mut destructive = Vec::new();
         for tool in tools {
