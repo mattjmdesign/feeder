@@ -166,7 +166,7 @@ target/debug/feeder-app --snap "$TMPDIR/nb.png" --scene notebook --size 1180x760
   `notebook-new`, `notebook-gardener`, `notebook-gardener-working`, `notebook-curator-background`,
   `notebook-curator-revision`, `notebook-curator-diagram`, `curator`, `tasks`, `tasks-done`,
   `calendar`, `skills`, `skills-activity`, `skills-design`, `skills-detail`, `skills-menu`, `skills-review`,
-  `skills-package-review`, `skills-disabled`, `skills-sync-check`, `settings`, `settings-curator`, `curator-picker`, and
+  `skills-package-review`, `skills-disabled`, `skills-sync-check`, `settings`, `settings-integrations`, `settings-curator`, `curator-picker`, and
   `app-icon` (see `scenes` in `crates/feeder-app/src/main.rs`).
 - Rune's built-in headless CLI flags (`--snap`, `--frames`, `--script`, `--realtime`, `--trace`)
   drive snapshots and scripted navigation without opening a window. `--frames` gives background

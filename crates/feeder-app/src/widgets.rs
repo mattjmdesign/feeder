@@ -13,17 +13,19 @@ pub enum SettingsPage {
     #[default]
     General,
     Agents,
+    Integrations,
     Curator,
     Storage,
 }
 
 impl SettingsPage {
-    pub(crate) const ALL: [SettingsPage; 4] = [Self::General, Self::Agents, Self::Curator, Self::Storage];
+    pub(crate) const ALL: [SettingsPage; 5] = [Self::General, Self::Agents, Self::Integrations, Self::Curator, Self::Storage];
 
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::General => "General",
-            Self::Agents => "Connected Tools",
+            Self::Agents => "Providers",
+            Self::Integrations => "Integrations",
             Self::Curator => "Curator",
             Self::Storage => "Storage",
         }

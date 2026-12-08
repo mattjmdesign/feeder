@@ -325,7 +325,7 @@ fn all_activity_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El
 
     if s.loaded && total == 0 && unfiltered && !anyone_working {
         let tools_action = if s.tools_connected() {
-            Button::new("Connected Tools…")
+            Button::new("Providers…")
                 .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .on_press_tx(crate::widgets::open_agent_setup)

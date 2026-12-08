@@ -9,6 +9,11 @@ fn settings_tools_demo(s: &mut State, editing: Option<feeder_core::setup::Tool>)
     s.nav.settings_open = true;
 }
 
+fn settings_integrations_demo(s: &mut State) {
+    s.nav.settings_page = crate::widgets::SettingsPage::Integrations;
+    s.nav.settings_open = true;
+}
+
 fn curator_demo_state(s: &mut State) {
     let all = feeder_core::gardener::Backend::ALL.to_vec();
     s.notebook.preview_backends = Some(all.clone());
@@ -372,6 +377,7 @@ pub fn scenes() -> &'static [Scene] {
         }),
         ("settings-tools-demo", |s| settings_tools_demo(s, None)),
         ("settings-tools-rename", |s| settings_tools_demo(s, Some(feeder_core::setup::Tool::ClaudeCode))),
+        ("settings-integrations", settings_integrations_demo),
         ("settings-curator", |s| {
             curator_demo_state(s);
             s.nav.settings_page = crate::widgets::SettingsPage::Curator;

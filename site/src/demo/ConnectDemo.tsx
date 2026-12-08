@@ -80,7 +80,7 @@ export default function ConnectDemo() {
       {s => (
         <Window className="cd-win" title="Settings">
           <div className="cd-body">
-            <div className="cd-title">Connected Tools</div>
+            <div className="cd-title">Providers</div>
             <div className="cd-sub">Connect the tools you use. Restart a tool after connecting it.</div>
             <div className="cd-list">
               <ToolRow tool="claude" name="Claude Code" note="Connected" connected />

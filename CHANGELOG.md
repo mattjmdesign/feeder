@@ -3,6 +3,12 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.28
+
+- **Connected Tools is now Providers.** Settings → Providers is where agent tools connect over MCP. The command line tool and the same connection controls live there.
+- **A new Integrations page.** It shows the work sources your agents relay into Feeder (Google Calendar, Slack, Asana, Linear and Gmail), the Feeder bot state and the local MCP server. These rows are read-only today: Feeder does not write back to those services, and the Slack bot is not connected yet.
+- **Settings fits a small window.** The panel now shrinks to the window instead of clipping its right edge at 640 points.
+
 ## 0.5.27
 
 - **Agents can find installed skills again.** When a skill is already installed in the calling tool, `list_skills` now returns it as a real `local: true` result with a `read_skill` path instead of an empty `skills` list. A task search that matches a local skill now shows the skill, its summary and its host.

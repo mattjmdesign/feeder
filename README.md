@@ -20,13 +20,14 @@ so it opens instantly and stays small. Your Feed and Library are stored on your 
 1. Download [Feeder.dmg](https://github.com/mattjmdesign/feeder/releases/latest/download/Feeder.dmg),
    open it and drag Feeder into Applications.
 2. Open Feeder.
-3. Go to **Settings → Connected Tools**, press **Connect** next to each tool you use, then restart those tools. You can also choose **Install Command Line Tool** there so `feeder` is on your `PATH`.
+3. Go to **Settings → Providers**, press **Connect** next to each tool you use, then restart those tools. You can also choose **Install Command Line Tool** there so `feeder` is on your `PATH`.
 
 Supported tools: Claude Code, Claude Desktop, Codex, Cursor, Antigravity, T3 Code and OpenCode.
 For any other tool, **Copy Config** gives you a snippet to paste into its MCP settings.
 Connect adds Feeder to the tool's settings and installs Feeder's agent guides. Connected tools
-can read and change your Feed, Library and Skills hub. Feeder keeps the first copy of settings files it
-edits directly as a `.feeder-backup` file beside the original.
+can read and change your Feed, Library and Skills hub. **Settings → Integrations** shows the work
+sources your agents relay, the Feeder bot state and the local MCP server. Feeder keeps the first copy
+of settings files it edits directly as a `.feeder-backup` file beside the original.
 
 Feeder checks for new versions and offers to install them. [CHANGELOG.md](CHANGELOG.md) lists
 what changed in each one.
