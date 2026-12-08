@@ -3,6 +3,12 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.25
+
+- **Pages sit in the middle of wide windows.** Feed, Library and Skills now center their content instead of hugging the left edge on large screens.
+- **Sync Skills tells you what it will do first.** It moved off the sidebar to **Check for Changes** on Installed on This Mac. Feeder lists the new and updated skills it found in your tools, and nothing is copied until you choose **Sync Skills**. Syncing never changes or removes anything in your tool folders, and skills you edited in Feeder stay as you left them.
+- **Clearer "Installed in" icons.** The shared `~/.agents/skills` folder shows a folder icon instead of a letter, and hovering an icon shows one tooltip that names the tool, which agents read it, and where it lives.
+
 ## 0.5.24
 
 - **Skills Activity tells you what's actually happening.** Three numbers up top, one row per tool with its lookups and loads, the skills agents load most, and a recent list. Clients Feeder doesn't recognise stay out of the counts until you choose **Show Other Clients**.
