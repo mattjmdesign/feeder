@@ -149,12 +149,7 @@ impl Store {
             if existing.removed_at.is_some() {
                 return Ok((existing, EventOutcome::KeptRemoved));
             }
-            let requested = task.status.unwrap_or(existing.status);
-            let status = if existing.status == TaskStatus::Done && matches!(requested, TaskStatus::Todo | TaskStatus::Doing) {
-                TaskStatus::Done
-            } else {
-                requested
-            };
+            let status = task.status.map_or(existing.status, |requested| keep_local_progress(existing.status, requested));
             let now = now_ms();
             self.conn.execute(
                 "UPDATE tasks SET title = ?1, notes = COALESCE(?2, notes), project_id = COALESCE(?3, project_id),
@@ -564,6 +559,15 @@ fn clean_text(value: Option<String>, max: usize) -> Result<Option<String>> {
     Ok(Some(trimmed.to_string()))
 }
 
+fn keep_local_progress(local: TaskStatus, relayed: TaskStatus) -> TaskStatus {
+    let rank = |status: TaskStatus| match status {
+        TaskStatus::Todo => 0,
+        TaskStatus::Doing => 1,
+        TaskStatus::Done => 2,
+    };
+    if rank(relayed) < rank(local) { local } else { relayed }
+}
+
 fn completed_at_for(status: TaskStatus, existing: Option<i64>, now: i64) -> Option<i64> {
     match status {
         TaskStatus::Done => existing.or(Some(now)),
@@ -958,6 +962,26 @@ mod tests {
                 })
                 .is_err()
         );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_relayed_todo_keeps_a_task_you_started_in_progress() {
+        let (store, dir) = store();
+        let relayed = || NewTask {
+            title: "Review the brief".into(),
+            status: Some(TaskStatus::Todo),
+            source: Some("Claude".into()),
+            external_id: Some("brief-1".into()),
+            ..NewTask::default()
+        };
+        let (task, _) = store.add_task(relayed()).unwrap();
+        store.set_task_status(task.id, TaskStatus::Doing).unwrap();
+
+        let (again, _) = store.add_tasks(vec![relayed()]).unwrap().pop().expect("one task back");
+
+        assert_eq!(again.status, TaskStatus::Doing);
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

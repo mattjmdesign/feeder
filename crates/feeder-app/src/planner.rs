@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 
 use feeder_core::{CalendarEvent, Task, TaskStatus, ago, day_key, local_day_start, local_time};
 use rune::{
-    Align, Color, Cursor, El, Icon, Key, KeyEvent, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, oklch, row, text,
-    text_input,
+    Align, Color, Cursor, Drag, El, Icon, Key, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, oklch,
+    row, text, text_input,
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
@@ -70,6 +70,36 @@ pub struct Planner {
     pub task_menu: Option<(i64, Option<PointerPress>)>,
     pub cal_view_h: f32,
     pub tasks_w: f32,
+    pub columns: [Option<[f32; 4]>; 3],
+    pub drag: Option<TaskDrag>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TaskDrag {
+    pub id: i64,
+    pub offset: [f32; 2],
+    pub over: Option<TaskStatus>,
+}
+
+const BOARD_STATUSES: [TaskStatus; 3] = [TaskStatus::Todo, TaskStatus::Doing, TaskStatus::Done];
+const DRAG_START: f32 = 4.0;
+
+fn column_index(status: TaskStatus) -> usize {
+    match status {
+        TaskStatus::Todo => 0,
+        TaskStatus::Doing => 1,
+        TaskStatus::Done => 2,
+    }
+}
+
+fn column_at(columns: &[Option<[f32; 4]>; 3], point: [f32; 2]) -> Option<TaskStatus> {
+    let placed: Vec<(TaskStatus, [f32; 4])> =
+        BOARD_STATUSES.iter().zip(columns).filter_map(|(status, rect)| rect.map(|r| (*status, r))).collect();
+    let stacked = placed.windows(2).any(|pair| (pair[0].1[0] - pair[1].1[0]).abs() < 1.0);
+    placed
+        .into_iter()
+        .find(|(_, r)| if stacked { point[1] >= r[1] && point[1] <= r[1] + r[3] } else { point[0] >= r[0] && point[0] <= r[0] + r[2] })
+        .map(|(status, _)| status)
 }
 
 impl Planner {
@@ -142,6 +172,32 @@ impl State {
             && let Some(w) = &self.watcher
         {
             w.workspace(WorkspaceOp::Task(id, status));
+        }
+    }
+
+    pub fn planner_drag_task(&mut self, id: i64, from: TaskStatus, d: &Drag) {
+        match d.phase {
+            Phase::Down => {}
+            Phase::Move => {
+                let active = self.planner.drag.is_some_and(|drag| drag.id == id);
+                if !active && d.dx.hypot(d.dy) < DRAG_START {
+                    return;
+                }
+                self.planner.task_menu = None;
+                let over = column_at(&self.planner.columns, d.window_point());
+                self.planner.drag = Some(TaskDrag { id, offset: [d.dx, d.dy], over });
+            }
+            Phase::Up => {
+                let drag = self.planner.drag.take().filter(|drag| drag.id == id);
+                if d.cancelled() {
+                    return;
+                }
+                if let Some(TaskDrag { over: Some(status), .. }) = drag
+                    && status != from
+                {
+                    self.planner_task(id, status);
+                }
+            }
         }
     }
 
@@ -647,7 +703,24 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
                 cards = cards.child(task_card(s, task, p, k, layer));
             }
         }
-        let column = col().key(format!("planner-column-{}", status.as_str())).gap(4.0).child(head).child(cards);
+        let index = column_index(status);
+        let mut column = col()
+            .key(format!("planner-column-{}", status.as_str()))
+            .on_layout_tx(move |s: &mut State, r, tx| {
+                if s.planner.columns[index] == Some(r) {
+                    tx.live_only();
+                } else {
+                    s.planner.columns[index] = Some(r);
+                }
+            })
+            .gap(4.0)
+            .radius(CARD_RADIUS)
+            .pb(8.0)
+            .child(head)
+            .child(cards);
+        if pl.drag.is_some_and(|drag| drag.over == Some(status) && pl.data.tasks.iter().any(|t| t.id == drag.id && t.status != status)) {
+            column = column.fill(p.hover);
+        }
         board = board.child(if stacked { column.w_full() } else { column.grow(1.0).w(0.0).min_w(0.0).max_w(BOARD_COLUMN_MAX_W) });
     }
     page.child(board)
@@ -697,20 +770,9 @@ fn status_icon(status: TaskStatus, p: &Palette, k: &Kit) -> El {
     }
 }
 
-fn status_label(status: TaskStatus) -> &'static str {
-    match status {
-        TaskStatus::Todo => "To do",
-        TaskStatus::Doing => "In progress",
-        TaskStatus::Done => "Done",
-    }
-}
-
 fn status_control(task: &Task, p: &Palette, k: &Kit) -> El {
     let mark = status_icon(task.status, p, k).a11y_hidden();
     let slot = el().w(MARK_W).h(MARK_W).center();
-    if task.source.is_some() {
-        return slot.role("img").label(format!("Status: {}", status_label(task.status))).child(mark);
-    }
     let (id, done) = (task.id, task.status == TaskStatus::Done);
     let next = if done { TaskStatus::Todo } else { TaskStatus::Done };
     slot.key(format!("planner-task-check-{id}"))
@@ -755,15 +817,13 @@ fn task_has_menu(_task: &Task) -> bool {
 fn task_menu_items(mut m: Menu, task: &Task) -> Menu {
     let id = task.id;
     let manual = task.source.is_none();
-    if manual {
-        let moves = [(TaskStatus::Todo, "Move to To Do"), (TaskStatus::Doing, "Move to In Progress"), (TaskStatus::Done, "Move to Done")];
-        for (status, label) in moves {
-            if status != task.status {
-                m = m.item(MenuItem::new(label).on_select(move |s: &mut State| {
-                    s.planner.task_menu = None;
-                    s.planner_task(id, status);
-                }));
-            }
+    let moves = [(TaskStatus::Todo, "Move to To Do"), (TaskStatus::Doing, "Move to In Progress"), (TaskStatus::Done, "Move to Done")];
+    for (status, label) in moves {
+        if status != task.status {
+            m = m.item(MenuItem::new(label).on_select(move |s: &mut State| {
+                s.planner.task_menu = None;
+                s.planner_task(id, status);
+            }));
         }
     }
     if let Some(url) = task.url.clone() {
@@ -859,8 +919,12 @@ fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
 
     let meta = meta.child(rune::spacer()).child(trail);
 
+    let status = task.status;
+    let dragging = s.planner.drag.filter(|drag| drag.id == id);
     let mut card = col()
         .key(format!("planner-task-{id}"))
+        .on_drag(move |s: &mut State, d: &mut Drag, _| s.planner_drag_task(id, status, d))
+        .cursor(if dragging.is_some() { Cursor::Grabbing } else { Cursor::Default })
         .w_full()
         .px(12.0)
         .py(10.0)
@@ -871,6 +935,9 @@ fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         .child(top);
     if any_meta {
         card = card.child(meta);
+    }
+    if let Some(drag) = dragging {
+        card = card.offset(drag.offset[0], drag.offset[1]).raise().opacity(0.92).border(1.0, p.text_3);
     }
     if !has_menu {
         return card;
@@ -1400,6 +1467,18 @@ mod tests {
             meeting_url: None,
             color: None,
         }
+    }
+
+    #[test]
+    fn a_drop_lands_in_the_column_under_the_pointer() {
+        let side_by_side = [Some([0.0, 100.0, 300.0, 80.0]), Some([320.0, 100.0, 300.0, 40.0]), Some([640.0, 100.0, 300.0, 40.0])];
+        assert_eq!(column_at(&side_by_side, [400.0, 600.0]), Some(TaskStatus::Doing));
+        assert_eq!(column_at(&side_by_side, [700.0, 120.0]), Some(TaskStatus::Done));
+        assert_eq!(column_at(&side_by_side, [310.0, 120.0]), None);
+
+        let stacked = [Some([0.0, 100.0, 600.0, 200.0]), Some([0.0, 324.0, 600.0, 120.0]), None];
+        assert_eq!(column_at(&stacked, [50.0, 400.0]), Some(TaskStatus::Doing));
+        assert_eq!(column_at(&stacked, [50.0, 150.0]), Some(TaskStatus::Todo));
     }
 
     #[test]
