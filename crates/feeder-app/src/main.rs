@@ -419,6 +419,7 @@ impl State {
         self.nav.post_menu = None;
         self.notebook.action_menu_open = false;
         self.skills.close_file_browser();
+        self.skills.manage_menu = None;
         self.curator.close_picker();
         self.planner.event_menu = None;
         self.planner.task_menu = None;

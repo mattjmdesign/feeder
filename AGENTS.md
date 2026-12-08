@@ -165,7 +165,7 @@ target/debug/feeder-app --snap "$TMPDIR/nb.png" --scene notebook --size 1180x760
 - Home is the default; other scenes include `feed`, `feed-project`, `notebook`, `notebook-page`,
   `notebook-new`, `notebook-gardener`, `notebook-gardener-working`, `notebook-curator-background`,
   `notebook-curator-revision`, `notebook-curator-diagram`, `curator`, `tasks`, `tasks-done`,
-  `calendar`, `skills`, `skills-activity`, `skills-design`, `skills-detail`, `skills-review`,
+  `calendar`, `skills`, `skills-activity`, `skills-design`, `skills-detail`, `skills-menu`, `skills-review`,
   `skills-package-review`, `skills-disabled`, `settings`, `settings-curator`, `curator-picker`, and
   `app-icon` (see `scenes` in `crates/feeder-app/src/main.rs`).
 - Rune's built-in headless CLI flags (`--snap`, `--frames`, `--script`, `--realtime`, `--trace`)

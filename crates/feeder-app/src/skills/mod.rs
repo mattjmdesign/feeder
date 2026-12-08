@@ -94,6 +94,7 @@ static WORKFLOW_ICON: Icon = Icon {
 
 impl State {
     pub fn skills_open(&mut self, name: &str) {
+        self.skills.manage_menu = None;
         let wake = self.wake.clone();
         self.skills.open_skill(name, wake.as_ref());
     }
@@ -116,6 +117,9 @@ impl State {
     }
 
     pub fn skills_escape(&mut self) -> bool {
+        if self.skills.manage_menu.take().is_some() {
+            return true;
+        }
         let wake = self.wake.clone();
         self.skills.escape(wake.as_ref())
     }
@@ -127,7 +131,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
     let body = if let Some(name) = &sk.open
         && let Some(skill) = sk.skill(name)
     {
-        detail_view(s, skill, p, k)
+        detail_view(s, skill, p, k, layer)
     } else if sk.open.is_some() {
         missing_skill_view(s, p, k)
     } else if sk.shelf == SkillShelf::Activity {
@@ -135,7 +139,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
     } else if sk.shelf == SkillShelf::Disabled {
         manage::removed_view(s, p, k)
     } else {
-        index_view(s, p, k)
+        index_view(s, p, k, layer)
     };
 
     let scroll_key = match (&sk.open, &sk.shelf) {
@@ -388,7 +392,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
     sb
 }
 
-fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
+fn index_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let sk = &s.skills;
     let query_active = !sk.query.text.trim().is_empty();
     let heading_title = match &sk.shelf {
@@ -424,7 +428,7 @@ fn index_view(s: &State, p: &Palette, k: &Kit) -> El {
     if let Some(id) = &package_id
         && sk.review.is_none()
     {
-        top = top.children(manage::package_buttons(id, k));
+        top = top.child(manage::package_manage_button(s, id, p, k, layer));
     }
     page = page.child(top);
     if let Some(review) = sk.review.as_ref().filter(|review| review.package.is_some() && package_id.is_some()) {
@@ -617,7 +621,7 @@ fn skill_card(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .child(footer)
 }
 
-fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
+fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let name = skill.name.clone();
     let sk = &s.skills;
     let detail = sk.detail.as_ref().filter(|d| d.name == name);
@@ -662,7 +666,7 @@ fn detail_view(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
         .gap(12.0)
         .center_y()
         .child(text(name.clone()).font(style::DISPLAY).color(p.text).wrap().grow(1.0).min_w(0.0))
-        .child(row().gap(8.0).center_y().child(copy_btn).child(reveal_btn).children(manage::skill_buttons(&name, k)));
+        .child(row().gap(8.0).center_y().child(copy_btn).child(reveal_btn).child(manage::skill_manage_button(s, &name, p, k, layer)));
 
     let mut doc = col()
         .key(format!("skill-detail-{name}"))

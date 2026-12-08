@@ -156,8 +156,8 @@ left out of the counts until you choose **Show Other Clients**. The log stays on
 #### Pruning skills
 
 A skill's page lists every place it's installed: Feeder, plus each agent folder that has a copy or
-a link, and which other tools read that folder. Two actions sit on every skill and package, each
-behind a review that says exactly what changes:
+a link, and which other tools read that folder. Disable and Delete sit behind the More menu on
+every skill and package, each behind a review that says exactly what changes:
 
 - **Disable** turns it off everywhere but keeps the files. Copies move to Feeder's saved copies
   and links are removed. Restore puts everything back where it was.

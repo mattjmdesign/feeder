@@ -1,9 +1,9 @@
 use feeder_core::ago;
 use feeder_core::skills::{BlockKind, DisabledSkill, InstallKind, Moved, SkillBlock, SkillInstall, agents_reached, and_list};
 use rune::{Cursor, El, Icon, col, el, row, text};
-use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Kit};
+use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Kit, Menu, MenuItem, Placement};
 
-use super::{INDEX_MAX_W, ReviewAction, SkillReview, SkillShelf};
+use super::{INDEX_MAX_W, ManageTarget, ReviewAction, SkillReview, SkillShelf};
 use crate::State;
 use crate::style::{self, Palette, home_relative};
 use crate::watch::SkillOp;
@@ -90,28 +90,52 @@ impl State {
     }
 }
 
-pub(super) fn skill_buttons(name: &str, k: &Kit) -> [El; 2] {
-    [ReviewAction::Disable, ReviewAction::Delete].map(|action| {
-        let name = name.to_string();
-        Button::new(action_word(action))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State| s.skills_review_skill(&name, action))
-            .build(k)
-            .key(format!("skill-detail-{}", action_word(action).to_lowercase()))
-    })
+pub(super) fn skill_manage_button(s: &State, name: &str, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
+    let target = ManageTarget::Skill(name.to_string());
+    let trigger = more_button("skill-detail-more".into(), format!("Actions for {name}"), target.clone(), p, k);
+    if s.skills.manage_menu.as_ref() != Some(&target) {
+        return trigger;
+    }
+    let (disable_name, delete_name) = (name.to_string(), name.to_string());
+    Menu::new("skill-manage-menu")
+        .trigger(trigger)
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .min_width(180.0)
+        .item(MenuItem::new("Disable").on_select(move |s: &mut State| {
+            s.skills.manage_menu = None;
+            s.skills_review_skill(&disable_name, ReviewAction::Disable);
+        }))
+        .item(MenuItem::new("Delete").danger(true).on_select(move |s: &mut State| {
+            s.skills.manage_menu = None;
+            s.skills_review_skill(&delete_name, ReviewAction::Delete);
+        }))
+        .on_close(|s: &mut State| s.skills.manage_menu = None)
+        .build(k, layer)
 }
 
-pub(super) fn package_buttons(source_id: &str, k: &Kit) -> [El; 2] {
-    [ReviewAction::Disable, ReviewAction::Delete].map(|action| {
-        let id = source_id.to_string();
-        Button::new(format!("{} Package", action_word(action)))
-            .variant(ButtonVariant::Outline)
-            .control_size(ControlSize::Small)
-            .on_press(move |s: &mut State| s.skills_review_package(&id, action))
-            .build(k)
-            .key(format!("skills-{}-package", action_word(action).to_lowercase()))
-    })
+pub(super) fn package_manage_button(s: &State, source_id: &str, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
+    let target = ManageTarget::Package(source_id.to_string());
+    let trigger = more_button(format!("skills-package-more-{source_id}"), "Package actions".into(), target.clone(), p, k);
+    if s.skills.manage_menu.as_ref() != Some(&target) {
+        return trigger;
+    }
+    let (disable_id, delete_id) = (source_id.to_string(), source_id.to_string());
+    Menu::new("skills-package-menu")
+        .trigger(trigger)
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .min_width(200.0)
+        .item(MenuItem::new("Disable Package").on_select(move |s: &mut State| {
+            s.skills.manage_menu = None;
+            s.skills_review_package(&disable_id, ReviewAction::Disable);
+        }))
+        .item(MenuItem::new("Delete Package").danger(true).on_select(move |s: &mut State| {
+            s.skills.manage_menu = None;
+            s.skills_review_package(&delete_id, ReviewAction::Delete);
+        }))
+        .on_close(|s: &mut State| s.skills.manage_menu = None)
+        .build(k, layer)
 }
 
 fn action_word(action: ReviewAction) -> &'static str {
@@ -119,6 +143,24 @@ fn action_word(action: ReviewAction) -> &'static str {
         ReviewAction::Disable => "Disable",
         ReviewAction::Delete => "Delete",
     }
+}
+
+fn more_button(key: String, label: String, target: ManageTarget, p: &Palette, k: &Kit) -> El {
+    el().key(key)
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .focus_ring(2.0, 0.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(p.hover)
+        .press_scale(0.92)
+        .on_press(move |s: &mut State| {
+            s.skills.manage_menu = if s.skills.manage_menu.as_ref() == Some(&target) { None } else { Some(target.clone()) };
+        })
+        .child(row().gap(2.0).center_y().children((0..3).map(|_| crate::feed::action_dot(p))).a11y_hidden())
 }
 
 pub(super) fn curator_button(k: &Kit) -> El {

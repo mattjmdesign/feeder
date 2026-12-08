@@ -22,6 +22,11 @@ fn skills_detail_demo(s: &mut State, file: Option<&str>) {
     s.skills.select_scene_skill(&["emil-design-eng", "rust-best-practices"], file);
 }
 
+fn skills_menu_demo(s: &mut State) {
+    skills_detail_demo(s, None);
+    s.skills.manage_menu = Some(crate::skills::ManageTarget::Skill("emil-design-eng".into()));
+}
+
 fn skills_review_demo(s: &mut State) {
     s.skills.set_scene_review(crate::skills::SceneReview::Skill(crate::skills::ReviewAction::Delete));
     skills_detail_demo(s, None);
@@ -161,6 +166,7 @@ pub fn scenes() -> &'static [Scene] {
         ("skills-design", skills_design_demo),
         ("skills-activity", skills_activity_demo),
         ("skills-detail", |s| skills_detail_demo(s, None)),
+        ("skills-menu", skills_menu_demo),
         ("skills-review", skills_review_demo),
         ("skills-package-review", skills_package_review_demo),
         ("skills-disabled", skills_disabled_demo),

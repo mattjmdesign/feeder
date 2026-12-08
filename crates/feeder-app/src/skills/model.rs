@@ -177,6 +177,12 @@ struct SkillLoadDone {
     result: Result<SkillDetail, String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ManageTarget {
+    Skill(String),
+    Package(String),
+}
+
 pub struct Skills {
     pub list: Vec<Skill>,
     pub main_w: f32,
@@ -202,6 +208,7 @@ pub struct Skills {
     pub activity_hidden: Vec<String>,
     pub show_other_clients: bool,
     pub scene_activity: bool,
+    pub manage_menu: Option<ManageTarget>,
     pub installs: BTreeMap<String, Vec<SkillInstall>>,
     pub disabled: Vec<DisabledSkill>,
     pub blocks: Vec<SkillBlock>,
@@ -249,6 +256,7 @@ impl Default for Skills {
             activity_hidden: Vec::new(),
             show_other_clients: false,
             scene_activity: false,
+            manage_menu: None,
             installs: BTreeMap::new(),
             disabled: Vec::new(),
             blocks: Vec::new(),

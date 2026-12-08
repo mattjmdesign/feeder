@@ -11,6 +11,7 @@ What changed in each version of Feeder, newest first. Each section is copied fro
 - **Skills can be on request only.** A skill with `disable-model-invocation: true` stays out of ordinary searches and listings, so agents only load it when you name it.
 - **Copy Context is a real handoff.** It now includes the project brief and folder, absolute dates, and each update's branch, commit and diff.
 - **Backups you can verify.** `feeder backup <folder>` writes a consistent database copy, media, skills and preferences with a checksum manifest. `feeder backup --verify` checks it, and `feeder restore` refuses to overwrite a non-empty folder.
+- **Destructive skill actions move out of the way.** Disable and Delete now sit behind a More menu on a skill or package, so the page leads with Copy, Show in Finder and sharing.
 - **Safer skill imports.** The MCP install action refuses the filesystem root, and the tool list is lighter so agents spend less context before they start.
 
 ## 0.5.23
