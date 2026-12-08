@@ -335,6 +335,9 @@ impl Store {
         }
         ensure_column(&conn, "tasks", "url", "TEXT")?;
         ensure_column(&conn, "calendar_events", "url", "TEXT")?;
+        for (column, definition) in [("meeting_url", "TEXT"), ("color", "TEXT"), ("removed_at", "INTEGER")] {
+            ensure_column(&conn, "calendar_events", column, definition)?;
+        }
         let _ = conn.execute_batch(
             "CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
              CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
@@ -1529,7 +1532,10 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
             source TEXT,
             external_id TEXT,
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            meeting_url TEXT,
+            color TEXT,
+            removed_at INTEGER
         );
         CREATE INDEX IF NOT EXISTS calendar_by_start ON calendar_events(starts_at, id);
         CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",

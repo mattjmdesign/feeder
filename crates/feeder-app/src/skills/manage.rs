@@ -1,6 +1,6 @@
 use feeder_core::ago;
 use feeder_core::skills::{BlockKind, DisabledSkill, InstallKind, Moved, SkillBlock, SkillInstall, agents_reached, and_list};
-use rune::{El, Icon, col, row, text};
+use rune::{Cursor, El, Icon, col, el, row, text};
 use rune_kit::{Badge, BadgeVariant, Button, ButtonVariant, Checkbox, ControlSize, Kit};
 
 use super::{INDEX_MAX_W, ReviewAction, SkillReview, SkillShelf};
@@ -222,31 +222,31 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
     let review = sk.review.as_ref().filter(|_| sk.reviewing_skill(name));
     let shared = sk.skill(name).is_some_and(feeder_core::skills::Skill::is_shared);
     let reach = if shared { FEEDER_REACH } else { "Installed only" };
-    let mut list = card(p, review.is_some()).child(install_row(
-        "Feeder",
-        reach.to_string(),
-        None,
-        review.map(|review| match review.action {
-            ReviewAction::Disable => "Feeder stops serving it and keeps a saved copy.",
-            ReviewAction::Delete => "Removed from Feeder.",
-        }),
-        p,
-    ));
-    for install in installs {
-        list = list.child(divider(p)).child(install_row(
-            install.tool,
-            home_relative(&install.path),
-            install_note(install),
-            review.map(|review| match review.action {
-                ReviewAction::Disable => install.effect(installs),
-                ReviewAction::Delete => install.delete_effect(installs),
-            }),
-            p,
-        ));
-    }
-    let mut section = col().key("skill-installed").w_full().mt(28.0).gap(12.0);
+    let mut section = col().key("skill-installed").w_full().mt(if review.is_some() { 28.0 } else { 16.0 }).gap(12.0);
     match review {
         Some(review) => {
+            let mut list = card(p, true).child(install_row(
+                "Feeder",
+                reach.to_string(),
+                None,
+                Some(match review.action {
+                    ReviewAction::Disable => "Feeder stops serving it and keeps a saved copy.",
+                    ReviewAction::Delete => "Removed from Feeder.",
+                }),
+                p,
+            ));
+            for install in installs {
+                list = list.child(divider(p)).child(install_row(
+                    install.tool,
+                    home_relative(&install.path),
+                    install_note(install),
+                    Some(match review.action {
+                        ReviewAction::Disable => install.effect(installs),
+                        ReviewAction::Delete => install.delete_effect(installs),
+                    }),
+                    p,
+                ));
+            }
             let tools = agents_reached(installs);
             let verb = action_word(review.action);
             section = section
@@ -267,25 +267,40 @@ pub(super) fn installed_section(s: &State, name: &str, p: &Palette, k: &Kit) -> 
                 })
                 .build(k)
                 .key("skills-toggle-sharing");
-            section = section
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .gap(8.0)
-                        .child(text("Installed in").font(style::SECTION_TITLE).color(p.text))
-                        .child(rune::spacer())
-                        .child(share),
-                )
-                .child(list);
-            if installs.is_empty() && shared {
-                section = section.child(
-                    text("No agent folder has its own copy, so agents only get it through Feeder.")
-                        .font(style::META)
-                        .color(p.text_3)
-                        .wrap(),
+            let mut tools = row().key("skill-installed-tools").gap(4.0).center_y().role("list").label("Installed in");
+            let mut seen: Vec<&str> = Vec::new();
+            for install in installs {
+                if seen.contains(&install.tool) {
+                    continue;
+                }
+                seen.push(install.tool);
+                let path = install.path.clone();
+                let where_ = format!("{} · {}", install.tool, home_relative(&install.path));
+                tools = tools.child(
+                    el().key(format!("skill-installed-{}", install.tool))
+                        .role("button")
+                        .size(28.0, 28.0)
+                        .radius(7.0)
+                        .center()
+                        .hover(p.hover)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |_: &mut State| crate::widgets::reveal_path(&path))
+                        .child(crate::agents::mark(install.tool, p, 16.0, s.agent_icon(install.tool)))
+                        .label(where_.clone())
+                        .help(where_),
                 );
             }
+            let lead = if installs.is_empty() { "Only through Feeder" } else { "Installed in" };
+            section = section.child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(8.0)
+                    .child(text(lead).font(style::META).color(p.text_3))
+                    .child(tools)
+                    .child(rune::spacer())
+                    .child(share),
+            );
         }
     }
     section
@@ -410,7 +425,7 @@ fn card(p: &Palette, reviewing: bool) -> El {
 }
 
 fn divider(p: &Palette) -> El {
-    rune::el().w_full().h(1.0).fill(p.hairline)
+    el().w_full().h(1.0).fill(p.hairline)
 }
 
 fn install_row(tool: &str, detail: String, note: Option<String>, effect: Option<&str>, p: &Palette) -> El {

@@ -420,6 +420,7 @@ impl State {
         self.notebook.action_menu_open = false;
         self.skills.close_file_browser();
         self.curator.close_picker();
+        self.planner.event_menu = None;
     }
 
     pub fn has_active_pulse(&self) -> bool {
@@ -1507,7 +1508,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Skills {
         skills::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && planner::is_planner(s.nav.tab) {
-        planner::view(s, &p, &k, inset, reduced_motion)
+        planner::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if show_onboarding {
         let header = chrome::bar(s, &p, &k, inset, el(), Some(widgets::tabs(s, &k)));
         let page = home::onboarding_or_empty(s, &p, &k);

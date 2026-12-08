@@ -1,16 +1,20 @@
-use feeder_core::{CalendarEvent, NewCalendarEvent, NewTask, Store, Task, TaskStatus, parse_timestamp};
+use feeder_core::{
+    CalendarEvent, EventOutcome, NewCalendarEvent, NewTask, ReplaceWindow, Store, Task, TaskStatus, agent_display_name, parse_timestamp,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 use super::protocol::{ann_local_idempotent, ann_read_only, decode_args, non_empty};
 use super::{Server, ToolOutput};
 
-const MAX_BATCH: usize = 20;
+const MAX_BATCH: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TaskInput {
     title: String,
+    #[serde(alias = "description")]
     notes: Option<String>,
     status: Option<String>,
     priority: Option<String>,
@@ -32,8 +36,11 @@ struct AddTasksArgs {
 #[serde(deny_unknown_fields)]
 struct EventInput {
     title: String,
+    #[serde(alias = "description")]
     notes: Option<String>,
     location: Option<String>,
+    meeting_url: Option<String>,
+    color: Option<String>,
     starts_at: Value,
     ends_at: Value,
     all_day: Option<bool>,
@@ -49,6 +56,14 @@ struct EventInput {
 struct AddEventsArgs {
     source: Option<String>,
     events: Vec<EventInput>,
+    replace_window: Option<WindowInput>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowInput {
+    from: Value,
+    to: Value,
 }
 
 #[derive(Deserialize)]
@@ -76,14 +91,17 @@ impl Server {
         let parsed: AddTasksArgs = decode_args("add_tasks", args)?;
         check_batch("tasks", parsed.tasks.len())?;
         let store = self.open_store()?;
-        let source = parsed.source.as_deref();
+        let fallback = self.client.as_deref().map(agent_display_name);
+        let source = parsed.source.as_deref().filter(|name| !name.trim().is_empty()).or(fallback.as_deref());
         let mut drafts = Vec::new();
+        let mut unmatched = UnmatchedProjects::default();
         for input in parsed.tasks {
             let status = match input.status.as_deref() {
                 Some(value) => Some(TaskStatus::parse(value).map_err(|e| e.to_string())?),
                 None => None,
             };
             let project_id = self.project_id(&store, input.project.as_deref(), input.project_path.as_deref(), false)?;
+            unmatched.note(input.project.as_deref().or(input.project_path.as_deref()), project_id);
             drafts.push(NewTask {
                 title: input.title,
                 notes: input.notes,
@@ -111,21 +129,24 @@ impl Server {
         let text = if tasks.is_empty() {
             "No tasks supplied.".to_string()
         } else {
-            format!("Added {} {}. Updated {}.", created.len(), plural(created.len(), "task"), updated.len())
+            format!("Added {} {}. Updated {}.{}", created.len(), plural(created.len(), "task"), updated.len(), unmatched.hint())
         };
-        Ok(ToolOutput::text(text, json!({ "created": created, "updated": updated, "tasks": tasks })))
+        Ok(ToolOutput::text(text, json!({ "created": created, "updated": updated, "tasks": tasks, "unmatched_projects": unmatched.names })))
     }
 
     fn add_calendar_events(&self, args: &Value) -> Result<ToolOutput, String> {
         let parsed: AddEventsArgs = decode_args("add_calendar_events", args)?;
         check_batch("calendar events", parsed.events.len())?;
         let store = self.open_store()?;
-        let source = parsed.source.as_deref();
+        let fallback = self.client.as_deref().map(agent_display_name);
+        let source = parsed.source.as_deref().filter(|name| !name.trim().is_empty()).or(fallback.as_deref());
         let mut drafts = Vec::new();
+        let mut unmatched = UnmatchedProjects::default();
         for input in parsed.events {
             let starts_at = required_timestamp(&input.starts_at, "starts_at")?;
             let ends_at = required_timestamp(&input.ends_at, "ends_at")?;
             let project_id = self.project_id(&store, input.project.as_deref(), input.project_path.as_deref(), false)?;
+            unmatched.note(input.project.as_deref().or(input.project_path.as_deref()), project_id);
             drafts.push(NewCalendarEvent {
                 title: input.title,
                 notes: input.notes,
@@ -138,26 +159,60 @@ impl Server {
                 url: input.url,
                 source: source.map(str::to_string),
                 external_id: non_empty(input.external_id),
+                meeting_url: input.meeting_url,
+                color: input.color,
             });
         }
-        let results = store.add_calendar_events(drafts).map_err(|e| e.to_string())?;
+        let (results, pruned) = match parsed.replace_window {
+            Some(window) => {
+                let source = source.ok_or("replace_window needs a source")?;
+                let window = ReplaceWindow {
+                    from: required_timestamp(&window.from, "replace_window.from")?,
+                    to: required_timestamp(&window.to, "replace_window.to")?,
+                };
+                let replaced = store.replace_calendar_window(source, window, drafts).map_err(|e| e.to_string())?;
+                (replaced.events, replaced.pruned)
+            }
+            None => (store.add_calendar_events(drafts).map_err(|e| e.to_string())?, 0),
+        };
         let mut created = Vec::new();
         let mut updated = Vec::new();
+        let mut kept_removed = Vec::new();
         let mut events = Vec::new();
-        for (event, is_new) in results {
-            if is_new {
-                created.push(event.id);
-            } else {
-                updated.push(event.id);
+        for (event, outcome) in results {
+            match outcome {
+                EventOutcome::Created => created.push(event.id),
+                EventOutcome::Updated => updated.push(event.id),
+                EventOutcome::KeptRemoved => {
+                    kept_removed.push(event.id);
+                    continue;
+                }
             }
             events.push(event_json(&event));
         }
-        let text = if events.is_empty() {
+        let mut text = if created.len() + updated.len() + kept_removed.len() == 0 {
             "No calendar events supplied.".to_string()
         } else {
             format!("Added {} {}. Updated {}.", created.len(), plural(created.len(), "event"), updated.len())
         };
-        Ok(ToolOutput::text(text, json!({ "created": created, "updated": updated, "events": events })))
+        if !kept_removed.is_empty() {
+            let _ = write!(text, " Kept {} hidden that the user removed in Feeder.", kept_removed.len());
+        }
+        if pruned > 0 {
+            let _ = write!(text, " Removed {pruned} no longer on the calendar.");
+        }
+        text.push_str(&unmatched.hint());
+        Ok(ToolOutput::text(
+            text,
+            json!({
+                "created": created,
+                "updated": updated,
+                "kept_removed": kept_removed,
+                "pruned": pruned,
+                "events": events,
+                "unmatched_projects": unmatched.names
+            }),
+        ))
     }
 
     fn get_workspace(&self, args: &Value) -> Result<ToolOutput, String> {
@@ -175,6 +230,13 @@ impl Server {
         let events = store.calendar_events_filtered(from, to, project_id, limit).map_err(|e| e.to_string())?;
         let tasks_json: Vec<_> = tasks.iter().map(task_json).collect();
         let events_json: Vec<_> = events.iter().map(event_json).collect();
+        let projects_json: Vec<_> = store
+            .projects()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|summary| !summary.project.archived)
+            .map(|summary| json!({ "id": summary.project.id, "name": summary.project.name }))
+            .collect();
         let mut lines = Vec::new();
         if !tasks.is_empty() {
             lines.push(format!(
@@ -193,7 +255,7 @@ impl Server {
         if lines.is_empty() {
             lines.push("Tasks and calendar are empty.".to_string());
         }
-        Ok(ToolOutput::text(lines.join("\n"), json!({ "tasks": tasks_json, "events": events_json })))
+        Ok(ToolOutput::text(lines.join("\n"), json!({ "tasks": tasks_json, "events": events_json, "projects": projects_json })))
     }
 
     fn project_id(&self, store: &Store, name: Option<&str>, path: Option<&str>, strict: bool) -> Result<Option<i64>, String> {
@@ -205,6 +267,29 @@ impl Server {
             None if strict => Err(format!("no project matches `{}`", name.or(path).unwrap_or("workspace"))),
             None => Ok(None),
         }
+    }
+}
+
+#[derive(Default)]
+struct UnmatchedProjects {
+    names: Vec<String>,
+}
+
+impl UnmatchedProjects {
+    fn note(&mut self, requested: Option<&str>, resolved: Option<i64>) {
+        let Some(name) = requested.map(str::trim).filter(|name| !name.is_empty()) else {
+            return;
+        };
+        if resolved.is_none() && !self.names.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+            self.names.push(name.to_string());
+        }
+    }
+
+    fn hint(&self) -> String {
+        if self.names.is_empty() {
+            return String::new();
+        }
+        format!(" No Feeder project matched {}; they landed unlinked. get_workspace lists project names.", self.names.join(", "))
     }
 }
 
@@ -267,6 +352,8 @@ fn event_json(event: &CalendarEvent) -> Value {
         "project_id": event.project_id,
         "task_id": event.task_id,
         "url": event.url,
+        "meeting_url": event.meeting_url,
+        "color": event.color,
         "source": event.source,
         "external_id": event.external_id,
     })
@@ -283,7 +370,7 @@ pub(super) fn has_tool(name: &str) -> bool {
 fn add_tasks_schema() -> Value {
     json!({
         "name": "add_tasks",
-        "description": "Relay tasks into Feeder. Repeat source and external_id to update a task's title, status and dates. Times are ISO 8601 or epoch milliseconds.",
+        "description": "Relay the user's tasks into Feeder when they ask to sync or update Feeder. Call it directly; do not ask for field details. Source defaults to this client; repeat source and external_id (the issue key or id) to update instead of duplicating. Times are ISO 8601 or epoch milliseconds.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -297,7 +384,7 @@ fn add_tasks_schema() -> Value {
                         "additionalProperties": false,
                         "properties": {
                             "title": { "type": "string" },
-                            "notes": { "type": "string" },
+                            "notes": { "type": "string", "description": "Description" },
                             "status": { "type": "string", "enum": ["todo", "doing", "done"] },
                             "priority": { "type": "string" },
                             "due_at": { "type": ["string", "integer"] },
@@ -318,7 +405,7 @@ fn add_tasks_schema() -> Value {
 fn add_events_schema() -> Value {
     json!({
         "name": "add_calendar_events",
-        "description": "Relay schedule or suggested time blocks into the Feeder calendar. Repeat source and external_id to update. Times are ISO 8601 or epoch milliseconds.",
+        "description": "Relay the user's calendar into Feeder when they ask to sync or update Feeder. Call it directly; do not ask for field details. Source defaults to this client; repeat source and external_id (the calendar provider's event id) to update instead of duplicating. Times are ISO 8601 or epoch milliseconds.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -332,18 +419,26 @@ fn add_events_schema() -> Value {
                         "additionalProperties": false,
                         "properties": {
                             "title": { "type": "string" },
-                            "notes": { "type": "string" },
+                            "notes": { "type": "string", "description": "Agenda" },
                             "location": { "type": "string" },
+                            "meeting_url": { "type": "string", "description": "Video call link" },
+                            "color": { "type": "string", "description": "#rrggbb" },
                             "starts_at": { "type": ["string", "integer"] },
                             "ends_at": { "type": ["string", "integer"] },
                             "all_day": { "type": "boolean" },
                             "url": { "type": "string" },
-                            "project": { "type": "string" },
+                            "project": { "type": "string", "description": "Feeder project name" },
                             "task_id": { "type": "integer" },
                             "external_id": { "type": "string" }
                         },
                         "required": ["title", "starts_at", "ends_at"]
                     }
+                },
+                "replace_window": {
+                    "type": "object",
+                    "description": "Range fully sent; drops missing events. Max 92 days",
+                                        "properties": { "from": { "type": ["string", "integer"] }, "to": { "type": ["string", "integer"] } },
+                    "required": ["from", "to"]
                 }
             },
             "required": ["events"]
@@ -355,7 +450,7 @@ fn add_events_schema() -> Value {
 fn workspace_schema() -> Value {
     json!({
         "name": "get_workspace",
-        "description": "Read the Feeder task list and calendar for a status, project or ISO 8601 date range.",
+        "description": "Read back relayed tasks and calendar events; call after a relay to confirm. Filter by status, project or ISO 8601 date range.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -417,6 +512,32 @@ mod tests {
     }
 
     #[test]
+    fn relay_source_defaults_to_the_client_name() {
+        let dir = TempDir::new("relay-source");
+        let mut server = server(&dir);
+        server
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "protocolVersion": "2025-11-25", "clientInfo": { "name": "claude-code" } }
+            }))
+            .unwrap();
+        let first = server.relay_call("add_tasks", &json!({ "tasks": [{ "title": "Ship the deck", "external_id": "asana-77" }] })).unwrap();
+        assert_eq!(first.data["created"].as_array().unwrap().len(), 1);
+        assert_eq!(first.data["tasks"][0]["source"], "Claude Code");
+        let again =
+            server.relay_call("add_tasks", &json!({ "tasks": [{ "title": "Ship the final deck", "external_id": "asana-77" }] })).unwrap();
+        assert_eq!(again.data["updated"].as_array().unwrap().len(), 1);
+        assert_eq!(again.data["tasks"][0]["source"], "Claude Code");
+        let blank = server
+            .relay_call("add_tasks", &json!({ "source": "  ", "tasks": [{ "title": "Ship it", "external_id": "asana-77" }] }))
+            .unwrap();
+        assert_eq!(blank.data["updated"].as_array().unwrap().len(), 1);
+        assert_eq!(blank.data["tasks"][0]["source"], "Claude Code");
+    }
+
+    #[test]
     fn relay_task_with_unknown_project_still_lands() {
         let dir = TempDir::new("relay-project");
         let server = server(&dir);
@@ -455,6 +576,102 @@ mod tests {
         assert_eq!(window.data["events"].as_array().unwrap().len(), 1);
         let outside = server.relay_call("get_workspace", &json!({ "from": "2026-12-09T00:00:00Z", "to": "2026-12-10T00:00:00Z" })).unwrap();
         assert!(outside.data["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_full_week_relays_in_one_call_with_meeting_details() {
+        let dir = TempDir::new("relay-week");
+        let server = server(&dir);
+        let events: Vec<_> = (0..41)
+            .map(|i| {
+                json!({
+                    "title": format!("Block {i}"),
+                    "description": "Agenda in the doc",
+                    "starts_at": format!("2026-12-08T{:02}:00:00-05:00", 8 + i % 10),
+                    "ends_at": format!("2026-12-08T{:02}:30:00-05:00", 8 + i % 10),
+                    "meeting_url": "https://meet.google.com/abc-defg-hij",
+                    "color": "#7986CB",
+                    "external_id": format!("gcal-{i}")
+                })
+            })
+            .collect();
+        let added = server.relay_call("add_calendar_events", &json!({ "source": "Work Claude", "events": events })).unwrap();
+        assert_eq!(added.data["created"].as_array().unwrap().len(), 41);
+        let first = &added.data["events"][0];
+        assert_eq!(first["notes"], "Agenda in the doc");
+        assert_eq!(first["meeting_url"], "https://meet.google.com/abc-defg-hij");
+        assert_eq!(first["color"], "#7986cb");
+
+        let too_many: Vec<_> = (0..=MAX_BATCH).map(|i| json!({ "title": format!("x{i}"), "starts_at": 1_000, "ends_at": 2_000 })).collect();
+        assert!(server.relay_call("add_calendar_events", &json!({ "events": too_many })).is_err());
+    }
+
+    #[test]
+    fn removed_events_stay_hidden_and_a_window_replace_drops_cancelled_meetings() {
+        let dir = TempDir::new("relay-replace");
+        let server = server(&dir);
+        let meeting = |id: &str, hour: u32| {
+            json!({
+                "title": format!("Meeting {id}"),
+                "starts_at": format!("2026-12-08T{hour:02}:00:00Z"),
+                "ends_at": format!("2026-12-08T{hour:02}:30:00Z"),
+                "external_id": id
+            })
+        };
+        let window = json!({ "from": "2026-12-07", "to": "2026-12-14" });
+        let first = server
+            .relay_call(
+                "add_calendar_events",
+                &json!({ "source": "Work Claude", "replace_window": window, "events": [meeting("a", 9), meeting("b", 10), meeting("c", 11)] }),
+            )
+            .unwrap();
+        assert_eq!(first.data["created"].as_array().unwrap().len(), 3);
+        let removed = first.data["events"][1]["id"].as_i64().unwrap();
+        server.open_store().unwrap().delete_calendar_event(removed).unwrap();
+
+        let again = server
+            .relay_call(
+                "add_calendar_events",
+                &json!({ "source": "Work Claude", "replace_window": window, "events": [meeting("a", 9), meeting("b", 10)] }),
+            )
+            .unwrap();
+        assert_eq!(again.data["kept_removed"], json!([removed]));
+        assert_eq!(again.data["pruned"], 1);
+        assert!(again.text.contains("Kept 1 hidden") && again.text.contains("Removed 1"));
+        let workspace = server.relay_call("get_workspace", &json!({ "from": "2026-12-07", "to": "2026-12-14" })).unwrap();
+        let titles: Vec<_> = workspace.data["events"].as_array().unwrap().iter().map(|e| e["title"].clone()).collect();
+        assert_eq!(titles, [json!("Meeting a")]);
+
+        let no_ids =
+            json!({ "source": "Work Claude", "replace_window": window, "events": [{ "title": "x", "starts_at": 1, "ends_at": 2 }] });
+        assert!(server.relay_call("add_calendar_events", &no_ids).is_err());
+        let wide = json!({ "source": "Work Claude", "replace_window": { "from": "2026-01-01", "to": "2026-12-31" }, "events": [] });
+        assert!(server.relay_call("add_calendar_events", &wide).is_err());
+    }
+
+    #[test]
+    fn unknown_projects_are_reported_and_workspace_lists_projects() {
+        let dir = TempDir::new("relay-projects");
+        let server = server(&dir);
+        let store = server.open_store().unwrap();
+        store.project_named("Blue Harbor", None).unwrap();
+        drop(store);
+        let added = server
+            .relay_call(
+                "add_calendar_events",
+                &json!({ "source": "Work Claude", "events": [
+                    { "title": "Spec review", "starts_at": 1_000, "ends_at": 2_000, "project": "blue harbor" },
+                    { "title": "Oaks sync", "starts_at": 1_000, "ends_at": 2_000, "project": "Oaks" },
+                    { "title": "Oaks sync 2", "starts_at": 3_000, "ends_at": 4_000, "project": "oaks" }
+                ] }),
+            )
+            .unwrap();
+        assert!(added.data["events"][0]["project_id"].is_i64());
+        assert_eq!(added.data["unmatched_projects"], json!(["Oaks"]));
+        assert!(added.text.contains("No Feeder project matched Oaks"));
+
+        let workspace = server.relay_call("get_workspace", &json!({})).unwrap();
+        assert_eq!(workspace.data["projects"][0]["name"], "Blue Harbor");
     }
 
     #[test]

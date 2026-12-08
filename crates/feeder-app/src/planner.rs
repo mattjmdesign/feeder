@@ -1,16 +1,24 @@
 use std::collections::BTreeMap;
 
 use feeder_core::{CalendarEvent, Task, TaskStatus, ago, day_key, local_day_start, local_time};
-use rune::{Align, Color, Cursor, El, Icon, ScrollSpec, Transition, col, el, icon, oklch, row, text};
+use rune::{
+    Align, Color, Cursor, El, Icon, Key, KeyEvent, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, oklch, row, text,
+    text_input,
+};
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SidebarHeader, SidebarRow, SplitView, Toolbar, scroll_bar};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Kit, MenuItem, SidebarHeader, SidebarRow, SplitView, Toolbar, context_menu, scroll_bar,
+};
 
 use crate::style::{self, Palette};
 use crate::watch::{WorkspaceData, WorkspaceOp};
 use crate::{State, Tab};
 
-const HOUR_H: f32 = 44.0;
-const GUTTER_W: f32 = 52.0;
+const HOUR_H: f32 = 48.0;
+const GUTTER_W: f32 = 56.0;
+const SHORT_EVENT_H: f32 = 38.0;
+const ROOMY_CHROME_W: f32 = 356.0;
+const ROOMY_COLUMN_W: f32 = 200.0;
 const WIDE_WEEK_W: f32 = 900.0;
 const NARROW_DAYS: usize = 3;
 const COMPACT_TITLE_W: f32 = 780.0;
@@ -55,9 +63,17 @@ pub struct Planner {
     pub source: Option<String>,
     pub show_done: bool,
     pub week_offset: i64,
+    pub composer: Option<TaskStatus>,
+    pub draft: TextEdit,
+    pub event_menu: Option<(i64, i64, PointerPress)>,
 }
 
 impl Planner {
+    pub fn start_composer(&mut self, status: TaskStatus) {
+        self.composer = Some(status);
+        self.source = None;
+    }
+
     pub fn set_data(&mut self, data: WorkspaceData) {
         self.data = data;
         self.loaded = true;
@@ -122,7 +138,38 @@ impl State {
     }
 
     pub fn planner_escape(&mut self) -> bool {
+        if self.planner.composer.take().is_some() {
+            self.planner.draft = TextEdit::new("");
+            return true;
+        }
+        if self.planner.event_menu.take().is_some() {
+            return true;
+        }
         self.planner.source.take().is_some()
+    }
+
+    pub fn planner_compose(&mut self, status: TaskStatus, tx: &mut Tx) {
+        self.nav.tab = Tab::Tasks;
+        self.planner.start_composer(status);
+        tx.focus_when_shown("planner-task-draft", false);
+    }
+
+    pub fn planner_submit_task(&mut self, tx: &mut Tx) {
+        let title = self.planner.draft.text.trim().to_string();
+        let Some(status) = self.planner.composer else { return };
+        if title.is_empty() {
+            return;
+        }
+        if let Some(w) = &self.watcher {
+            w.workspace(WorkspaceOp::AddTask(title, status));
+        }
+        self.planner.draft = TextEdit::new("");
+        tx.focus_when_shown("planner-task-draft", false);
+    }
+
+    pub fn planner_toggle_weekends(&mut self) {
+        self.settings.show_weekends = !self.settings.show_weekends;
+        self.save_settings();
     }
 }
 
@@ -221,19 +268,26 @@ fn priority_label(priority: &str) -> Option<&'static str> {
     }
 }
 
-pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool) -> El {
+pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
     let body = match s.nav.tab {
-        Tab::Calendar => calendar_view(s, p, k),
+        Tab::Calendar => calendar_view(s, p, k, layer),
         _ => tasks_view(s, p, k),
     };
-    let scroll_key = format!("planner-scroll-{:?}", s.nav.tab);
-    let max_w = f32::MAX;
-    let pad = if s.nav.tab == Tab::Calendar { 20.0 } else { 0.0 };
-    let inner = col().w_full().items_center().px(pad).pt(24.0).pb(80.0).child(col().w_full().max_w(max_w).child(body));
-    let viewport = col().w_full().grow(1.0).min_h(0.0).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(16.0);
-    let scroll_area =
-        scroll_bar(k, "planner-scroll-area", &scroll_key, viewport).w_full().grow(1.0).min_h(0.0).transition(Transition::none());
-    let main_area = col().key("planner-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(scroll_area);
+    let content = if s.nav.tab == Tab::Calendar {
+        col().w_full().grow(1.0).min_h(0.0).px(style::PAGE_PAD).pt(24.0).pb(style::PAGE_PAD).child(body)
+    } else {
+        let scroll_key = format!("planner-scroll-{:?}", s.nav.tab);
+        let viewport = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(col().w_full().pt(24.0).pb(80.0).child(body))
+            .scroll(ScrollSpec { stick_bottom: false })
+            .scroll_edge_fade(16.0);
+        scroll_bar(k, "planner-scroll-area", &scroll_key, viewport).w_full().grow(1.0).min_h(0.0)
+    };
+    let main_area =
+        col().key("planner-main-area").w_full().grow(1.0).min_h(0.0).instant_changes().child(content.transition(Transition::none()));
 
     let mut crumb = row().key("planner-breadcrumb").center_y();
     if s.window_size[0] >= COMPACT_TITLE_W {
@@ -379,12 +433,106 @@ const KEY_W: f32 = 72.0;
 const DUE_W: f32 = 104.0;
 const LINK_W: f32 = 24.0;
 
+static PLUS_ICON: Icon = Icon {
+    name: "planner-plus",
+    view: 16.0,
+    body: r#"<path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#,
+};
+
+fn new_task_button(k: &Kit) -> El {
+    Button::new("New task")
+        .icon(&PLUS_ICON)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(|s: &mut State, tx: &mut Tx| s.planner_compose(TaskStatus::Todo, tx))
+        .build(k)
+        .key("planner-new-task")
+}
+
+fn group_add_button(status: TaskStatus, label: &str, p: &Palette, k: &Kit) -> El {
+    el().key(format!("planner-group-add-{}", status.as_str()))
+        .size(LINK_W, LINK_W)
+        .center()
+        .radius(6.0)
+        .role("button")
+        .label(format!("Add task to {label}"))
+        .focusable(true)
+        .focus_ring(2.0, 0.0, k.c.border_focus)
+        .cursor(Cursor::Pointer)
+        .hover(p.hover)
+        .press_scale(0.92)
+        .on_press_tx(move |s: &mut State, tx: &mut Tx| s.planner_compose(status, tx))
+        .child(icon(&PLUS_ICON, 13.0).color(p.text_3).a11y_hidden())
+}
+
+fn composer_row(s: &State, status: TaskStatus, show_keys: bool, p: &Palette, k: &Kit) -> El {
+    let input = text_input(&s.planner.draft, style::CONTROL)
+        .key("planner-task-draft")
+        .label("New task title")
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .color(p.text)
+        .caret(p.text, p.selection)
+        .placeholder("Task title", p.text_3)
+        .on_edit(|s: &mut State| &mut s.planner.draft)
+        .on_submit(|s: &mut State, tx: &mut Tx| s.planner_submit_task(tx))
+        .on_input_key(|s: &mut State, e: &KeyEvent, _tx: &mut Tx| {
+            if matches!(e.key, Key::Escape) {
+                s.planner_escape();
+                return true;
+            }
+            false
+        });
+    let mut r = row()
+        .key("planner-composer")
+        .w_full()
+        .h(ROW_H)
+        .px(ROW_PX)
+        .gap(10.0)
+        .center_y()
+        .fill(p.hover)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
+        .child(el().w(MARK_W));
+    if show_keys {
+        r = r.child(el().w(KEY_W).min_w(KEY_W));
+    }
+    r.child(el().w(MARK_W).h(MARK_W).center().child(status_icon(status, p, k).a11y_hidden()))
+        .child(input)
+        .child(
+            Button::new("Add")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(s.planner.draft.text.trim().is_empty())
+                .on_press_tx(|s: &mut State, tx: &mut Tx| s.planner_submit_task(tx))
+                .build(k)
+                .key("planner-composer-add"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.planner_escape();
+                })
+                .build(k)
+                .key("planner-composer-cancel"),
+        )
+}
+
 fn tasks_view(s: &State, p: &Palette, k: &Kit) -> El {
     let pl = &s.planner;
-    let title = col().w_full().px(ROW_PX).gap(4.0).child(heading("Tasks", p)).child(freshness(s, p));
+    let title = row()
+        .w_full()
+        .px(ROW_PX)
+        .gap(12.0)
+        .center_y()
+        .child(col().gap(4.0).min_w(0.0).child(heading("Tasks", p)).child(freshness(s, p)))
+        .child(rune::spacer())
+        .child(new_task_button(k));
     let page = col().key("planner-tasks").w_full().gap(20.0).child(title);
     let visible: Vec<&Task> = pl.data.tasks.iter().filter(|t| pl.source_matches(t.source.as_deref())).collect();
-    if visible.is_empty() {
+    if visible.is_empty() && pl.composer.is_none() {
         if !pl.loaded {
             return page;
         }
@@ -393,12 +541,12 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit) -> El {
                 .child(empty_state(
                     "planner-tasks-first",
                     "No tasks yet",
-                    "Tasks your agents relay from Asana, Linear or anywhere else land here.",
+                    "Add one yourself, or let your agents relay tasks from Asana, Linear or anywhere else.",
                     p,
                 ))
                 .child(setup_hint(p));
         }
-        let detail = if pl.source.is_some() { "Nothing from this source right now." } else { "New tasks from your relays show up here." };
+        let detail = if pl.source.is_some() { "Nothing from this source right now." } else { "Add a task, or wait for your next relay." };
         return page.child(empty_state("planner-tasks-empty", "No tasks", detail, p));
     }
 
@@ -409,7 +557,8 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit) -> El {
     let groups = [(TaskStatus::Doing, "In Progress"), (TaskStatus::Todo, "To Do"), (TaskStatus::Done, "Done")];
     for (status, label) in groups {
         let tasks: Vec<&&Task> = visible.iter().filter(|t| t.status == status).collect();
-        if tasks.is_empty() {
+        let composing = pl.composer == Some(status);
+        if tasks.is_empty() && !composing {
             continue;
         }
         let mut head = row()
@@ -423,10 +572,11 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit) -> El {
             .border_sides([0.0, 0.0, 1.0, 0.0], p.hairline)
             .child(el().w(MARK_W).center().child(status_icon(status, p, k)))
             .child(text(label).font(style::CONTROL).color(p.text))
-            .child(text(tasks.len().to_string()).font(style::META).color(p.text_3));
+            .child(text(tasks.len().to_string()).font(style::META).color(p.text_3))
+            .child(rune::spacer());
         if status == TaskStatus::Done {
             let toggle = if pl.show_done { "Hide" } else { "Show" };
-            head = head.child(rune::spacer()).child(
+            head = head.child(
                 Button::new(toggle)
                     .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
@@ -434,10 +584,15 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit) -> El {
                     .build(k)
                     .key("planner-tasks-done-toggle"),
             );
+        } else {
+            head = head.child(group_add_button(status, label, p, k));
         }
         list = list.child(head);
         if status != TaskStatus::Done || pl.show_done {
             let mut rows = col().key(format!("planner-tasks-{}", status.as_str())).w_full().role("list").label(label);
+            if composing {
+                rows = rows.child(composer_row(s, status, show_keys, p, k));
+            }
             for task in tasks {
                 rows = rows.child(task_row(s, task, (show_keys, wide, show_links), p, k));
             }
@@ -589,20 +744,181 @@ fn week_start(now: i64, offset_weeks: i64) -> i64 {
     monday + offset_weeks * 7
 }
 
-fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
+fn is_weekend(day: i64) -> bool {
+    matches!(local_time(local_day_start(day)).weekday, 0 | 6)
+}
+
+fn next_weekday(mut day: i64) -> i64 {
+    while is_weekend(day) {
+        day += 1;
+    }
+    day
+}
+
+fn add_weekdays(day: i64, n: i64) -> i64 {
+    let mut d = next_weekday(day);
+    let step = n.signum();
+    for _ in 0..n.unsigned_abs() {
+        d += step;
+        while is_weekend(d) {
+            d += step;
+        }
+    }
+    d
+}
+
+fn visible_days(now: i64, offset: i64, wide: bool, weekends: bool) -> Vec<i64> {
+    let today = day_key(now);
+    if wide {
+        let monday = week_start(now, offset);
+        return (0..if weekends { 7 } else { 5 }).map(|d| monday + d).collect();
+    }
+    if weekends {
+        let first = today + offset * NARROW_DAYS as i64;
+        return (0..NARROW_DAYS as i64).map(|d| first + d).collect();
+    }
+    let first = add_weekdays(today, offset * NARROW_DAYS as i64);
+    (0..NARROW_DAYS as i64).map(|d| add_weekdays(first, d)).collect()
+}
+
+const CATEGORY_HUES: [f32; 10] = [250.0, 40.0, 150.0, 330.0, 295.0, 95.0, 195.0, 15.0, 125.0, 270.0];
+const GENERIC_NAME_WORDS: [&str; 7] = ["design", "com", "website", "site", "app", "cli", "project"];
+
+#[derive(Clone, Copy)]
+struct Tint {
+    fill: Color,
+    accent: Color,
+    title: Color,
+    meta: Color,
+}
+
+fn category_tint(index: usize, p: &Palette) -> Tint {
+    hue_tint(CATEGORY_HUES[index % CATEGORY_HUES.len()], p)
+}
+
+fn hex_hue(raw: &str) -> Option<f32> {
+    let [_, a, b, _] = rune::color::hex(raw.trim())?.to_oklab();
+    (a.hypot(b) > 0.02).then(|| b.atan2(a).to_degrees().rem_euclid(360.0))
+}
+
+fn hue_tint(h: f32, p: &Palette) -> Tint {
+    if p.dark {
+        Tint { fill: oklch(0.27, 0.04, h), accent: oklch(0.72, 0.13, h), title: oklch(0.93, 0.03, h), meta: oklch(0.78, 0.04, h) }
+    } else {
+        Tint { fill: oklch(0.955, 0.03, h), accent: oklch(0.64, 0.14, h), title: oklch(0.30, 0.06, h), meta: oklch(0.45, 0.06, h) }
+    }
+}
+
+fn title_words(s: &str) -> Vec<String> {
+    s.replace(['\'', '\u{2019}'], "")
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn project_match_key(name: &str) -> String {
+    let mut words = title_words(name);
+    while words.len() > 1 && words.last().is_some_and(|w| GENERIC_NAME_WORDS.contains(&w.as_str())) {
+        words.pop();
+    }
+    words.concat()
+}
+
+fn event_category(e: &CalendarEvent, projects: &[(i64, String)]) -> (String, String) {
+    if let Some((id, name)) = e.project_id.and_then(|pid| projects.iter().find(|(id, _)| *id == pid)) {
+        return (format!("p:{id:010}"), name.clone());
+    }
+    let compact = title_words(&e.title).concat();
+    let matched = projects
+        .iter()
+        .filter_map(|(id, name)| {
+            let key = project_match_key(name);
+            if key.chars().count() < 4 {
+                return None;
+            }
+            compact.find(&key).map(|pos| (pos, std::cmp::Reverse(key.len()), *id, name))
+        })
+        .min();
+    if let Some((_, _, id, name)) = matched {
+        return (format!("p:{id:010}"), name.clone());
+    }
+    let title = e.title.trim();
+    let lead = title.strip_prefix('[').map_or(title, |rest| rest.split(']').next().unwrap_or(rest));
+    let word =
+        lead.split(|c: char| c.is_whitespace() || matches!(c, ':' | '-' | '\u{2013}' | '(' | '|' | ',' | '/')).find(|w| !w.is_empty());
+    match word.map(|w| (title_words(w).concat(), w)) {
+        Some((key, w)) if !key.is_empty() => (format!("t:{key}"), w.to_string()),
+        _ => ("t:~other".to_string(), "Other".to_string()),
+    }
+}
+
+struct Categories {
+    by_event: BTreeMap<i64, String>,
+    index: BTreeMap<String, (usize, String)>,
+    hues: BTreeMap<String, f32>,
+}
+
+impl Categories {
+    fn new(events: &[CalendarEvent], projects: &[(i64, String)]) -> Categories {
+        let mut by_event = BTreeMap::new();
+        let mut labels: BTreeMap<String, String> = BTreeMap::new();
+        let mut hues = BTreeMap::new();
+        for e in events {
+            let (key, label) = event_category(e, projects);
+            labels.entry(key.clone()).or_insert(label);
+            if let Some(hue) = e.color.as_deref().and_then(hex_hue) {
+                hues.entry(key.clone()).or_insert(hue);
+            }
+            by_event.insert(e.id, key);
+        }
+        let index = labels.into_iter().enumerate().map(|(i, (key, label))| (key, (i, label))).collect();
+        Categories { by_event, index, hues }
+    }
+
+    fn key(&self, e: &CalendarEvent) -> &str {
+        self.by_event.get(&e.id).map_or("", String::as_str)
+    }
+
+    fn tint_for(&self, key: &str, p: &Palette) -> Tint {
+        match self.hues.get(key) {
+            Some(hue) => hue_tint(*hue, p),
+            None => category_tint(self.index.get(key).map_or(0, |(i, _)| *i), p),
+        }
+    }
+
+    fn tint(&self, e: &CalendarEvent, p: &Palette) -> Tint {
+        self.tint_for(self.key(e), p)
+    }
+}
+
+fn calendar_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let pl = &s.planner;
     let wide = s.window_size[0] >= WIDE_WEEK_W;
     let today = day_key(s.now);
-    let first_day = if wide { week_start(s.now, pl.week_offset) } else { today + pl.week_offset * NARROW_DAYS as i64 };
-    let days: Vec<i64> = (0..if wide { 7 } else { NARROW_DAYS } as i64).map(|d| first_day + d).collect();
-    let first_ms = local_day_start(days[0]);
-    let first_t = local_time(first_ms);
+    let days = visible_days(s.now, pl.week_offset, wide, s.settings.show_weekends);
+    let first_t = local_time(local_day_start(days[0]));
+    let last_t = local_time(local_day_start(days[days.len() - 1]));
     let month = MONTHS[usize::from(first_t.month.saturating_sub(1)).min(11)];
+    let title = if first_t.month == last_t.month {
+        format!("{month} {}", first_t.year)
+    } else {
+        let end = MONTHS[usize::from(last_t.month.saturating_sub(1)).min(11)];
+        format!("{} – {} {}", &month[..3], &end[..3], last_t.year)
+    };
 
     let step_label = if wide { "week" } else { "days" };
+    let weekends = rune_kit::Switch::new(s.settings.show_weekends)
+        .label("Weekends")
+        .on_toggle(|s: &mut State| s.planner_toggle_weekends())
+        .build(k)
+        .key("planner-cal-weekends");
     let nav = row()
         .gap(4.0)
         .center_y()
+        .child(weekends)
+        .child(el().w(8.0))
         .child(
             Button::new("‹")
                 .variant(ButtonVariant::GhostMuted)
@@ -633,24 +949,34 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .w_full()
         .gap(12.0)
         .center_y()
-        .child(col().gap(4.0).min_w(0.0).child(heading(&format!("{month} {}", first_t.year), p)).child(freshness(s, p)))
+        .child(col().gap(4.0).min_w(0.0).child(heading(&title, p)).child(freshness(s, p)))
         .child(rune::spacer())
         .child(nav);
 
+    let projects: Vec<(i64, String)> = s.projects.iter().map(|sum| (sum.project.id, sum.project.name.clone())).collect();
+    let cats = Categories::new(&pl.data.events, &projects);
     let events: Vec<&CalendarEvent> = pl.data.events.iter().filter(|e| pl.source_matches(e.source.as_deref())).collect();
-    let timed: Vec<&&CalendarEvent> = events.iter().filter(|e| !e.all_day && days.iter().any(|d| event_on_day(e, *d))).collect();
+    let in_view: Vec<&&CalendarEvent> = events.iter().filter(|e| days.iter().any(|d| event_on_day(e, *d))).collect();
+    let timed: Vec<&&CalendarEvent> = in_view.iter().copied().filter(|e| !e.all_day).collect();
     let (first_hour, last_hour) = calendar_hour_bounds(&timed, &days);
     let hours = last_hour.saturating_sub(first_hour).max(1);
     let grid_h = f32::from(hours) * HOUR_H;
+    let roomy = (s.window_size[0] - ROOMY_CHROME_W) / days.len() as f32 >= ROOMY_COLUMN_W;
 
-    let mut header = row().w_full().h(40.0).center_y().child(el().w(GUTTER_W));
+    let mut header = row().w_full().h(44.0).center_y().child(el().w(GUTTER_W));
     for day in &days {
         let t = local_time(local_day_start(*day));
         let is_today = *day == today;
         let num = if is_today {
-            el().h(20.0).px(6.0).radius(6.0).fill(p.live).center().child(text(t.day.to_string()).font(style::LABEL).color(p.card))
+            el().h(22.0)
+                .min_w(22.0)
+                .px(6.0)
+                .radius(11.0)
+                .fill(p.live)
+                .center()
+                .child(text(t.day.to_string()).font(style::LABEL).color(p.card))
         } else {
-            text(t.day.to_string()).font(style::CONTROL).color(p.text_2)
+            text(t.day.to_string()).font(style::CONTROL).color(if *day < today { p.text_3 } else { p.text })
         };
         header = header.child(
             row()
@@ -659,7 +985,7 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
                 .min_w(0.0)
                 .center()
                 .gap(6.0)
-                .child(text(WEEKDAYS[usize::from(t.weekday).min(6)]).font(style::CONTROL).color(if is_today { p.text } else { p.text_2 }))
+                .child(text(WEEKDAYS[usize::from(t.weekday).min(6)]).font(style::META).color(if is_today { p.text } else { p.text_3 }))
                 .child(num),
         );
     }
@@ -667,13 +993,14 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
     let mut all_day = row()
         .w_full()
         .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
-        .child(el().w(GUTTER_W).py(6.0).child(text("All day").font(style::META).color(p.text_3)));
+        .child(el().w(GUTTER_W).pr(8.0).py(6.0).items_end().child(text("All day").font(style::META).color(p.text_3)));
     let mut any_all_day = false;
     for day in &days {
-        let mut cell = col().grow(1.0).w(0.0).min_w(0.0).py(4.0).px(2.0).gap(2.0).border_sides([0.0, 0.0, 0.0, 1.0], p.hairline);
+        let mut cell = col().grow(1.0).w(0.0).min_w(0.0).py(4.0).px(3.0).gap(2.0).border_sides([0.0, 0.0, 0.0, 1.0], p.hairline);
         for e in events.iter().filter(|e| e.all_day && event_on_day(e, *day)) {
             any_all_day = true;
-            cell = cell.child(event_chip(e, p, None));
+            let card = el().key(format!("planner-allday-{}-{day}", e.id)).w_full().child(event_card(e, cats.tint(e, p), None, false));
+            cell = cell.child(event_menu(s, e.id, *day, card, k, layer).w_full());
         }
         all_day = all_day.child(cell.min_h(28.0));
     }
@@ -683,12 +1010,22 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
     for h in first_hour..last_hour {
         let y = f32::from(h - first_hour) * HOUR_H;
         if h > first_hour {
-            gutter = gutter.child(el().absolute(0.0, y - 8.0).child(text(hour_label(h)).font(style::META).color(p.text_3)));
+            gutter = gutter.child(
+                row()
+                    .pin(Some(0.0), Some(y - 8.0), Some(8.0), None)
+                    .h(16.0)
+                    .center_y()
+                    .child(rune::spacer())
+                    .child(text(hour_label(h)).font(style::META).color(p.text_3)),
+            );
         }
     }
     grid = grid.child(gutter);
     for day in &days {
         let mut column = el().grow(1.0).w(0.0).min_w(0.0).h(grid_h).border_sides([0.0, 0.0, 0.0, 1.0], p.hairline);
+        if *day < today {
+            column = column.fill(p.hover.alpha(0.5));
+        }
         for h in (first_hour + 1)..last_hour {
             let y = f32::from(h - first_hour) * HOUR_H;
             column = column.child(el().pin(Some(0.0), Some(y), Some(0.0), None).h(1.0).fill(p.hairline));
@@ -701,25 +1038,44 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit) -> El {
             let top = ((start_min - i64::from(first_hour) * 60).max(0) as f32 / 60.0) * HOUR_H;
             let bottom = ((end_min - i64::from(first_hour) * 60).max(0) as f32 / 60.0 * HOUR_H).min(grid_h);
             let height = (bottom - top).max(20.0);
-            column = column.child(event_block(e, *day, p, top, height, *lane, *lane_count));
+            let block = event_block(e, *day, cats.tint(e, p), (*lane, *lane_count), roomy, height);
+            let block = event_menu(s, e.id, *day, block, k, layer);
+            column = column.child(lane_row(block, top, height, *lane, *lane_count));
         }
         if *day == today {
             let now_min = f32::from(local_time(s.now).minute_of_day);
             let y = (now_min - f32::from(first_hour) * 60.0) / 60.0 * HOUR_H;
             if (0.0..=grid_h).contains(&y) {
-                column = column.child(el().key("planner-cal-now").pin(Some(0.0), Some(y - 1.0), Some(0.0), None).h(2.0).fill(p.live));
+                column = column.child(
+                    el().key("planner-cal-now")
+                        .pin(Some(0.0), Some(y - 1.0), Some(0.0), None)
+                        .h(2.0)
+                        .fill(p.live)
+                        .child(el().absolute(-4.0, -3.0).size(8.0, 8.0).radius(4.0).fill(p.live)),
+                );
             }
         }
         grid = grid.child(column);
     }
 
-    let mut frame = col().key("planner-cal").w_full().radius(12.0).border(1.0, p.hairline).fill(p.card).clip_rounded(12.0).child(header);
+    let mut frame = col()
+        .key("planner-cal")
+        .w_full()
+        .shrink()
+        .min_h(160.0)
+        .radius(12.0)
+        .border(1.0, p.hairline)
+        .fill(p.card)
+        .clip_rounded(12.0)
+        .child(header);
     if any_all_day {
         frame = frame.child(all_day);
     }
-    frame = frame.child(grid);
+    let grid_viewport = col().w_full().shrink().min_h(0.0).child(grid).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(12.0);
+    let grid_key = format!("planner-cal-scroll-{}", if wide { "week" } else { "days" });
+    frame = frame.child(scroll_bar(k, "planner-cal-scroll-area", &grid_key, grid_viewport).w_full().shrink().min_h(0.0));
 
-    let mut page = col().w_full().gap(16.0).child(top);
+    let mut page = col().w_full().grow(1.0).min_h(0.0).gap(16.0).child(top);
     if pl.loaded && pl.data.events.is_empty() {
         page = page.child(
             text("Your schedule appears here once an agent relays it. Events stay on this Mac.").font(style::META).color(p.text_3).wrap(),
@@ -788,43 +1144,79 @@ fn assign_lanes(events: &[&&CalendarEvent]) -> Vec<(usize, usize)> {
     out
 }
 
-fn event_chip(e: &CalendarEvent, p: &Palette, time: Option<String>) -> El {
-    let (bg, fg) = source_tint(e.source.as_deref().unwrap_or("agent"), p);
-    let mut c =
-        col().w_full().px(6.0).py(3.0).radius(6.0).fill(bg).child(text(e.title.clone()).font(style::LABEL).color(fg).truncate().min_w(0.0));
-    if let Some(t) = time {
-        c = c.child(text(t).font(style::META).color(fg.alpha(0.8)).truncate().min_w(0.0));
-    }
-    c
+fn compact_range(start: u16, end: u16) -> String {
+    let same_half = (start < 12 * 60) == (end < 12 * 60);
+    let short = |m: u16| {
+        let label = clock_label(m);
+        label.trim_end_matches(" am").trim_end_matches(" pm").to_string()
+    };
+    if same_half { format!("{}–{}", short(start), clock_label(end)) } else { format!("{}–{}", clock_label(start), clock_label(end)) }
 }
 
-fn event_block(e: &CalendarEvent, day: i64, p: &Palette, top: f32, height: f32, lane: usize, lanes: usize) -> El {
+fn event_card(e: &CalendarEvent, tint: Tint, time: Option<String>, inline: bool) -> El {
+    let title = text(e.title.clone()).font(style::LABEL).color(tint.title).truncate().min_w(0.0);
+    let mut body = if inline { row().w_full().gap(6.0).center_y().min_w(0.0) } else { col().w_full().gap(1.0).min_w(0.0) };
+    body = body.child(if inline { title.grow(1.0) } else { title });
+    if let Some(t) = time {
+        let meta = text(t).font(style::META).color(tint.meta).truncate();
+        body = body.child(if inline { meta.min_w(0.0).max_w(90.0) } else { meta.min_w(0.0) });
+    }
+    row()
+        .w_full()
+        .radius(5.0)
+        .fill(tint.fill)
+        .clip_rounded(5.0)
+        .child(el().w(3.0).h_full().fill(tint.accent))
+        .child(col().grow(1.0).min_w(0.0).pl(6.0).pr(5.0).py(if inline { 2.0 } else { 4.0 }).child(body))
+}
+
+fn event_block(e: &CalendarEvent, day: i64, tint: Tint, (_, lanes): (usize, usize), roomy: bool, height: f32) -> El {
     let start = local_time(e.starts_at).minute_of_day;
     let end = local_time(e.ends_at).minute_of_day;
-    let time = (height >= 36.0).then(|| format!("{} – {}", clock_label(start), clock_label(end)));
+    let short = height < SHORT_EVENT_H;
+    let time = if short { (lanes == 1 && roomy).then(|| clock_label(start)) } else { Some(compact_range(start, end)) };
     let mut label = format!("{}, {} to {}", e.title, clock_label(start), clock_label(end));
     if let Some(loc) = e.location.as_deref() {
         label = format!("{label}, {loc}");
     }
-    let frac = 1.0 / lanes as f32;
     let mut block = el()
         .key(format!("planner-event-{}-{day}", e.id))
-        .role(if e.url.is_some() { "link" } else { "group" })
+        .role(if e.url.is_some() || e.meeting_url.is_some() { "link" } else { "group" })
         .label(label)
-        .w_frac(frac)
+        .w_full()
         .h_full()
         .px(2.0)
-        .child(event_chip(e, p, time).h_full());
-    if let Some(url) = e.url.clone() {
+        .child(event_card(e, tint, time, short).h_full());
+    if let Some(url) = e.url.clone().or_else(|| e.meeting_url.clone()) {
         block = block.cursor(Cursor::Pointer).on_press_tx(move |_: &mut State, tx| {
             let _ = tx.open_url(&url);
         });
     }
-    let mut lane_row = row().pin(Some(0.0), Some(top + 1.0), Some(0.0), None).h(height - 2.0);
+    block
+}
+
+fn event_menu(s: &State, id: i64, day: i64, target: El, k: &Kit, layer: &mut Vec<El>) -> El {
+    let target = target.on_secondary_press(move |s: &mut State, ptr, _| s.planner.event_menu = Some((id, day, ptr)));
+    let point = s.planner.event_menu.and_then(|(mid, mday, ptr)| ((mid, mday) == (id, day)).then_some(ptr));
+    context_menu(format!("planner-event-ctx-{id}-{day}"), target, point)
+        .item(MenuItem::new("Remove from Feeder").on_select(move |s: &mut State| {
+            s.planner.event_menu = None;
+            s.planner.data.events.retain(|e| e.id != id);
+            if let Some(w) = &s.watcher {
+                w.workspace(WorkspaceOp::RemoveEvent(id));
+            }
+        }))
+        .on_close(|s: &mut State| s.planner.event_menu = None)
+        .build(k, layer)
+}
+
+fn lane_row(block: El, top: f32, height: f32, lane: usize, lanes: usize) -> El {
+    let frac = 1.0 / lanes as f32;
+    let mut out = row().pin(Some(0.0), Some(top + 1.0), Some(0.0), None).h(height - 2.0);
     if lane > 0 {
-        lane_row = lane_row.child(el().w_frac(frac * lane as f32).h_full());
+        out = out.child(el().w_frac(frac * lane as f32).h_full());
     }
-    lane_row.child(block)
+    out.child(block.w_frac(frac).h_full())
 }
 
 #[cfg(test)]
@@ -847,6 +1239,8 @@ mod tests {
             external_id: None,
             created_at: 0,
             updated_at: 0,
+            meeting_url: None,
+            color: None,
         }
     }
 
@@ -858,6 +1252,55 @@ mod tests {
         let (ra, rb, rc) = (&a, &b, &c);
         let refs = vec![&ra, &rb, &rc];
         assert_eq!(assign_lanes(&refs), vec![(0, 2), (1, 2), (0, 1)]);
+    }
+
+    #[test]
+    fn events_take_their_project_colour_then_a_title_tag() {
+        let projects = vec![(4, "Blue Harbor".to_string()), (5, "Oak's Design".to_string()), (10, "northwind-com".to_string())];
+        let titled = |title: &str| CalendarEvent { title: title.into(), ..event(1, 0, 60) };
+        let key = |title: &str| event_category(&titled(title), &projects).0;
+        assert_eq!(key("Oak's daily"), "p:0000000005");
+        assert_eq!(key("OAKS: Internal Weekly Status"), "p:0000000005");
+        assert_eq!(key("Oaks x Northwind - Design Sync"), "p:0000000005");
+        assert_eq!(key("BlueHarbor - PMs & Northwind feedback loop"), "p:0000000004");
+        assert_eq!(key("Northwind Website: Weekly Design Session"), "p:0000000010");
+        assert_eq!(event_category(&titled("ACME Portal: stepper fix"), &projects), ("t:acme".into(), "ACME".into()));
+        assert_eq!(key("ACME: final double-check"), "t:acme");
+        assert_eq!(event_category(&titled("[Internal] Phase 2 Project Plan Review"), &projects).1, "Internal");
+        let tagged = CalendarEvent { project_id: Some(4), ..titled("Oak's daily") };
+        assert_eq!(event_category(&tagged, &projects).0, "p:0000000004");
+    }
+
+    #[test]
+    fn composing_a_task_clears_the_source_filter_so_it_stays_visible() {
+        let mut planner = Planner { source: Some("Work Claude".into()), ..Planner::default() };
+        planner.start_composer(TaskStatus::Doing);
+        assert_eq!(planner.composer, Some(TaskStatus::Doing));
+        assert!(planner.source.is_none());
+        assert!(planner.source_matches(None));
+    }
+
+    #[test]
+    fn agent_colours_set_the_category_hue() {
+        let blue = hex_hue("#4285f4").unwrap();
+        assert!((240.0..275.0).contains(&blue), "{blue}");
+        assert!(hex_hue("#808080").is_none());
+        assert!(hex_hue("nope").is_none());
+    }
+
+    #[test]
+    fn hiding_weekends_keeps_only_weekdays() {
+        let now = local_day_start(20_000) + 12 * 3_600_000;
+        let week = visible_days(now, 0, true, false);
+        assert_eq!(week.len(), 5);
+        assert!(week.iter().all(|d| !is_weekend(*d)));
+        assert_eq!(visible_days(now, 0, true, true).len(), 7);
+        for offset in -3..=3 {
+            let narrow = visible_days(now, offset, false, false);
+            assert_eq!(narrow.len(), NARROW_DAYS);
+            assert!(narrow.iter().all(|d| !is_weekend(*d)));
+            assert!(narrow.windows(2).all(|w| w[0] < w[1]));
+        }
     }
 
     #[test]

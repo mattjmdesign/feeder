@@ -3,6 +3,16 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.23
+
+- **Add your own tasks.** A New task button and a `+` on each group let you add tasks by hand, next to the ones your agents relay.
+- **A calendar that shows your week, nothing more.** Just your events on a week, with colours and a switch to hide weekends. The calendar fills the window, and the hours scroll inside it.
+- **Right-click to remove an event.** Pick Remove from Feeder and it's gone. It stays gone when your agent relays the calendar again.
+- **Cancelled meetings clear themselves.** An agent can send a whole date range, and events from that source that are no longer on the calendar are removed. Events from other sources and the ones you added stay put.
+- **Bigger, more forgiving relays.** Agents can send up to 100 tasks or events in one call, include the video call link, and a colour Feeder can't read is skipped instead of failing the whole batch.
+- **Tidier Skills page.** "Installed in" is now one row of tool icons. Hover for the path, click to open the folder.
+- **Page titles line up** in the same place on every page.
+
 ## 0.5.22
 
 - **Your tasks and calendar, in one local place.** Connect an agent that can see Asana, Linear or your work calendar, and have it relay open tasks and the week's events into Feeder over MCP. Nothing leaves this Mac, and no account is needed.

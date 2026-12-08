@@ -22,7 +22,6 @@ use crate::{CopyTarget, State, agents, feed};
 pub use model::*;
 
 const INDEX_MAX_W: f32 = 920.0;
-const INDEX_PAD: f32 = 32.0;
 const CARD_MIN_TWO_COL_W: f32 = 660.0;
 const CARD_GAP: f32 = 12.0;
 const DOC_MAX_W: f32 = 760.0;
@@ -153,7 +152,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().w_full().items_center().px(INDEX_PAD).pt(24.0).pb(80.0).child(body))
+        .child(col().w_full().items_start().px(style::PAGE_PAD).pt(24.0).pb(80.0).child(body))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(16.0);
     let scroll_area =
@@ -762,12 +761,9 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
         strip = strip.child(text(repo.to_string()).font(style::META).color(p.text_3));
     }
 
-    let state_badge = match skill.state() {
-        SkillState::Synced => Badge::new("Synced").variant(BadgeVariant::Subtle).build(k),
-        SkillState::Edited => status_pill("Edited locally", p.amber, p),
-        SkillState::Manual => Badge::new("Manual").variant(BadgeVariant::Subtle).build(k),
-    };
-    strip = strip.child(state_badge);
+    if skill.state() == SkillState::Edited {
+        strip = strip.child(status_pill("Edited locally", p.amber, p));
+    }
 
     if let Some(d) = detail {
         for pair in d.frontmatter.iter().take(6) {
@@ -785,13 +781,7 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
         }
     }
 
-    let stats = format!(
-        "{} · {} · {}",
-        format_files_count(skill.files),
-        format_bytes(skill.bytes),
-        ago(skill.synced_at.unwrap_or(skill.updated_at), s.now),
-    );
-    strip.child(text(stats).font(style::META).color(p.text_3))
+    strip.child(text(ago(skill.synced_at.unwrap_or(skill.updated_at), s.now)).font(style::META).color(p.text_3))
 }
 
 fn active_file_banner(active_file: &str, size: Option<&str>, p: &Palette, k: &Kit) -> El {

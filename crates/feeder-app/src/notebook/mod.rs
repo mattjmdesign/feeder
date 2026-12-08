@@ -24,7 +24,7 @@ const CARD_MIN_W: f32 = 408.0;
 const CARD_H: f32 = 112.0;
 const CARD_PAD: f32 = 8.0;
 const TILE: f32 = CARD_H - 2.0 * CARD_PAD;
-pub(crate) const INDEX_PAD: f32 = 32.0;
+pub(crate) const INDEX_PAD: f32 = style::PAGE_PAD;
 const CARD_GAP: f32 = 12.0;
 const DOC_MAX_W: f32 = 720.0;
 const BANNER_H: f32 = 132.0;
@@ -698,7 +698,7 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(col().w_full().items_center().px(INDEX_PAD).pt(24.0).pb(80.0).child(body))
+        .child(col().w_full().items_start().px(INDEX_PAD).pt(24.0).pb(80.0).child(body))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(16.0);
     let scroll_area =

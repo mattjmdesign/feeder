@@ -139,6 +139,7 @@ pub struct Settings {
     pub show_folders: bool,
     pub notify_updates: bool,
     pub onboarding_skipped: bool,
+    pub show_weekends: bool,
 }
 
 impl Default for Settings {
@@ -150,6 +151,7 @@ impl Default for Settings {
             show_folders: true,
             notify_updates: false,
             onboarding_skipped: false,
+            show_weekends: true,
         }
     }
 }
@@ -193,6 +195,7 @@ mod tests {
             show_folders: false,
             notify_updates: true,
             onboarding_skipped: true,
+            show_weekends: false,
         };
         s.save(&dir).unwrap();
         assert_eq!(Settings::load(&dir), s);

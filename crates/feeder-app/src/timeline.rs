@@ -16,7 +16,6 @@ use crate::watch::TIMELINE_PAGE;
 use crate::{HomeFilter, State, agents, feed, home, orb};
 
 const FEED_MAX_W: f32 = 720.0;
-const FEED_PAD: f32 = 32.0;
 const AVATAR: f32 = 28.0;
 const GUTTER: f32 = 12.0;
 const PRELOAD: f32 = 1200.0;
@@ -52,7 +51,7 @@ pub fn shell_view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: b
         None => format!("feed-scroll-all-{:?}", s.nav.home_filter),
     };
 
-    let inner = col().w_full().items_center().px(FEED_PAD).pt(24.0).pb(80.0).child(body);
+    let inner = col().w_full().items_start().px(style::PAGE_PAD).pt(24.0).pb(80.0).child(body);
     let mut viewport = col().w_full().grow(1.0).min_h(0.0).child(inner).scroll(ScrollSpec { stick_bottom: false }).scroll_edge_fade(20.0);
 
     if s.nav.open.is_none() {

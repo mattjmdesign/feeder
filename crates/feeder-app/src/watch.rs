@@ -46,9 +46,11 @@ enum Msg {
     Workspace(WorkspaceOp),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkspaceOp {
     Task(i64, TaskStatus),
+    AddTask(String, TaskStatus),
+    RemoveEvent(i64),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -268,6 +270,13 @@ fn apply_write(s: &Store, op: WriteOp, failed: &mut Vec<FailedWrite>, created: &
         },
         WriteOp::Workspace(WorkspaceOp::Task(id, status)) => {
             s.set_task_status(id, status).err().map(|e| format!("Couldn't update the task: {e}"))
+        }
+        WriteOp::Workspace(WorkspaceOp::AddTask(title, status)) => s
+            .add_task(feeder_core::NewTask { title, status: Some(status), ..feeder_core::NewTask::default() })
+            .err()
+            .map(|e| format!("Couldn't add the task: {e}")),
+        WriteOp::Workspace(WorkspaceOp::RemoveEvent(id)) => {
+            s.delete_calendar_event(id).err().map(|e| format!("Couldn't remove the event: {e}"))
         }
         WriteOp::Notebook(op) => {
             let result = match op {

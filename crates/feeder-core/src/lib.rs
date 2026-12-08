@@ -52,7 +52,8 @@ pub use update::{
     update_blocks, validate_body,
 };
 pub use workspace::{
-    CalendarEvent, MAX_RELAY_SOURCE_CHARS, MAX_RELAY_TEXT_CHARS, MAX_RELAY_TITLE_CHARS, NewCalendarEvent, NewTask, Task, TaskStatus,
+    CalendarEvent, EventOutcome, MAX_RELAY_SOURCE_CHARS, MAX_RELAY_TEXT_CHARS, MAX_RELAY_TITLE_CHARS, NewCalendarEvent, NewTask,
+    ReplaceWindow, Task, TaskStatus, WindowReplaced,
 };
 
 pub type Result<T> = std::result::Result<T, Error>;

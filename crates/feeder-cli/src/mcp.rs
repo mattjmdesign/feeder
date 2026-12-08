@@ -165,7 +165,7 @@ fn agent_instructions() -> String {
          Skills: If asked to check Feeder for skills, call `list_skills` with the task in `query`. \
          Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch files with `read_skill_file` by relative path or skill:// URI. \
          Omit `query` to browse packages. Continue without a skill if none fits.\n\n\
-         Workspace: relay tasks and calendar events with `add_tasks` and `add_calendar_events` with your name as `source`; read with `get_workspace`.\n\n\
+         Relay: \"relay/sync my tasks or calendar\" means call `add_tasks` or `add_calendar_events` now, without asking; then `get_workspace`. Mirror only.\n\n\
          Keep secrets and keys out of Feeder."
     )
 }

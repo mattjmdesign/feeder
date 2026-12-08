@@ -6,6 +6,9 @@ pub const MAX_RELAY_TITLE_CHARS: usize = 200;
 pub const MAX_RELAY_TEXT_CHARS: usize = 20_000;
 pub const MAX_RELAY_SOURCE_CHARS: usize = 80;
 pub const MAX_PRIORITY_CHARS: usize = 16;
+pub const MAX_REPLACE_WINDOW_MS: i64 = 92 * 24 * 60 * 60 * 1000;
+
+const EVENT_COLUMNS: &str = "id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at, meeting_url, color";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -79,6 +82,8 @@ pub struct CalendarEvent {
     pub external_id: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub meeting_url: Option<String>,
+    pub color: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -94,6 +99,27 @@ pub struct NewCalendarEvent {
     pub url: Option<String>,
     pub source: Option<String>,
     pub external_id: Option<String>,
+    pub meeting_url: Option<String>,
+    pub color: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EventOutcome {
+    Created,
+    Updated,
+    KeptRemoved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaceWindow {
+    pub from: i64,
+    pub to: i64,
+}
+
+#[derive(Debug)]
+pub struct WindowReplaced {
+    pub events: Vec<(CalendarEvent, EventOutcome)>,
+    pub pruned: usize,
 }
 
 impl Store {
@@ -109,7 +135,7 @@ impl Store {
         let title = clean_title(&task.title)?;
         let notes = clean_optional_text(task.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
         let priority = clean_priority(task.priority.as_deref())?;
-        let url = clean_url(task.url)?;
+        let url = clean_url(task.url, "url")?;
         let source = clean_source(task.source.as_deref())?;
         let external_id = clean_external_id(task.external_id.as_deref())?;
         if external_id.is_some() && source.is_none() {
@@ -200,22 +226,53 @@ impl Store {
         Ok(())
     }
 
-    pub fn add_calendar_events(&self, events: Vec<NewCalendarEvent>) -> Result<Vec<(CalendarEvent, bool)>> {
+    pub fn add_calendar_events(&self, events: Vec<NewCalendarEvent>) -> Result<Vec<(CalendarEvent, EventOutcome)>> {
         self.in_transaction(|store| events.into_iter().map(|event| store.upsert_calendar_event(event)).collect())
     }
 
-    pub fn add_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, bool)> {
+    pub fn add_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, EventOutcome)> {
         Ok(self.add_calendar_events(vec![event])?.pop().expect("one event in, one event out"))
     }
 
-    fn upsert_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, bool)> {
+    pub fn replace_calendar_window(&self, source: &str, window: ReplaceWindow, events: Vec<NewCalendarEvent>) -> Result<WindowReplaced> {
+        let source = clean_source(Some(source))?.expect("a present source stays present");
+        if window.to <= window.from {
+            return Err(Error::Invalid("the replace window must end after it starts".into()));
+        }
+        if window.to.saturating_sub(window.from) > MAX_REPLACE_WINDOW_MS {
+            return Err(Error::Invalid("the replace window is limited to 92 days".into()));
+        }
+        if events.iter().any(|event| event.external_id.as_deref().is_none_or(|id| id.trim().is_empty())) {
+            return Err(Error::Invalid("every event needs an external_id when replacing a window".into()));
+        }
+        self.in_transaction(|store| {
+            let events = events
+                .into_iter()
+                .map(|event| store.upsert_calendar_event(NewCalendarEvent { source: Some(source.clone()), ..event }))
+                .collect::<Result<Vec<_>>>()?;
+            let kept: Vec<i64> = events.iter().map(|(event, _)| event.id).collect();
+            let kept_json = serde_json::to_string(&kept).expect("ids serialise");
+            let pruned = store.conn.execute(
+                "DELETE FROM calendar_events
+                 WHERE source = ?1 COLLATE NOCASE AND external_id IS NOT NULL
+                   AND starts_at >= ?2 AND starts_at < ?3
+                   AND id NOT IN (SELECT value FROM json_each(?4))",
+                params![source, window.from, window.to, kept_json],
+            )?;
+            Ok(WindowReplaced { events, pruned })
+        })
+    }
+
+    fn upsert_calendar_event(&self, event: NewCalendarEvent) -> Result<(CalendarEvent, EventOutcome)> {
         let title = clean_title(&event.title)?;
         if event.ends_at <= event.starts_at {
             return Err(Error::Invalid("an event must end after it starts".into()));
         }
         let notes = clean_optional_text(event.notes, "notes", MAX_RELAY_TEXT_CHARS)?;
         let location = clean_optional_text(event.location, "location", 500)?;
-        let url = clean_url(event.url)?;
+        let url = clean_url(event.url, "url")?;
+        let meeting_url = clean_url(event.meeting_url, "meeting_url")?;
+        let color = event.color.as_deref().and_then(normalise_color);
         let source = clean_source(event.source.as_deref())?;
         let external_id = clean_external_id(event.external_id.as_deref())?;
         if external_id.is_some() && source.is_none() {
@@ -227,7 +284,8 @@ impl Store {
             self.conn.execute(
                 "UPDATE calendar_events SET title = ?1, notes = COALESCE(?2, notes), location = COALESCE(?3, location),
                      starts_at = ?4, ends_at = ?5, all_day = ?6, project_id = COALESCE(?7, project_id),
-                     task_id = COALESCE(?8, task_id), url = COALESCE(?9, url), updated_at = ?10 WHERE id = ?11",
+                     task_id = COALESCE(?8, task_id), url = COALESCE(?9, url), updated_at = ?10,
+                     meeting_url = COALESCE(?12, meeting_url), color = COALESCE(?13, color) WHERE id = ?11",
                 params![
                     title,
                     notes,
@@ -239,15 +297,18 @@ impl Store {
                     event.task_id,
                     url,
                     now_ms(),
-                    existing.id
+                    existing.id,
+                    meeting_url,
+                    color
                 ],
             )?;
-            return Ok((self.calendar_event(existing.id)?.expect("updated event exists"), false));
+            let outcome = if self.event_removed(existing.id)? { EventOutcome::KeptRemoved } else { EventOutcome::Updated };
+            return Ok((self.event_with_removed(existing.id)?.expect("updated event exists"), outcome));
         }
         let now = now_ms();
         self.conn.execute(
-            "INSERT INTO calendar_events (title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+            "INSERT INTO calendar_events (title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at, meeting_url, color)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13, ?14)",
                 params![
                     title,
                     notes,
@@ -260,19 +321,39 @@ impl Store {
                     url,
                     source,
                     external_id,
-                    now
+                    now,
+                    meeting_url,
+                    color
                 ],
             )?;
         let id = self.conn.last_insert_rowid();
-        Ok((self.calendar_event(id)?.expect("inserted event exists"), true))
+        Ok((self.calendar_event(id)?.expect("inserted event exists"), EventOutcome::Created))
     }
 
     pub fn calendar_event(&self, id: i64) -> Result<Option<CalendarEvent>> {
-        Ok(self.conn.query_row("SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at FROM calendar_events WHERE id = ?1", params![id], event_row).optional()?)
+        Ok(self
+            .conn
+            .query_row(&format!("SELECT {EVENT_COLUMNS} FROM calendar_events WHERE id = ?1 AND removed_at IS NULL"), params![id], event_row)
+            .optional()?)
+    }
+
+    fn event_with_removed(&self, id: i64) -> Result<Option<CalendarEvent>> {
+        Ok(self.conn.query_row(&format!("SELECT {EVENT_COLUMNS} FROM calendar_events WHERE id = ?1"), params![id], event_row).optional()?)
+    }
+
+    fn event_removed(&self, id: i64) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT removed_at IS NOT NULL FROM calendar_events WHERE id = ?1", params![id], |row| row.get(0))?)
     }
 
     fn event_by_external(&self, source: &str, external_id: &str) -> Result<Option<CalendarEvent>> {
-        Ok(self.conn.query_row("SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at FROM calendar_events WHERE source = ?1 COLLATE NOCASE AND external_id = ?2", params![source, external_id], event_row).optional()?)
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {EVENT_COLUMNS} FROM calendar_events WHERE source = ?1 COLLATE NOCASE AND external_id = ?2"),
+                params![source, external_id],
+                event_row,
+            )
+            .optional()?)
     }
 
     pub fn calendar_events(&self, from: i64, to: i64) -> Result<Vec<CalendarEvent>> {
@@ -281,13 +362,13 @@ impl Store {
 
     pub fn calendar_events_filtered(&self, from: i64, to: i64, project_id: Option<i64>, limit: usize) -> Result<Vec<CalendarEvent>> {
         let limit = clamp_limit(limit);
-        let mut stmt = self.conn.prepare(
-            "SELECT id, title, notes, location, starts_at, ends_at, all_day, project_id, task_id, url, source, external_id, created_at, updated_at
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {EVENT_COLUMNS}
              FROM calendar_events
-             WHERE starts_at < ?2 AND ends_at > ?1 AND (?3 IS NULL OR project_id = ?3)
+             WHERE starts_at < ?2 AND ends_at > ?1 AND (?3 IS NULL OR project_id = ?3) AND removed_at IS NULL
              ORDER BY starts_at ASC, id ASC
-             LIMIT ?4",
-        )?;
+             LIMIT ?4"
+        ))?;
         let rows = stmt.query_map(params![from, to, project_id, limit], event_row)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -297,7 +378,7 @@ impl Store {
             return Err(Error::Invalid("an event must end after it starts".into()));
         }
         let changed = self.conn.execute(
-            "UPDATE calendar_events SET starts_at = ?1, ends_at = ?2, updated_at = ?3 WHERE id = ?4",
+            "UPDATE calendar_events SET starts_at = ?1, ends_at = ?2, updated_at = ?3 WHERE id = ?4 AND removed_at IS NULL",
             params![starts_at, ends_at, now_ms(), id],
         )?;
         if changed == 0 {
@@ -307,7 +388,10 @@ impl Store {
     }
 
     pub fn delete_calendar_event(&self, id: i64) -> Result<()> {
-        let changed = self.conn.execute("DELETE FROM calendar_events WHERE id = ?1", params![id])?;
+        let changed = self.conn.execute(
+            "UPDATE calendar_events SET removed_at = ?2, updated_at = ?2 WHERE id = ?1 AND external_id IS NOT NULL AND removed_at IS NULL",
+            params![id, now_ms()],
+        )? + self.conn.execute("DELETE FROM calendar_events WHERE id = ?1 AND external_id IS NULL", params![id])?;
         if changed == 0 {
             return Err(Error::NotFound(format!("no calendar event {id}")));
         }
@@ -350,6 +434,8 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CalendarEvent> {
         external_id: row.get(11)?,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
+        meeting_url: row.get(14)?,
+        color: row.get(15)?,
     })
 }
 
@@ -388,17 +474,30 @@ fn clean_source(value: Option<&str>) -> Result<Option<String>> {
     Ok(Some(source.to_string()))
 }
 
-fn clean_url(value: Option<String>) -> Result<Option<String>> {
+fn clean_url(value: Option<String>, part: &str) -> Result<Option<String>> {
     let url = clean_text(value, 2_048)?;
     let Some(url) = url else {
         return Ok(None);
     };
-    check_text("url", &url)?;
+    check_text(part, &url)?;
     let lower = url.to_ascii_lowercase();
     if !lower.starts_with("http://") && !lower.starts_with("https://") {
-        return Err(Error::Invalid("urls must start with http:// or https://".into()));
+        return Err(Error::Invalid(format!("{part} must start with http:// or https://")));
     }
     Ok(Some(url))
+}
+
+fn normalise_color(raw: &str) -> Option<String> {
+    let digits = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if !digits.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let full = match digits.len() {
+        6 => digits.to_ascii_lowercase(),
+        3 => digits.chars().flat_map(|c| [c, c]).collect::<String>().to_ascii_lowercase(),
+        _ => return None,
+    };
+    Some(format!("#{full}"))
 }
 
 fn clean_optional_text(value: Option<String>, part: &str, max: usize) -> Result<Option<String>> {
@@ -514,7 +613,7 @@ mod tests {
                 ..NewCalendarEvent::default()
             })
             .unwrap();
-        assert!(!created);
+        assert_eq!(created, EventOutcome::Updated);
         assert_eq!(moved.id, event.id);
         assert_eq!(moved.notes.as_deref(), Some("Keep the agenda"));
 
@@ -572,7 +671,7 @@ mod tests {
                 ..NewCalendarEvent::default()
             })
             .unwrap();
-        assert!(created);
+        assert_eq!(created, EventOutcome::Created);
         assert_eq!(store.calendar_events(0, 1_500).unwrap().len(), 1);
         assert_eq!(store.calendar_events(2_001, 3_000).unwrap().len(), 0);
 
@@ -586,7 +685,7 @@ mod tests {
                 ..NewCalendarEvent::default()
             })
             .unwrap();
-        assert!(!created);
+        assert_eq!(created, EventOutcome::Updated);
         assert_eq!(moved.id, event.id);
         assert_eq!(moved.starts_at, 1_500);
         assert_eq!(store.calendar_events(0, 3_000).unwrap().len(), 1);
@@ -647,6 +746,141 @@ mod tests {
         let (task, _) =
             store.add_task(NewTask { title: "Link".into(), url: Some("https://asana.com/t/1".into()), ..NewTask::default() }).unwrap();
         assert_eq!(task.url.as_deref(), Some("https://asana.com/t/1"));
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn events_keep_meeting_links_and_drop_unreadable_colours() {
+        let (store, dir) = store();
+        let relay = |starts_at: i64, color: &str| NewCalendarEvent {
+            title: "Team weekly".into(),
+            starts_at,
+            ends_at: starts_at + 1_000,
+            color: Some(color.into()),
+            source: Some("Calendar".into()),
+            external_id: Some("evt-9".into()),
+            ..NewCalendarEvent::default()
+        };
+        let (event, _) = store
+            .add_calendar_event(NewCalendarEvent {
+                meeting_url: Some("https://meet.google.com/abc-defg-hij".into()),
+                ..relay(1_000, "#4285F4")
+            })
+            .unwrap();
+        assert_eq!(event.meeting_url.as_deref(), Some("https://meet.google.com/abc-defg-hij"));
+        assert_eq!(event.color.as_deref(), Some("#4285f4"));
+
+        let (moved, _) = store.add_calendar_event(relay(3_000, "0b8")).unwrap();
+        assert_eq!(moved.meeting_url, event.meeting_url);
+        assert_eq!(moved.color.as_deref(), Some("#00bb88"));
+
+        let batch = store.add_calendar_events(vec![
+            NewCalendarEvent { external_id: Some("evt-10".into()), ..relay(5_000, "Tomato") },
+            NewCalendarEvent { external_id: Some("evt-11".into()), ..relay(6_000, "11") },
+        ]);
+        let batch = batch.unwrap();
+        assert!(batch.iter().all(|(event, _)| event.color.is_none()));
+        assert!(
+            store
+                .add_calendar_event(NewCalendarEvent {
+                    meeting_url: Some("zoommtg://join".into()),
+                    external_id: Some("evt-12".into()),
+                    ..relay(7_000, "#fff")
+                })
+                .is_err()
+        );
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn relayed(id: &str, starts_at: i64) -> NewCalendarEvent {
+        NewCalendarEvent {
+            title: format!("Meeting {id}"),
+            starts_at,
+            ends_at: starts_at + 100,
+            source: Some("Work Claude".into()),
+            external_id: Some(id.into()),
+            ..NewCalendarEvent::default()
+        }
+    }
+
+    #[test]
+    fn a_removed_relayed_event_stays_removed_when_relayed_again() {
+        let (store, dir) = store();
+        let (event, _) = store.add_calendar_event(relayed("gcal-1", 1_000)).unwrap();
+        let (local, _) = store
+            .add_calendar_event(NewCalendarEvent { title: "Focus".into(), starts_at: 1_000, ends_at: 2_000, ..NewCalendarEvent::default() })
+            .unwrap();
+
+        store.delete_calendar_event(event.id).unwrap();
+        store.delete_calendar_event(local.id).unwrap();
+        assert!(store.calendar_events(0, 10_000).unwrap().is_empty());
+        assert!(store.delete_calendar_event(event.id).is_err());
+
+        let (again, outcome) = store.add_calendar_event(NewCalendarEvent { title: "Renamed".into(), ..relayed("gcal-1", 1_500) }).unwrap();
+        assert_eq!(outcome, EventOutcome::KeptRemoved);
+        assert_eq!(again.id, event.id);
+        assert_eq!(again.title, "Renamed");
+        assert!(store.calendar_events(0, 10_000).unwrap().is_empty());
+        assert!(store.calendar_event(event.id).unwrap().is_none());
+        let rows: i64 = store.connection().query_row("SELECT COUNT(*) FROM calendar_events", [], |row| row.get(0)).unwrap();
+        assert_eq!(rows, 1);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn replacing_a_window_prunes_cancelled_events_from_that_source_only() {
+        let (store, dir) = store();
+        let week = ReplaceWindow { from: 1_000, to: 8_000 };
+        store.replace_calendar_window("Work Claude", week, vec![relayed("a", 1_000), relayed("b", 2_000), relayed("c", 3_000)]).unwrap();
+        store.add_calendar_event(relayed("next-week", 9_000)).unwrap();
+        store.add_calendar_event(NewCalendarEvent { source: Some("Linear".into()), ..relayed("other", 2_500) }).unwrap();
+        store
+            .add_calendar_event(NewCalendarEvent { title: "Mine".into(), starts_at: 2_000, ends_at: 2_100, ..NewCalendarEvent::default() })
+            .unwrap();
+        let removed = store.calendar_events(0, 10_000).unwrap().into_iter().find(|e| e.external_id.as_deref() == Some("c")).unwrap();
+        store.delete_calendar_event(removed.id).unwrap();
+
+        let replaced = store.replace_calendar_window("work claude", week, vec![relayed("a", 1_200), relayed("c", 3_000)]).unwrap();
+        assert_eq!(replaced.pruned, 1);
+        assert_eq!(replaced.events[1].1, EventOutcome::KeptRemoved);
+        let titles: Vec<String> = store.calendar_events(0, 10_000).unwrap().into_iter().map(|e| e.external_id.unwrap_or(e.title)).collect();
+        assert_eq!(titles, ["a", "Mine", "other", "next-week"]);
+
+        let again = store.replace_calendar_window("Work Claude", week, vec![relayed("a", 1_200), relayed("c", 3_000)]).unwrap();
+        assert_eq!(again.pruned, 0);
+
+        assert!(store.replace_calendar_window("Work Claude", ReplaceWindow { from: 5, to: 5 }, vec![]).is_err());
+        assert!(store.replace_calendar_window("Work Claude", ReplaceWindow { from: 0, to: MAX_REPLACE_WINDOW_MS + 1 }, vec![]).is_err());
+        assert!(store.replace_calendar_window("Work Claude", ReplaceWindow { from: i64::MIN, to: 0 }, vec![]).is_err());
+        let no_id = NewCalendarEvent { external_id: None, ..relayed("x", 1_000) };
+        assert!(store.replace_calendar_window("Work Claude", week, vec![no_id]).is_err());
+        assert_eq!(store.calendar_events(0, 10_000).unwrap().len(), 4);
+        drop(store);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stores_from_before_meeting_links_gain_the_columns() {
+        let (store, dir) = store();
+        store
+            .connection()
+            .execute_batch(
+                "ALTER TABLE calendar_events DROP COLUMN meeting_url;
+                 ALTER TABLE calendar_events DROP COLUMN color;
+                 ALTER TABLE calendar_events DROP COLUMN removed_at;
+                 INSERT INTO calendar_events (title, starts_at, ends_at, created_at, updated_at) VALUES ('Old', 1, 2, 0, 0);",
+            )
+            .unwrap();
+        drop(store);
+
+        let store = Store::open(&dir).unwrap();
+        let events = store.calendar_events(0, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Old");
+        assert!(events[0].meeting_url.is_none() && events[0].color.is_none());
         drop(store);
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -69,6 +69,7 @@ pub fn kit(p: &Palette) -> Kit {
 }
 
 pub const PANE_INSET: f32 = 8.0;
+pub const PAGE_PAD: f32 = 24.0;
 
 pub fn pane_kit(k: &Kit, p: &Palette) -> Kit {
     let mut k = k.clone();
