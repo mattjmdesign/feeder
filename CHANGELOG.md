@@ -3,6 +3,10 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.30
+
+- **Claude Desktop and Claude chat can read your skills.** When an agent there opened a Feeder skill, it saw only the skill's file list and none of its instructions. Skills now come through in full in every tool, so agents can actually follow them.
+
 ## 0.5.29
 
 - **Settings is simpler again.** The Integrations page is gone and the agent tools page is called **Connected Tools** again. Feeder stays focused on your project feed, Library, Skills hub and Planner.
