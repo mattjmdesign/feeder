@@ -421,7 +421,8 @@ impl Server {
         let mut event = self.skill_event(SkillEventKind::Read);
         event.skill = Some(parsed.name.clone());
         self.log_skill_event(&store, event, started);
-        let data = entry_json(&manifest);
+        let mut data = entry_json(&manifest);
+        data["instructions"] = json!(text);
         Ok(ToolOutput::text(text, data))
     }
 
@@ -438,13 +439,15 @@ impl Server {
         let content = store.read_skill_file(&parsed.name, &path).map_err(|e| e.to_string())?;
         let size = content.bytes.len();
         let (text, data) = match String::from_utf8(content.bytes) {
-            Ok(text) => (text, json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size })),
+            Ok(text) => {
+                let data =
+                    json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size, "text": text });
+                (text, data)
+            }
             Err(bytes) => {
                 let encoded = feed::base64_encode(bytes.as_bytes());
-                (
-                    format!("[{} · {size} bytes, binary]\n{encoded}", content.mime_type),
-                    json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size }),
-                )
+                let data = json!({ "name": parsed.name.clone(), "path": path.clone(), "mimeType": content.mime_type, "size": size, "base64": encoded });
+                (format!("[{} · {size} bytes, binary]\n{encoded}", content.mime_type), data)
             }
         };
         if text.len() > MAX_TOOL_TEXT_BYTES {
@@ -895,7 +898,7 @@ mod tests {
 
         let skill = call(&mut server, "read_skill", json!({ "name": "big-files" }));
         assert_eq!(skill.pointer("/result/isError"), Some(&json!(false)), "{skill}");
-        assert!(skill.pointer("/result/structuredContent/text").is_none());
+        assert_eq!(skill.pointer("/result/structuredContent/instructions").and_then(Value::as_str), Some(text(&skill)));
 
         let body_root = work_dir.path().join("big-body");
         std::fs::create_dir_all(&body_root).unwrap();
@@ -940,11 +943,19 @@ mod tests {
         assert!(text(&read).contains("# My skill"));
         assert!(text(&read).contains("Files in this skill: references/check.md"));
         assert_eq!(read.pointer("/result/structuredContent/resources/1/size"), Some(&json!(10)));
-        assert!(read.pointer("/result/structuredContent/text").is_none(), "the body belongs in the text block only");
+        assert_eq!(
+            read.pointer("/result/structuredContent/instructions").and_then(Value::as_str),
+            Some(text(&read)),
+            "clients that show only structured content still get the instructions"
+        );
 
         let file = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "references/check.md" }));
         assert_eq!(text(&file), "check one\n");
-        assert!(file.pointer("/result/structuredContent/text").is_none(), "the body belongs in the text block only");
+        assert_eq!(
+            file.pointer("/result/structuredContent/text"),
+            Some(&json!("check one\n")),
+            "clients that show only structured content still get the file"
+        );
         assert_eq!(file.pointer("/result/structuredContent/size"), Some(&json!(10)));
         assert_eq!(file.pointer("/result/structuredContent/path"), Some(&json!("references/check.md")));
         let by_uri = call(&mut server, "read_skill_file", json!({ "name": "my-skill", "path": "skill://my-skill/references/check.md" }));
@@ -1162,6 +1173,8 @@ mod tests {
         assert!(text(&read).contains("# My skill") && text(&read).contains("check one"));
         let files = read["result"]["structuredContent"]["files"].as_array().unwrap();
         assert_eq!(files.iter().map(|file| file["status"].as_str().unwrap()).collect::<Vec<_>>(), ["read", "read", "error"]);
+        assert!(files[0]["text"].as_str().unwrap().contains("# My skill"), "structured content carries each body too");
+        assert_eq!(files[1]["text"], "check one\n");
 
         server.open_store().unwrap().set_skill_shared("vendor-pdf", true).unwrap();
         assert!(rpc(&mut server, 8, "skills/get", json!({ "uri": hidden }))["result"]["skill"].is_object());

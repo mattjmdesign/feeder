@@ -101,7 +101,9 @@ impl Server {
                 if !paths.is_empty() {
                     let _ = writeln!(text, "\nSupporting files\n\n{paths}");
                 }
-                Ok(json!({ "uri": uri, "status": "read", "mimeType": block["mimeType"] }))
+                Ok(
+                    json!({ "uri": uri, "status": "read", "mimeType": block["mimeType"], "text": body, "supporting_files": paths.lines().map(|line| line.trim_start_matches("- ")).collect::<Vec<_>>() }),
+                )
             })();
             match result {
                 Ok(file) => files.push(file),
