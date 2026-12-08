@@ -134,8 +134,10 @@ tool. `list_skills` with `query` returns the best matches for a task, with `pack
 package, and with neither it gives an overview of packages. `get_feed` with `task` suggests up to
 three skills alongside Library notes. `read_skill` loads a skill, `read_skill_file` reads its
 supporting files, `skills_status` checks upstreams, and `manage_skills` installs, updates, removes
-or creates. Feeder leaves out skills the connected tool already loads from its own skills folder,
-so agents don't see them twice. The server also implements the official
+or creates. If the connected tool already loads a matching skill from its own folder, Feeder
+returns it as a `local: true` result with a `read_skill` path instead of reporting no match.
+Add `local: true` to `list_skills` to browse every skill installed in the calling tool. The
+server also implements the official
 [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) extension
 (`skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) for clients that
 support it.

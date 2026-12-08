@@ -3,6 +3,12 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.27
+
+- **Agents can find installed skills again.** When a skill is already installed in the calling tool, `list_skills` now returns it as a real `local: true` result with a `read_skill` path instead of an empty `skills` list. A task search that matches a local skill now shows the skill, its summary and its host.
+- **Browse the whole local library.** Add `local: true` to `list_skills` to list the skills installed in that client, with a limit and a total count. `get_feed` also includes a local skill in its related skills, so an agent starting from a project feed sees it.
+- **No more "there are no skills."** The response now says how many skills are installed in the calling tool and how to load one, while still keeping the normal catalog small.
+
 ## 0.5.26
 
 - **Move any task, including ones relayed from your agents.** Click a task's circle to mark it done, or use its menu to move it to To Do, In Progress or Done. Before, tasks sent in by Claude or another tool couldn't change status in Feeder.

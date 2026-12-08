@@ -29,6 +29,7 @@ pub(super) const TASK_SKILLS: usize = 3;
 struct ListArgs {
     query: Option<String>,
     package: Option<String>,
+    local: Option<bool>,
     limit: Option<u64>,
 }
 
@@ -66,8 +67,8 @@ impl VisibleSkills {
     fn hidden_note(&self) -> Option<String> {
         let host = self.host?;
         (self.hidden > 0).then(|| {
-            let noun = if self.hidden == 1 { "skill" } else { "skills" };
-            format!("Left out {} {noun} {host} already loads itself.", self.hidden)
+            let noun = if self.hidden == 1 { "skill is" } else { "skills are" };
+            format!("{} {noun} installed in {host}. Search by name or task to load one through Feeder.", self.hidden)
         })
     }
 }
@@ -112,6 +113,14 @@ fn skill_json(skill: &Skill) -> Value {
         "files": skill.files,
         "uri": skill_uri(&skill.name, SKILL_FILE),
     })
+}
+
+fn local_skill_json(skill: &Skill, host: &str) -> Value {
+    let mut entry = skill_json(skill);
+    entry["local"] = json!(true);
+    entry["host"] = json!(host);
+    entry["delivery"] = json!("read_skill");
+    entry
 }
 
 #[derive(Deserialize)]
@@ -173,13 +182,14 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "list_skills",
-            "description": "Find skills: `query` ranks a task, `package` lists one, neither gives an overview.",
+            "description": "Skills: query ranks, package lists, local lists installed, no args shows overview.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                     "query": { "type": "string", "description": "Task words." },
                     "package": { "type": "string", "description": "From the overview." },
+                    "local": { "type": "boolean", "description": "List skills already installed in this client." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Default 8." }
                 }
             },
@@ -187,7 +197,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill",
-            "description": "Load a skill's SKILL.md and file manifest. Open files with read_skill_file.",
+            "description": "Load a skill's SKILL.md and manifest; open files with read_skill_file.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -198,7 +208,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill_file",
-            "description": "Read one file inside a skill by relative path or skill:// URI.",
+            "description": "Read one skill file by relative path or skill:// URI.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -212,7 +222,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "skills_status",
-            "description": "Check installed skills against upstream folders: current, update available, edited, missing or manual.",
+            "description": "Check skills against upstream: current, update, edited, missing or manual.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -224,7 +234,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "manage_skills",
-            "description": "Install from a folder or every agent folder, update, remove, or create a skill.",
+            "description": "Install, update, remove or create a skill.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -285,7 +295,9 @@ impl Server {
         let started = Instant::now();
         let visible = self.visible_skills(store)?;
         let (available_locally, found): (Option<&str>, Vec<Skill>) = match visible.matches_for(task) {
-            TaskMatches::Native(name) => (Some(name), Vec::new()),
+            TaskMatches::Native(name) => {
+                (Some(name), visible.native_skills.iter().find(|skill| skill.name == name).cloned().into_iter().collect())
+            }
             TaskMatches::Shared(skills) => (None, skills.into_iter().take(TASK_SKILLS).cloned().collect()),
         };
         let mut event = self.skill_event(SkillEventKind::Suggest);
@@ -339,25 +351,38 @@ impl Server {
             (SkillEventKind::Overview, None)
         };
         let mut available_locally = None;
-        let listing = match (kind, asked.as_deref()) {
-            (SkillEventKind::Package, Some(package)) => {
-                list_package(&visible.skills, package, None, limit.unwrap_or(if compact { DEFAULT_MATCHES } else { MAX_LISTED }), compact)
-            }
-            (SkillEventKind::Search, Some(query)) if !package.is_empty() => {
-                list_package(&visible.skills, package, Some(query), limit.unwrap_or(DEFAULT_MATCHES), compact)
-            }
-            (SkillEventKind::Search, Some(query)) => match visible.matches_for(query) {
-                TaskMatches::Native(name) => {
-                    available_locally = Some(name);
-                    Listing {
-                        text: format!("`{name}` is already available in {}. Use its local skill.", visible.host.unwrap_or("this tool")),
-                        data: json!({ "skills": [], "available_locally": name }),
-                        results: Vec::new(),
-                    }
+        let listing = if parsed.local == Some(true) {
+            list_local(&visible.native_skills, visible.host.unwrap_or("this client"), &query, limit.unwrap_or(20), compact)
+        } else {
+            match (kind, asked.as_deref()) {
+                (SkillEventKind::Package, Some(package)) => list_package(
+                    &visible.skills,
+                    package,
+                    None,
+                    limit.unwrap_or(if compact { DEFAULT_MATCHES } else { MAX_LISTED }),
+                    compact,
+                ),
+                (SkillEventKind::Search, Some(query)) if !package.is_empty() => {
+                    list_package(&visible.skills, package, Some(query), limit.unwrap_or(DEFAULT_MATCHES), compact)
                 }
-                TaskMatches::Shared(ranked) => list_matches(ranked, limit.unwrap_or(DEFAULT_MATCHES), compact),
-            },
-            _ => list_overview(&visible.skills, compact),
+                (SkillEventKind::Search, Some(query)) => match visible.matches_for(query) {
+                    TaskMatches::Native(name) => {
+                        available_locally = Some(name);
+                        let host = visible.host.unwrap_or("this tool");
+                        let entry = visible.native_skills.iter().find(|skill| skill.name == name).map_or_else(
+                            || json!({ "name": name, "local": true, "host": host, "delivery": "read_skill" }),
+                            |skill| local_skill_json(skill, host),
+                        );
+                        Listing {
+                            text: format!("`{name}` is installed in {host}. Load it through Feeder with read_skill (name: \"{name}\")."),
+                            data: json!({ "skills": [entry], "available_locally": name, "local": true, "host": host }),
+                            results: vec![name.to_string()],
+                        }
+                    }
+                    TaskMatches::Shared(ranked) => list_matches(ranked, limit.unwrap_or(DEFAULT_MATCHES), compact),
+                },
+                _ => list_overview(&visible.skills, compact),
+            }
         };
         let Listing { mut text, data, results } = listing;
         if let Some(note) = visible.hidden_note() {
@@ -365,6 +390,10 @@ impl Server {
         }
         let mut data = data;
         data["left_out"] = json!(visible.hidden);
+        data["local"] = json!(visible.native_skills.len());
+        if let Some(host) = visible.host {
+            data["host"] = json!(host);
+        }
         let mut event = self.skill_event(kind);
         event.query = asked;
         event.detail = available_locally.map(str::to_string);
@@ -702,6 +731,23 @@ fn list_matches(mut ranked: Vec<&Skill>, limit: usize, compact: bool) -> Listing
         format!("Best matches, best first (load one with {reader}):\n{}", lines.join("\n"))
     };
     Listing { text, data: json!({ "skills": ranked.iter().map(|skill| skill_json(skill)).collect::<Vec<_>>() }), results: names(&ranked) }
+}
+
+fn list_local(skills: &[Skill], host: &str, query: &str, limit: usize, compact: bool) -> Listing {
+    let mut ranked = if query.trim().is_empty() { skills.iter().collect() } else { rank_skills(skills.iter(), query) };
+    let total = ranked.len();
+    ranked.truncate(limit);
+    let text = if ranked.is_empty() {
+        format!("No skills are installed in {host} yet.")
+    } else {
+        let lines: Vec<String> = ranked.iter().map(|skill| result_line(skill, compact)).collect();
+        let noun = if total == 1 { "skill is" } else { "skills are" };
+        let shown = if ranked.len() < total { format!(" Showing {}:", ranked.len()) } else { String::new() };
+        format!("{total} {noun} installed in {host}.{shown} Load one with read_skill:\n{}", lines.join("\n"))
+    };
+    let entries: Vec<Value> = ranked.iter().map(|skill| local_skill_json(skill, host)).collect();
+    let results = names(&ranked);
+    Listing { text, data: json!({ "skills": entries, "local": true, "host": host, "total": total, "shown": ranked.len() }), results }
 }
 
 fn list_package(skills: &[Skill], package: &str, query: Option<&str>, limit: usize, compact: bool) -> Listing {
@@ -1144,10 +1190,15 @@ mod tests {
         let matched = call(&mut server, "list_skills", json!({ "query": "spring animation for a drawer" }));
         let first = matched.pointer("/result/structuredContent/skills/0/name").and_then(Value::as_str);
         assert_eq!(first, Some("animate"), "{}", text(&matched));
-        assert!(text(&matched).contains("Left out 1 skill Claude Code already loads itself."));
+        assert!(text(&matched).contains("1 skill is installed in Claude Code"), "{}", text(&matched));
 
         let overview = call(&mut server, "list_skills", json!({}));
         assert!(text(&overview).contains("2 skills in 1 packages"), "{}", text(&overview));
+        assert_eq!(overview["result"]["structuredContent"]["local"], 1);
+        let local = call(&mut server, "list_skills", json!({ "local": true }));
+        assert!(text(&local).contains("1 skill is installed in Claude Code"), "{}", text(&local));
+        assert_eq!(local["result"]["structuredContent"]["skills"][0]["name"], "pdf");
+        assert_eq!(local["result"]["structuredContent"]["skills"][0]["local"], true);
         assert!(!text(&overview).contains("pdf"));
         let package = overview.pointer("/result/structuredContent/packages/0/package").and_then(Value::as_str).unwrap().to_string();
         let listed = call(&mut server, "list_skills", json!({ "package": package }));
@@ -1159,9 +1210,13 @@ mod tests {
         assert_eq!(extension.pointer("/result/skills").and_then(Value::as_array).map(Vec::len), Some(2));
         let exact = call(&mut server, "list_skills", json!({ "query": "PDF" }));
         assert_eq!(exact["result"]["structuredContent"]["available_locally"], "pdf");
-        assert_eq!(exact["result"]["structuredContent"]["skills"], json!([]));
+        assert_eq!(exact["result"]["structuredContent"]["skills"][0]["name"], "pdf");
+        assert_eq!(exact["result"]["structuredContent"]["skills"][0]["local"], true);
         let task = call(&mut server, "list_skills", json!({ "query": "read and fill PDF documents" }));
         assert_eq!(task["result"]["structuredContent"]["available_locally"], "pdf");
+        assert_eq!(task["result"]["structuredContent"]["skills"][0]["host"], "Claude Code");
+        let feed_task = call(&mut server, "get_feed", json!({ "task": "read and fill PDF documents" }));
+        assert_eq!(feed_task.pointer("/result/structuredContent/related_skills/0/name"), Some(&json!("pdf")));
         let read = call(&mut server, "read_skill", json!({ "name": "pdf" }));
         assert_eq!(read.pointer("/result/isError"), Some(&json!(false)), "a left-out skill still loads by name");
 
