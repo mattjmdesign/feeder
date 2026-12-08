@@ -3,6 +3,12 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.26
+
+- **Move any task, including ones relayed from your agents.** Click a task's circle to mark it done, or use its menu to move it to To Do, In Progress or Done. Before, tasks sent in by Claude or another tool couldn't change status in Feeder.
+- **Drag tasks between columns.** Pick up a card and drop it on another column; the column you're over lights up.
+- **Your progress sticks.** When an agent sends a task again as to do, a task you've started or finished keeps the status you gave it.
+
 ## 0.5.25
 
 - **Pages sit in the middle of wide windows.** Feed, Library and Skills now center their content instead of hugging the left edge on large screens.
