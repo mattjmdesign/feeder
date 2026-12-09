@@ -32,6 +32,11 @@ fn early_shortcuts(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
             return Some(false);
         }
     }
+    if e.mods.cmd && e.mods.shift && matches!(&e.key, Key::Text(t) if t.eq_ignore_ascii_case("v")) && !s.is_typing() && !s.nav.settings_open
+    {
+        s.notebook_start_capture(tx);
+        return Some(true);
+    }
     if e.is_command('k') {
         if s.search.palette_open {
             s.close_palette();

@@ -119,6 +119,44 @@ pub enum NotebookCmd {
 
 use crate::error::{CliError, CliResult};
 
+pub struct CaptureArgs {
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub author: Option<String>,
+    pub text: Option<String>,
+    pub tag: Vec<String>,
+    pub project: Option<String>,
+    pub json: bool,
+}
+
+pub fn capture(store: &Store, args: CaptureArgs) -> CliResult<()> {
+    let text = match args.text {
+        Some(text) => text,
+        None if !std::io::IsTerminal::is_terminal(&std::io::stdin()) => {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)?;
+            text
+        }
+        None => return Err("paste the text with `--text`, or pipe it on stdin".into()),
+    };
+    let detected = text.split_whitespace().find(|word| word.starts_with("https://") || word.starts_with("http://"));
+    let url = args.url.as_deref().or(detected).unwrap_or_default();
+    if text.trim().is_empty() && url.is_empty() {
+        return Err("give a URL, some text, or both".into());
+    }
+    let mut draft = PageDraft::from_capture(url, args.author.as_deref(), args.title.as_deref(), &text);
+    draft.tags.extend(args.tag);
+    let project_id = origin_project(store, args.project.as_deref())?;
+    let page = store.create_page(draft, feeder_core::HUMAN_AUTHOR, project_id, OnSimilar::Allow)?;
+    if args.json {
+        println!("{}", page_json(store, &page));
+    } else {
+        println!("Captured note #{}: {}", page.id, terminal_text(&page.title));
+        println!("Open it with `feeder library show {}`.", page.id);
+    }
+    Ok(())
+}
+
 pub fn run(store: &Store, cmd: Option<NotebookCmd>, author: &str) -> CliResult<()> {
     let cmd = cmd.unwrap_or(NotebookCmd::List { kind: None, topic: None, tag: None, project: None, all: false, json: false });
     let now = now_ms();

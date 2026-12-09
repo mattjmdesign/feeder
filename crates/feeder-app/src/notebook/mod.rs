@@ -6,8 +6,8 @@ use feeder_core::{
     topic_label,
 };
 use rune::{
-    Color, Cursor, El, Icon, Key, KeyEvent, Link, LinkPaint, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, memo, row, text,
-    text_input,
+    Color, Cursor, El, Icon, Key, KeyEvent, Link, LinkPaint, ScrollSpec, TextEdit, Transition, Tx, auto_grow, col, el, icon, memo, oklch,
+    row, text, text_input,
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
@@ -38,6 +38,12 @@ pub(crate) static NOTES_ICON: Icon = Icon {
     name: "nb-notes",
     view: 16.0,
     body: r#"<rect x="3" y="2.25" width="10" height="11.5" rx="2" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M5.75 5.5h4.5M5.75 8h4.5M5.75 10.5h2.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};
+
+static CAPTURE_ICON: Icon = Icon {
+    name: "nb-capture",
+    view: 16.0,
+    body: r#"<path d="M4 2.75h8a1.25 1.25 0 0 1 1.25 1.25v9.25L8 10.5l-5.25 2.75V4A1.25 1.25 0 0 1 4 2.75Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/>"#,
 };
 
 static MORE_ICON: Icon = Icon {
@@ -99,6 +105,7 @@ pub struct Notebook {
     pub shelf: Shelf,
     pub open: Option<i64>,
     pub editor: Option<Editor>,
+    pub capture: Option<CaptureEditor>,
     pub delete_confirm: Option<i64>,
     pub action_menu_open: bool,
     pub auto_open_first: bool,
@@ -124,6 +131,7 @@ impl Default for Notebook {
             shelf: Shelf::All,
             open: None,
             editor: None,
+            capture: None,
             delete_confirm: None,
             action_menu_open: false,
             auto_open_first: false,
@@ -161,6 +169,22 @@ pub struct Editor {
     pub discard_confirm: bool,
     pub error: Option<String>,
     initial: (Kind, TopicChoice, String, String, String, Vec<String>),
+}
+
+pub struct CaptureEditor {
+    pub url: TextEdit,
+    pub author: TextEdit,
+    pub title: TextEdit,
+    pub text: TextEdit,
+    pub error: Option<String>,
+}
+
+impl Default for CaptureEditor {
+    fn default() -> Self {
+        let mut text = TextEdit::new("");
+        text.focused = true;
+        Self { url: TextEdit::new(""), author: TextEdit::new(""), title: TextEdit::new(""), text, error: None }
+    }
 }
 
 impl Editor {
@@ -574,6 +598,44 @@ impl State {
         }
     }
 
+    pub fn notebook_start_capture(&mut self, tx: &mut Tx) {
+        self.nav.tab = crate::Tab::Notebook;
+        self.nav.open = None;
+        self.dismiss_menus();
+        if self.notebook.capture.is_none() {
+            self.notebook.capture = Some(CaptureEditor::default());
+        }
+        tx.focus_when_shown("nb-capture-text", false);
+    }
+
+    pub fn notebook_capture_save(&mut self) {
+        let Some(capture) = self.notebook.capture.as_mut() else { return };
+        let draft =
+            match PageDraft::from_capture(&capture.url.text, Some(&capture.author.text), Some(&capture.title.text), &capture.text.text)
+                .checked()
+            {
+                Ok(draft) => draft,
+                Err(error) => {
+                    capture.error = Some(crate::prose::capitalize_first(&error.to_string().replace('`', "")));
+                    return;
+                }
+            };
+        let title = draft.title.clone();
+        self.notebook.capture = None;
+        self.notebook.pending_open_created = true;
+        self.notebook_send(NotebookOp::Create(draft));
+        self.notebook.sync_tree_selection();
+        self.push_toast(
+            "notebook-captured",
+            ToastItem {
+                title: format!("Captured \"{title}\""),
+                description: Some("In the Library · captured".into()),
+                kind: ToastKind::Info,
+            },
+            Some(2.5),
+        );
+    }
+
     pub fn notebook_save(&mut self) {
         let Some(editor) = self.notebook.editor.as_mut() else { return };
         let draft = match editor.draft().checked() {
@@ -620,6 +682,9 @@ impl State {
     }
 
     pub fn notebook_escape(&mut self) -> bool {
+        if self.notebook.capture.take().is_some() {
+            return true;
+        }
         if self.notebook.action_menu_open {
             self.notebook.action_menu_open = false;
             return true;
@@ -719,6 +784,9 @@ pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, l
         .child(scroll_area);
 
     let toolbar = Toolbar::new().leading(toolbar_breadcrumb(s, p, k)).trailing(crate::widgets::curator_button(s, p, k));
+    if s.notebook.capture.is_some() {
+        capture_sheet(s, p, k, layer);
+    }
 
     SplitView::new(main_area)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, sidebar_view(s, p, k))
@@ -827,15 +895,22 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         .build(k)
         .key("nb-shelf-all");
 
-    let header = col()
-        .key("nb-sidebar-header")
-        .w_full()
-        .px(10.0)
-        .pt(4.0)
-        .pb(8.0)
-        .gap(8.0)
-        .child(search)
-        .child(col().w_full().gap(2.0).role("list").label("Library").child(new_row).child(all_row));
+    let header = col().key("nb-sidebar-header").w_full().px(10.0).pt(4.0).pb(8.0).gap(8.0).child(search).child(
+        col()
+            .w_full()
+            .gap(2.0)
+            .role("list")
+            .label("Library")
+            .child(
+                SidebarRow::new("Capture")
+                    .icon(&CAPTURE_ICON)
+                    .on_select(|s: &mut State, tx: &mut Tx| s.notebook_start_capture(tx))
+                    .build(k)
+                    .key("nb-capture"),
+            )
+            .child(new_row)
+            .child(all_row),
+    );
 
     let mut topics_head = SidebarHeader::new("Categories");
     if !topics.is_empty() {
@@ -1374,6 +1449,110 @@ enum MdAction {
     CodeBlock,
     Table,
     Rule,
+}
+
+fn capture_sheet(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
+    let Some(capture) = s.notebook.capture.as_ref() else { return };
+    let field = |label: &str, input: El| -> El {
+        col().w_full().gap(5.0).child(text(label.to_string()).font(style::LABEL).color(p.text_3)).child(input)
+    };
+    let url = text_input(&capture.url, style::CONTROL)
+        .key("nb-capture-url")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("https://…", p.text_3)
+        .caret(p.text, p.selection)
+        .label("Source URL")
+        .on_edit(|s: &mut State| s.notebook.capture.as_mut().map_or(&mut s.scratch_edit, |c| &mut c.url));
+    let author = text_input(&capture.author, style::CONTROL)
+        .key("nb-capture-author")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("@handle or name", p.text_3)
+        .caret(p.text, p.selection)
+        .label("Author")
+        .on_edit(|s: &mut State| s.notebook.capture.as_mut().map_or(&mut s.scratch_edit, |c| &mut c.author));
+    let title = text_input(&capture.title, style::CONTROL)
+        .key("nb-capture-title")
+        .single_line()
+        .w_full()
+        .color(p.text)
+        .placeholder("Optional title", p.text_3)
+        .caret(p.text, p.selection)
+        .label("Title")
+        .on_edit(|s: &mut State| s.notebook.capture.as_mut().map_or(&mut s.scratch_edit, |c| &mut c.title));
+    let text_el = auto_grow(
+        text_input(&capture.text, style::BODY)
+            .key("nb-capture-text")
+            .w_full()
+            .color(p.text)
+            .placeholder("Paste the guide, post, or notes…", p.text_3)
+            .caret(p.text, p.selection)
+            .label("Captured text")
+            .on_edit(|s: &mut State| s.notebook.capture.as_mut().map_or(&mut s.scratch_edit, |c| &mut c.text)),
+        4,
+        12,
+    );
+    let mut panel = col()
+        .key("nb-capture-sheet")
+        .role("dialog")
+        .label("Capture")
+        .w(560.0)
+        .padding(22.0)
+        .gap(14.0)
+        .radius(14.0)
+        .fill(p.card)
+        .border(1.0, p.hairline)
+        .shadow(18.0, 60.0, oklch(0.0, 0.0, 0.0).alpha(if p.dark { 0.5 } else { 0.18 }))
+        .transition(Transition::scale(0.97).combined(Transition::opacity()))
+        .modal(true, |s: &mut State| s.notebook.capture = None)
+        .child(text("Capture").font(style::TITLE).color(p.text))
+        .child(
+            text("Keep the source with the idea. Save it now; refine it or turn it into a skill later.")
+                .font(style::META)
+                .color(p.text_3)
+                .wrap(),
+        )
+        .child(field("Source URL", url))
+        .child(
+            row().w_full().gap(10.0).child(field("Author", author).grow(1.0).min_w(0.0)).child(field("Title", title).grow(1.0).min_w(0.0)),
+        )
+        .child(field("Text", text_el));
+    if let Some(error) = &capture.error {
+        panel = panel.child(text(error.clone()).font(style::META).color(k.c.danger.fg).wrap());
+    }
+    panel = panel.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .child(rune::spacer())
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|s: &mut State| s.notebook.capture = None)
+                    .build(k)
+                    .key("nb-capture-cancel"),
+            )
+            .child(
+                Button::new("Save to Library")
+                    .variant(ButtonVariant::Contrast)
+                    .on_press(|s: &mut State| s.notebook_capture_save())
+                    .build(k)
+                    .key("nb-capture-save"),
+            ),
+    );
+    layer.push(
+        el().key("nb-capture-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(p.scrim)
+            .center()
+            .transition(Transition::opacity())
+            .child(panel),
+    );
 }
 
 fn editor_view(nb: &Notebook, ed: &Editor, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {

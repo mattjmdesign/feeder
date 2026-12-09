@@ -122,6 +122,11 @@ fn feed_project_demo(s: &mut State) {
     s.nav.auto_open_first_project = true;
 }
 
+fn notebook_capture_demo(s: &mut State) {
+    s.nav.tab = Tab::Notebook;
+    s.notebook.capture = Some(crate::notebook::CaptureEditor::default());
+}
+
 fn tasks_done_demo(s: &mut State) {
     s.nav.tab = Tab::Tasks;
     s.planner.show_done = true;
@@ -165,6 +170,7 @@ pub fn scenes() -> &'static [Scene] {
         ("feed", |s| s.nav.tab = Tab::Feed),
         ("feed-project", feed_project_demo),
         ("notebook", |s| s.nav.tab = Tab::Notebook),
+        ("notebook-capture", notebook_capture_demo),
         ("notebook-page", |s| {
             s.nav.tab = Tab::Notebook;
             s.notebook.auto_open_first = true;

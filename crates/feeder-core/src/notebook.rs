@@ -334,6 +334,44 @@ impl PageDraft {
         Self { kind: Kind::Note, topic: None, title: title.into(), tags: Vec::new(), body: body.into() }
     }
 
+    pub fn from_capture(url: &str, author: Option<&str>, title: Option<&str>, text: &str) -> Self {
+        let url = url.trim();
+        let author = author.map(str::trim).filter(|author| !author.is_empty());
+        let text = text.trim();
+        let title = title
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                text.lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty() && !line.starts_with("http://") && !line.starts_with("https://"))
+                    .map(|line| line.trim_start_matches('#').trim().chars().take(100).collect::<String>())
+                    .filter(|line| !line.is_empty())
+            })
+            .or_else(|| {
+                url.strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .and_then(|rest| rest.split('/').next())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| "Captured note".to_string());
+        let source = if url.is_empty() {
+            None
+        } else if let Some(author) = author {
+            let author = author.strip_prefix('@').unwrap_or(author);
+            Some(format!("> Source: [{author}]({url})"))
+        } else {
+            Some(format!("> Source: <{url}>"))
+        };
+        let body = match source {
+            Some(source) if text.is_empty() => source,
+            Some(source) => format!("{source}\n\n{text}"),
+            None => text.to_string(),
+        };
+        Self { kind: Kind::Note, topic: None, title, tags: vec!["captured".to_string()], body }
+    }
+
     pub fn from_legacy(
         kind: Kind,
         topic: Option<String>,
@@ -1585,6 +1623,24 @@ mod tests {
         let everywhere = s.search_pages("deploy", &PageFilter::default(), 10).unwrap();
         assert!(everywhere.iter().any(|p| p.id == foreign.id));
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn capture_drafts_keep_source_and_a_short_title() {
+        let draft = PageDraft::from_capture("https://x.com/alice/status/1", Some("@alice"), None, "A useful guide\n\nMore detail.")
+            .checked()
+            .unwrap();
+        assert_eq!(draft.title, "A useful guide");
+        assert_eq!(draft.tags, ["captured"]);
+        assert!(draft.body.starts_with("> Source: [alice](https://x.com/alice/status/1)"), "{}", draft.body);
+
+        let url_only = PageDraft::from_capture("https://example.com/guide", None, None, "").checked().unwrap();
+        assert_eq!(url_only.title, "example.com");
+        assert_eq!(url_only.body, "> Source: <https://example.com/guide>");
+
+        let plain = PageDraft::from_capture("", None, Some("My title"), "Text").checked().unwrap();
+        assert_eq!(plain.title, "My title");
+        assert_eq!(plain.body, "Text");
     }
 
     #[test]

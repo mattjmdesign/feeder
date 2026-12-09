@@ -131,6 +131,29 @@ enum Command {
         #[command(subcommand)]
         action: Option<notebook::NotebookCmd>,
     },
+    #[command(about = "Save a link or pasted guide into the Library as a captured note.")]
+    Capture {
+        #[arg(help = "Source URL. Detected from the text when omitted.")]
+        #[arg(long)]
+        url: Option<String>,
+        #[arg(help = "Title. Defaults to the first line of the text or the URL host.")]
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(help = "Author or handle shown in the source line.")]
+        #[arg(long)]
+        author: Option<String>,
+        #[arg(help = "The pasted text or guide. Omit to read it from stdin.")]
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(help = "Extra Library tags. `captured` is always added.")]
+        #[arg(long, value_delimiter = ',')]
+        tag: Vec<String>,
+        #[arg(help = "Project to file it under. Defaults to the current folder's project.")]
+        #[arg(short, long)]
+        project: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
     #[command(about = "Flag Notebook knowledge that is missing, wrong or outdated for Curator to review.")]
     Flag {
         #[arg(help = "What's missing or wrong.")]
@@ -482,6 +505,9 @@ fn run(command: Command) -> CliResult<()> {
         Command::Notebook { action } => {
             let author = agent_from_env().unwrap_or_else(|| feeder_core::HUMAN_AUTHOR.to_string());
             notebook::run(&store, action, &author)
+        }
+        Command::Capture { url, title, author, text, tag, project, json } => {
+            notebook::capture(&store, notebook::CaptureArgs { url, title, author, text, tag, project, json })
         }
         Command::Skills { action } => skills::run(&store, action),
         Command::Flag { note, update, kind, page, suggest, suggest_file, project, shared, agent, json } => {

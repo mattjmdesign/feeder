@@ -51,6 +51,17 @@ In the app:
   callouts, code blocks, tables, and interactive checklists. Agents search it before they start debugging.
 - **⌘K** jumps to any project, update or library note.
 
+### Capture a link or guide
+
+Press **⌘⇧V** from anywhere in Feeder, or choose **Capture** in the Library sidebar, to paste a link, a post or a guide. Add the source URL and author, save it, and Feeder writes a Library note tagged `captured` with the source at the top. Refine it later, or ask Curator to turn related captures into a skill.
+
+From a terminal or a Shortcut:
+
+```sh
+feeder capture --url "https://x.com/…" --author "@name" --text "The guide…"
+pbpaste | feeder capture --url "https://x.com/…"
+```
+
 ### Curator
 
 The **Feed** records what happened. The **Library** keeps what you'll want to know next time.

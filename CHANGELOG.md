@@ -3,6 +3,12 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.31
+
+- **Capture a link or guide into the Library.** Press **⌘⇧V** anywhere in Feeder, or choose **Capture** in the Library sidebar, paste a post or article, add its source URL and author, and save. Feeder writes a Library note tagged `captured` with the source at the top.
+- **Capture from a Shortcut or terminal.** `feeder capture --url … --author … --text …` does the same thing; `pbpaste | feeder capture --url …` reads the text from stdin. This is the path an X bookmarks sync will use later.
+- **Refine or promote later.** Captured notes are ordinary Library notes, so you can edit them, tag them, link them, or ask Curator to turn related captures into a skill.
+
 ## 0.5.30
 
 - **Claude Desktop and Claude chat can read your skills.** When an agent there opened a Feeder skill, it saw only the skill's file list and none of its instructions. Skills now come through in full in every tool, so agents can actually follow them.
