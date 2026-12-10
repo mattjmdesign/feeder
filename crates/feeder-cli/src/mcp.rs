@@ -14,7 +14,6 @@ mod gardener;
 mod health;
 mod library;
 mod protocol;
-mod relay;
 mod resources;
 mod skills;
 
@@ -165,7 +164,6 @@ fn agent_instructions() -> String {
          Skills: If asked to check Feeder for skills, call `list_skills` with the task in `query`. \
          Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch files with `read_skill_file` by relative path or skill:// URI. \
          Omit `query` to browse packages. Continue without a skill if none fits.\n\n\
-         Relay: \"relay/sync my tasks or calendar\" means call `add_tasks` or `add_calendar_events` now, without asking; then `get_workspace`. Mirror only.\n\n\
          Keep secrets and keys out of Feeder."
     )
 }
@@ -384,7 +382,6 @@ impl Server {
                 "everyday agents cannot edit shared Library notes directly; use `flag_knowledge` with a draft in `suggestion`".into(),
             ))),
             (Role::Agent, _) if feed::has_tool(name) => Ok(tool_result(self.feed_call(name, &args))),
-            (Role::Agent, _) if relay::has_tool(name) => Ok(tool_result(self.relay_call(name, &args))),
             (Role::Agent, _) if skills::has_tool(name) => Ok(tool_result(self.skills_call(name, &args))),
             (Role::Agent, _) if health::has_tool(name) => Ok(tool_result(self.health_call(name, &args))),
             (Role::Agent, _) => Err((-32602, format!("unknown tool: {name}; call tools/list to see available tools"))),
@@ -418,7 +415,6 @@ fn all_tools() -> Value {
     list.extend(library::tools());
     list.extend(skills::tools());
     list.extend(health::tools());
-    list.extend(relay::tools());
     Value::Array(list)
 }
 
@@ -530,7 +526,7 @@ mod tests {
 
         let listed = server.handle(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} })).unwrap();
         let tools = listed.pointer("/result/tools").and_then(Value::as_array).unwrap();
-        assert_eq!(tools.len(), 20);
+        assert_eq!(tools.len(), 17);
         let serialized_len = serde_json::to_string(tools).unwrap().len();
         let initial = serialized_len + instructions.len();
         assert!(
@@ -977,9 +973,6 @@ mod tests {
                 "skills_status",
                 "manage_skills",
                 "connection_health",
-                "add_tasks",
-                "add_calendar_events",
-                "get_workspace",
             ]
         );
 

@@ -18,7 +18,6 @@ mod store;
 mod test_support;
 mod time;
 mod update;
-mod workspace;
 
 pub use agent::{agent_display_name, agent_from_env};
 pub use detect::{
@@ -47,16 +46,11 @@ pub use store::{
     PendingAttention, Project, ProjectSummary, Pulse, Reply, Store, TodoItem, data_dir, ensure_column, image_dimensions,
     media_kind_for_path, normalize_todo_title,
 };
-pub use time::{LocalTime, ago, day_key, day_label, local_day_start, local_time, now_ms, parse_timestamp, relative_time};
+pub use time::{LocalTime, ago, day_key, day_label, local_time, now_ms, parse_timestamp, relative_time};
 pub use update::{
     AttentionKind, MAX_CHARS, MAX_PARAGRAPHS, UpdateError, extract_block, parse_attention, reject_control_chars, terminal_text,
     update_blocks, validate_body,
 };
-pub use workspace::{
-    CalendarEvent, EventOutcome, MAX_RELAY_SOURCE_CHARS, MAX_RELAY_TEXT_CHARS, MAX_RELAY_TITLE_CHARS, NewCalendarEvent, NewTask,
-    ReplaceWindow, Task, TaskStatus, WindowReplaced,
-};
-
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]

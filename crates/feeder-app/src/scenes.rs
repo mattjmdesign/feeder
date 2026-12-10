@@ -127,11 +127,6 @@ fn notebook_capture_demo(s: &mut State) {
     s.notebook.capture = Some(crate::notebook::CaptureEditor::default());
 }
 
-fn tasks_done_demo(s: &mut State) {
-    s.nav.tab = Tab::Tasks;
-    s.planner.show_done = true;
-}
-
 pub type Scene = (&'static str, fn(&mut State));
 
 pub fn scenes() -> &'static [Scene] {
@@ -177,9 +172,6 @@ pub fn scenes() -> &'static [Scene] {
         }),
         ("curator", |s| s.nav.tab = Tab::Curator),
         ("skills", |s| s.nav.tab = Tab::Skills),
-        ("tasks", |s| s.nav.tab = Tab::Tasks),
-        ("tasks-done", tasks_done_demo),
-        ("calendar", |s| s.nav.tab = Tab::Calendar),
         ("skills-design", skills_design_demo),
         ("skills-activity", skills_activity_demo),
         ("skills-detail", |s| skills_detail_demo(s, None)),

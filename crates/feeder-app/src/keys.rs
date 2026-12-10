@@ -101,7 +101,7 @@ fn early_shortcuts(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         && !s.nav.settings_open
         && s.lightbox.open.is_none()
         && s.nav.delete_confirm.is_none()
-        && let Some(tab) = ['1', '2', '3', '4', '5'].iter().position(|c| e.is_command(*c)).map(|i| Tab::ALL[i])
+        && let Some(tab) = ['1', '2', '3', '4'].iter().position(|c| e.is_command(*c)).map(|i| Tab::ALL[i])
     {
         if tab == Tab::Curator {
             if s.nav.open.is_some() {
@@ -244,9 +244,6 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Skills && s.nav.open.is_none() && s.skills_escape() {
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && crate::planner::is_planner(s.nav.tab) && s.nav.open.is_none() && s.planner_escape() {
         return true;
     }
     if matches!(e.key, Key::Escape) && s.editors.editing_update.is_some() {

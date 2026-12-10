@@ -570,8 +570,6 @@ pub enum PaletteAction {
     OpenProject(i64),
     OpenUpdate(i64, i64),
     GoFeed,
-    GoTasks,
-    GoCalendar,
     GoNotebook,
     GoCurator,
     GoSkills,
@@ -626,11 +624,9 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
     }
     let commands = [
         (PaletteAction::GoFeed, "Go to Feed", "Projects and active updates · ⌘1"),
-        (PaletteAction::GoTasks, "Go to Tasks", "Planner tasks across your sources · ⌘2"),
-        (PaletteAction::GoCalendar, "Go to Calendar", "This week's schedule in Planner"),
-        (PaletteAction::GoNotebook, "Go to Library", "Lessons learned across projects · ⌘3"),
-        (PaletteAction::GoSkills, "Go to Skills", "Shared skills across your agent tools · ⌘4"),
-        (PaletteAction::GoCurator, "Go to Curator", "Ask questions or review flags · ⌘5"),
+        (PaletteAction::GoNotebook, "Go to Library", "Lessons learned across projects · ⌘2"),
+        (PaletteAction::GoSkills, "Go to Skills", "Shared skills across your agent tools · ⌘3"),
+        (PaletteAction::GoCurator, "Go to Curator", "Ask questions or review flags · ⌘4"),
         (PaletteAction::MarkAllRead, "Mark All Read", "Clear unseen project dots"),
         (
             PaletteAction::ToggleArchived,
@@ -714,8 +710,6 @@ fn execute_palette_action(s: &mut State, action: &PaletteAction, tx: &mut Tx) {
         PaletteAction::OpenProject(id) => s.open_project(*id),
         PaletteAction::OpenUpdate(pid, uid) => s.open_project_at(*pid, Some(*uid)),
         PaletteAction::GoFeed => s.select_tab(Tab::Feed, tx),
-        PaletteAction::GoTasks => s.select_tab(Tab::Tasks, tx),
-        PaletteAction::GoCalendar => s.select_tab(Tab::Calendar, tx),
         PaletteAction::GoNotebook => s.select_tab(Tab::Notebook, tx),
         PaletteAction::GoCurator => s.open_curator(tx),
         PaletteAction::GoSkills => s.select_tab(Tab::Skills, tx),

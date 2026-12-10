@@ -91,9 +91,8 @@ pub fn open_agent_setup(s: &mut State, _tx: &mut Tx) {
 }
 
 pub fn tabs(s: &State, k: &Kit) -> El {
-    let labels: Vec<&str> = Tab::PRIMARY.iter().map(|t| if *t == Tab::Tasks { "Planner" } else { t.label() }).collect();
-    let current = if crate::planner::is_planner(s.nav.tab) { Tab::Tasks } else { s.nav.tab };
-    SegmentedControl::new(&labels, Tab::PRIMARY.iter().position(|t| *t == current))
+    let labels: Vec<&str> = Tab::PRIMARY.iter().map(|t| t.label()).collect();
+    SegmentedControl::new(&labels, Tab::PRIMARY.iter().position(|t| *t == s.nav.tab))
         .label("View")
         .fit()
         .on_pick(|s: &mut State, i: usize, tx: &mut Tx| s.select_tab(Tab::PRIMARY.get(i).copied().unwrap_or_default(), tx))
@@ -103,7 +102,6 @@ pub fn tabs(s: &State, k: &Kit) -> El {
 pub fn app_nav(s: &State, k: &Kit) -> El {
     let tab = s.nav.tab;
     let on_feed = tab == Tab::Feed && s.nav.open.is_none() && s.nav.home_filter == crate::HomeFilter::All;
-    let in_planner = crate::planner::is_planner(tab);
 
     let mut feed = SidebarRow::new("Feed")
         .icon(&crate::timeline::ALL_ACTIVITY_ICON)
@@ -114,42 +112,13 @@ pub fn app_nav(s: &State, k: &Kit) -> El {
         feed = feed.badge(unseen.to_string());
     }
 
-    let mut planner =
-        SidebarRow::new("Planner").icon(&crate::planner::PLANNER_ICON).on_select(|s: &mut State, tx: &mut Tx| s.select_tab(Tab::Tasks, tx));
-    let open_tasks = s.planner.open_tasks();
-    if !in_planner && open_tasks > 0 {
-        planner = planner.badge(open_tasks.to_string());
-    }
-
-    let mut list = col()
+    let list = col()
         .key("app-nav")
         .w_full()
         .gap(2.0)
         .role("list")
         .label("Go to")
         .child(feed.build(k).key("nav-feed"))
-        .child(planner.build(k).key("nav-planner"));
-    if in_planner {
-        let mut tasks = SidebarRow::new("Tasks")
-            .icon(&crate::planner::TASKS_ICON)
-            .depth(1)
-            .selected(tab == Tab::Tasks)
-            .on_select(|s: &mut State, tx: &mut Tx| s.select_tab(Tab::Tasks, tx));
-        if open_tasks > 0 {
-            tasks = tasks.badge(open_tasks.to_string());
-        }
-        let mut calendar = SidebarRow::new("Calendar")
-            .icon(&crate::planner::CALENDAR_ICON)
-            .depth(1)
-            .selected(tab == Tab::Calendar)
-            .on_select(|s: &mut State, tx: &mut Tx| s.select_tab(Tab::Calendar, tx));
-        let today = s.planner.events_on(feeder_core::day_key(s.now));
-        if today > 0 {
-            calendar = calendar.badge(today.to_string());
-        }
-        list = list.child(tasks.build(k).key("nav-tasks")).child(calendar.build(k).key("nav-calendar"));
-    }
-    list = list
         .child(
             SidebarRow::new("Library")
                 .icon(&crate::notebook::NOTES_ICON)

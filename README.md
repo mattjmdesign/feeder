@@ -44,11 +44,12 @@ An update can include up to 8 screenshots or short clips as an interactive carou
 
 In the app:
 
-- **Home** (⌘1) shows every project. A ring means an agent is working on it right now.
-- **Feed** (⌘2) shows updates from every project in one list. ⌘F searches the current view (Feed,
-  an open project, or Library).
-- **Library** (⌘3) holds freeform Markdown notes and engineering lessons across projects, with
+- **Feed** (⌘1) shows every project and its orb on the Home screen, then updates from every project
+  in one list. A ring means an agent is working on that project right now. ⌘F searches the current
+  view (Feed, an open project, or Library).
+- **Library** (⌘2) holds freeform Markdown notes and engineering lessons across projects, with
   callouts, code blocks, tables, and interactive checklists. Agents search it before they start debugging.
+- **Skills** (⌘3) shows the skills shared with your agent tools.
 - **⌘K** jumps to any project, update or library note.
 
 ### Capture a link or guide

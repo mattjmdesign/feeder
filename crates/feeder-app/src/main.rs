@@ -15,7 +15,6 @@ mod notebook;
 #[cfg(target_os = "macos")]
 mod notify;
 mod orb;
-mod planner;
 mod prose;
 mod scenes;
 mod skills;
@@ -62,13 +61,11 @@ pub enum Tab {
     Notebook,
     Curator,
     Skills,
-    Tasks,
-    Calendar,
 }
 
 impl Tab {
-    pub const PRIMARY: [Tab; 4] = [Tab::Feed, Tab::Tasks, Tab::Notebook, Tab::Skills];
-    pub const ALL: [Tab; 5] = [Tab::Feed, Tab::Tasks, Tab::Notebook, Tab::Skills, Tab::Curator];
+    pub const PRIMARY: [Tab; 3] = [Tab::Feed, Tab::Notebook, Tab::Skills];
+    pub const ALL: [Tab; 4] = [Tab::Feed, Tab::Notebook, Tab::Skills, Tab::Curator];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -76,8 +73,6 @@ impl Tab {
             Tab::Notebook => "Library",
             Tab::Curator => "Curator",
             Tab::Skills => "Skills",
-            Tab::Tasks => "Tasks",
-            Tab::Calendar => "Calendar",
         }
     }
 }
@@ -269,7 +264,6 @@ pub struct State {
     pub feed_pane: PaneState,
     pub notebook: notebook::Notebook,
     pub skills: skills::Skills,
-    pub planner: planner::Planner,
     curator_sign_in: curator_sign_in::SignIn,
     pub curator: curator_settings::Curator,
     window_visible: bool,
@@ -324,7 +318,6 @@ impl State {
             feed_pane: PaneState::new(252.0).range(200.0, 360.0),
             notebook: notebook::Notebook::default(),
             skills: skills::Skills::default(),
-            planner: planner::Planner::default(),
             curator_sign_in: curator_sign_in::SignIn::default(),
             curator: curator_settings::Curator::load(),
             window_visible: true,
@@ -426,8 +419,6 @@ impl State {
         self.skills.close_file_browser();
         self.skills.manage_menu = None;
         self.curator.close_picker();
-        self.planner.event_menu = None;
-        self.planner.task_menu = None;
     }
 
     pub fn has_active_pulse(&self) -> bool {
@@ -970,7 +961,6 @@ impl State {
             return true;
         }
         match failed {
-            watch::FailedWrite::Task { .. } => self.planner.composer.is_some(),
             watch::FailedWrite::Rename { project_id, .. } => self.nav.open != Some(*project_id),
             watch::FailedWrite::Brief { project_id, .. } => self.nav.open != Some(*project_id),
             _ => false,
@@ -1005,14 +995,6 @@ impl State {
                 edit.focused = true;
                 self.editors.editing = Some(edit);
                 Some("rename".to_string())
-            }
-            watch::FailedWrite::Task { title, status } => {
-                self.planner.composer = Some(status);
-                self.planner.draft = TextEdit::new(&title);
-                self.planner.source = None;
-                self.planner.task_menu = None;
-                self.nav.tab = Tab::Tasks;
-                Some("planner-task-draft".to_string())
             }
             watch::FailedWrite::CreatePage(draft) => {
                 self.notebook.pending_open_created = false;
@@ -1076,7 +1058,6 @@ impl State {
             Tab::Skills => {
                 self.skills.reset_to_all();
             }
-            Tab::Tasks | Tab::Calendar => {}
         }
         self.sync_search();
         instant
@@ -1397,9 +1378,6 @@ impl State {
         if let Some(suggestion) = snap.skill_suggestion {
             self.skills.set_suggestion(suggestion);
         }
-        if let Some(workspace) = snap.workspace {
-            self.planner.set_data(workspace);
-        }
         if let Some(pages) = snap.pages {
             self.notebook.set_pages(pages);
             if self.notebook.open.is_some_and(|id| self.notebook.page(id).is_none()) {
@@ -1561,8 +1539,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         gardener::shell_view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Skills {
         skills::view(s, &p, &k, inset, reduced_motion, &mut layer)
-    } else if s.nav.open.is_none() && planner::is_planner(s.nav.tab) {
-        planner::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if show_onboarding {
         let header = chrome::bar(s, &p, &k, inset, el(), Some(widgets::tabs(s, &k)));
         let page = home::onboarding_or_empty(s, &p, &k);
@@ -1819,7 +1795,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feeder_core::{Orb, Project, TaskStatus};
+    use feeder_core::{Orb, Project};
 
     fn sample_summary(id: i64, slug: &str, name: &str) -> ProjectSummary {
         ProjectSummary {
@@ -1889,28 +1865,6 @@ mod tests {
         assert!(!s.needs_failed_retry(&failed));
         assert_eq!(s.restore_draft(failed, error).as_deref(), Some("reply-input-11"));
         assert_eq!(s.editors.reply_draft.text, "second draft");
-    }
-
-    #[test]
-    fn a_failed_task_title_comes_back_into_the_composer() {
-        let mut s = State::new();
-        let failed = watch::FailedWrite::Task { title: "Ship the fix".into(), status: TaskStatus::Doing };
-        assert!(!s.needs_failed_retry(&failed));
-        assert_eq!(s.restore_draft(failed, None).as_deref(), Some("planner-task-draft"));
-        assert_eq!(s.planner.composer, Some(TaskStatus::Doing));
-        assert_eq!(s.planner.draft.text, "Ship the fix");
-        assert_eq!(s.nav.tab, Tab::Tasks);
-    }
-
-    #[test]
-    fn a_failed_task_waits_while_another_task_draft_is_open() {
-        let mut s = State::new();
-        s.planner.composer = Some(TaskStatus::Todo);
-        s.planner.draft = TextEdit::new("still typing this one");
-        let failed = watch::FailedWrite::Task { title: "older attempt".into(), status: TaskStatus::Doing };
-        assert!(s.needs_failed_retry(&failed));
-        assert_eq!(s.planner.draft.text, "still typing this one");
-        assert_eq!(s.planner.composer, Some(TaskStatus::Todo));
     }
 
     #[test]
