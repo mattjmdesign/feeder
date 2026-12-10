@@ -19,6 +19,7 @@ use crate::profile;
 use crate::{ChatOpening, StoredEvent};
 use feeder_core::gardener::{Backend, Event, Scope, SessionMode, ToolCall, clip};
 use feeder_core::path::{bundled_feeder, feeder_binary};
+use feeder_core::setup::toml_string;
 use feeder_core::{Error, Result, Store, data_dir};
 
 pub fn demo_events() -> Vec<Event> {
@@ -521,38 +522,24 @@ impl Inner {
                 return;
             }
             let crashed = !status.is_ok_and(|status| status.is_some_and(|s| s.success()));
+            let already_reported = needs_sign_in || stream_error.is_some();
+            let error = stream_end_error(inner.backend, crashed, turn_done, needs_sign_in, stream_error, &stderr);
             match inner.backend {
                 Backend::ClaudeCode => {
-                    let already_reported = needs_sign_in || stream_error.is_some();
-                    let error = if needs_sign_in {
-                        Some(format!("{} isn't signed in", inner.backend.label()))
-                    } else if stream_error.is_some() {
-                        stream_error
-                    } else {
-                        crashed.then(|| last_lines(&stderr))
-                    };
-                    if !already_reported && let Some(e) = &error {
-                        inner.forward(failure(e.clone()));
+                    if !already_reported && let Some(why) = &error {
+                        inner.forward(failure(why.clone()));
                     }
                     inner.end(error.as_deref());
                 }
-                Backend::Codex if crashed || !turn_done => {
-                    let already_reported = needs_sign_in || stream_error.is_some();
-                    let error = if needs_sign_in {
-                        format!("{} isn't signed in", inner.backend.label())
-                    } else if let Some(why) = stream_error {
-                        why
-                    } else if crashed {
-                        last_lines(&stderr)
-                    } else {
-                        "Codex exited before finishing its answer".into()
-                    };
-                    if !already_reported {
-                        inner.forward(failure(error.clone()));
+                Backend::Codex => match &error {
+                    Some(why) => {
+                        if !already_reported {
+                            inner.forward(failure(why.clone()));
+                        }
+                        inner.end(Some(why.as_str()));
                     }
-                    inner.end(Some(&error));
-                }
-                Backend::Codex => inner.forward(Event::TurnFinished),
+                    None => inner.forward(Event::TurnFinished),
+                },
                 Backend::OpenCode | Backend::Antigravity => unreachable!("ACP has its own transport"),
             }
         });
@@ -728,16 +715,24 @@ fn last_lines(stderr: &str) -> String {
     non_empty_last_lines(stderr).unwrap_or_else(|| "the CLI stopped unexpectedly".into())
 }
 
-fn toml_string(s: &str) -> String {
-    let escaped: String = s
-        .chars()
-        .flat_map(|c| match c {
-            '"' => vec!['\\', '"'],
-            '\\' => vec!['\\', '\\'],
-            c => vec![c],
-        })
-        .collect();
-    format!("\"{escaped}\"")
+fn stream_end_error(
+    backend: Backend,
+    crashed: bool,
+    turn_done: bool,
+    needs_sign_in: bool,
+    stream_error: Option<String>,
+    stderr: &str,
+) -> Option<String> {
+    if needs_sign_in {
+        return Some(format!("{} isn't signed in", backend.label()));
+    }
+    if let Some(why) = stream_error {
+        return Some(why);
+    }
+    if crashed {
+        return Some(last_lines(stderr));
+    }
+    (!turn_done).then(|| format!("{} exited before finishing its answer", backend.label()))
 }
 
 struct Scratch(PathBuf);
@@ -856,8 +851,12 @@ mod tests {
     }
 
     #[test]
-    fn toml_strings_escape_quotes_and_backslashes() {
-        assert_eq!(toml_string(r#"/Users/a "b"\c"#), r#""/Users/a \"b\"\\c""#);
+    fn toml_paths_quote_without_leaking_control_characters() {
+        assert_eq!(toml_string(r#"/Users/a "b"\c"#), r#"'/Users/a "b"\c'"#);
+        assert_eq!(toml_string("a'b"), r#""a'b""#);
+        let newline = toml_string("a\nb");
+        assert_eq!(newline, r#""a\nb""#);
+        assert!(!newline.contains('\n'));
     }
 
     #[test]
@@ -868,6 +867,28 @@ mod tests {
         let tail = stderr_tail(output.as_bytes());
         assert!(tail.len() <= STDERR_CHARS * 4);
         assert!(tail.ends_with("last diagnostic"));
+    }
+
+    #[test]
+    fn a_clean_exit_before_the_turn_ends_fails_the_run_for_both_backends() {
+        let cases = [
+            (Backend::ClaudeCode, false, true, false, None, "", None),
+            (Backend::Codex, false, true, false, None, "", None),
+            (Backend::ClaudeCode, false, false, false, None, "", Some("Claude Code exited before finishing its answer")),
+            (Backend::Codex, false, false, false, None, "", Some("Codex exited before finishing its answer")),
+            (Backend::ClaudeCode, true, false, false, None, "boom\nlast line", Some("boom last line")),
+            (Backend::Codex, true, false, false, None, "", Some("the CLI stopped unexpectedly")),
+            (Backend::Codex, false, false, true, None, "", Some("Codex isn't signed in")),
+            (Backend::ClaudeCode, true, false, false, Some("The provider stopped".into()), "boom", Some("The provider stopped")),
+            (Backend::ClaudeCode, false, false, true, Some("The provider stopped".into()), "", Some("Claude Code isn't signed in")),
+        ];
+        for (backend, crashed, turn_done, needs_sign_in, stream_error, stderr, expected) in cases {
+            assert_eq!(
+                stream_end_error(backend, crashed, turn_done, needs_sign_in, stream_error, stderr).as_deref(),
+                expected,
+                "{backend:?} crashed={crashed} turn_done={turn_done} needs_sign_in={needs_sign_in}"
+            );
+        }
     }
 
     #[test]

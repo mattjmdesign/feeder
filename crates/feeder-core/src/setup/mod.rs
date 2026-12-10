@@ -148,7 +148,7 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn toml_string(value: &str) -> String {
+pub fn toml_string(value: &str) -> String {
     if value.contains('\'') || value.chars().any(char::is_control) {
         serde_json::to_string(value).unwrap_or_default()
     } else {

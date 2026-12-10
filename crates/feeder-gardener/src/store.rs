@@ -701,6 +701,51 @@ mod tests {
     }
 
     #[test]
+    fn continuing_a_chat_starts_its_segment_with_a_fresh_storage_budget() {
+        let t = temp_store("chat-continue-small");
+        let s = &t.store;
+        let first = s
+            .claim_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Ask, Some(ChatOpening::Message("Original question")))
+            .expect("start chat");
+        let mut recorder = Recorder::new(writer_store(&t.dir), first).expect("recorder");
+        recorder.record(StoredEvent::Event(Event::Text("Original reply".into()))).expect("save reply");
+        recorder.record(StoredEvent::Event(Event::TurnFinished)).expect("finish original turn");
+        recorder.finish(None, None).expect("finish original run");
+        let history = s.curator_chat_events(first).expect("read original history");
+
+        let run_id = s
+            .claim_curator_run(
+                Backend::Codex,
+                Scope::Notebook,
+                SessionMode::Ask,
+                Some(ChatOpening::Continue { from: first, message: "Follow-up" }),
+            )
+            .expect("continue chat");
+        let (count, truncated): (i64, bool) = s
+            .connection()
+            .query_row("SELECT event_count, truncated FROM curator_chats WHERE run_id = ?1", [run_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("read segment counters");
+        assert_eq!(count, 1, "the continued segment counts only its own question");
+        assert!(!truncated, "the continued segment starts uncapped");
+
+        let mut recorder = Recorder::new(writer_store(&t.dir), run_id).expect("recorder");
+        recorder.record(StoredEvent::Event(Event::Text("Answer".into()))).expect("save follow-up reply");
+        recorder.record(StoredEvent::Event(Event::TurnFinished)).expect("finish follow-up turn");
+        recorder.finish(None, None).expect("finish continued run");
+        let replay = s.curator_chat_events(run_id).expect("replay continued chat");
+        assert!(replay.starts_with(&history), "all earlier events remain intact");
+        assert_eq!(
+            &replay[history.len()..],
+            &[
+                StoredEvent::You("Follow-up".into()),
+                StoredEvent::Event(Event::Text("Answer".into())),
+                StoredEvent::Event(Event::TurnFinished),
+                StoredEvent::Event(Event::Ended),
+            ]
+        );
+    }
+
+    #[test]
     fn deleting_history_preserves_note_edits_and_accepts_legacy_runs() {
         use feeder_core::{Curation, FlagKind, FlagStatus, Kind, NewFlag, PageDraft, Provenance};
 

@@ -36,7 +36,9 @@ each caller:
   separate budgets and are also secret-scanned.
 - A skill is walked with a bounded, symlink-checked traversal capped at 512 files and 16 MiB. Every
   file read through `read_skill_file` is canonicalized and must stay inside that skill's folder.
-- An id that is expected to exist returns `NotFound`, never a silent success.
+- An id that is expected to exist returns `NotFound`, never a silent success. `finish_gardener_run` is
+  the exception: it is idempotent, so a run that is already finished or missing is left unchanged and
+  the call succeeds.
 
 ## Transactions
 
@@ -58,10 +60,11 @@ read, helped note or flag rolls the whole post back. Callbacks must not start an
 
 `Store::open` runs `migrate_core`, `notebook::migrate`, `knowledge::migrate` and `skills::migrate` when
 `PRAGMA user_version` is below `SCHEMA_VERSION`; changing the shape of a core table must bump
-`SCHEMA_VERSION`. Curator storage is created lazily by `feeder_gardener::migrate` (and
-`GardenerStore::new`) on first use, in its own immediate transaction, and uses `pragma_table_info`
-checks to add columns to existing tables. A caller must migrate before reading `gardener_runs`,
-`curator_chats` or `curator_flag_dismissals`. Opening a store also sets `PRAGMA foreign_keys = ON`,
+`SCHEMA_VERSION`. Curator storage is created lazily by `feeder_gardener::migrate` and
+`GardenerStore::new` on first use, in its own immediate transaction, and uses `pragma_table_info`
+checks to add columns to existing tables. Every `GardenerStoreExt` method runs that migration before
+it touches `gardener_runs`, `curator_chats` or `curator_flag_dismissals`, so callers that go through
+the trait need no migration of their own. Opening a store also sets `PRAGMA foreign_keys = ON`,
 a five-second busy timeout, and WAL when a core migration is needed.
 
 Skill files are written to a staging folder inside the skills root and swapped into place with a
@@ -83,8 +86,10 @@ invariant checks with messages:
 - the media carousel index is bounded by `card_slide_index`, which clamps to the slide count;
 - the map layout cache expects the value it has just built.
 
-`unwrap` and `expect` are otherwise confined to tests. A lock is never held across `.await` or a
-subprocess wait; the process helpers in `process.rs` keep lock scopes to the state they protect.
+`unwrap` and `expect` are otherwise confined to tests. No lock is held across a provider turn. The
+child slot is the one lock held across a subprocess wait: the Curator monitor keeps it while
+`terminate_group` reaps the child, so a session cannot start a second provider until the first has
+stopped. The process helpers in `process.rs` otherwise keep lock scopes to the state they protect.
 
 `unsafe` is limited to process control, `openat` file walking, `localtime_r` and the Objective-C
 bridges. Each function and its justification is listed in `AGENTS.md`; keep that register in sync

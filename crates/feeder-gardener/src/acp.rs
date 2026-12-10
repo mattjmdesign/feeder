@@ -8,6 +8,8 @@ use serde_json::{Value, json};
 use feeder_core::gardener::{Backend, Event, SessionMode, ToolCall};
 use feeder_core::{Error, Result};
 
+const FEEDER_TOOL_PREFIXES: [&str; 3] = ["feeder_", "mcp__feeder__", "mcp_feeder_"];
+
 pub(super) fn check_version(backend: Backend, status: Option<ExitStatus>, version: &str) -> Result<()> {
     let minimum = match backend {
         Backend::OpenCode => (2, 3, 2),
@@ -415,19 +417,17 @@ impl State {
 }
 
 fn check_config_response(message: &Value, setting: &str) -> Result<Vec<Action>> {
-    if let Some(error) = message.get("error") {
-        if error["code"].as_i64() == Some(-32601) {
-            return Ok(vec![Action::Emit(Event::Notice(format!("This provider doesn't support a custom {setting}; using its default.")))]);
-        }
-        let detail = error["message"].as_str().unwrap_or("The provider rejected the Curator model or thinking setting");
+    let Some(error) = message.get("error") else { return Ok(Vec::new()) };
+    if setting == "model" && error["code"].as_i64() != Some(-32601) {
+        let detail = error["message"].as_str().unwrap_or("The provider rejected the Curator model");
         return Err(Error::Invalid(detail.to_string()));
     }
-    Ok(Vec::new())
+    Ok(vec![Action::Emit(Event::Notice(format!("This provider doesn't accept that {setting}; using its default.")))])
 }
 
 fn tool_name(call: &Value, mode: SessionMode) -> Option<&'static str> {
     ["name", "title"].into_iter().filter_map(|key| call[key].as_str()).find_map(|name| {
-        let name = ["feeder_", "mcp__feeder__", "mcp_feeder_"].into_iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
+        let name = FEEDER_TOOL_PREFIXES.into_iter().find_map(|prefix| name.strip_prefix(prefix)).unwrap_or(name);
         mode.mcp_tools().iter().copied().find(|&tool| tool == name)
     })
 }
@@ -441,7 +441,7 @@ fn allowed_feeder_permission(params: &Value, active_session: Option<&str>, mode:
         return false;
     }
     let Some(raw_name) = call["name"].as_str() else { return false };
-    let Some(stripped) = ["feeder_", "mcp__feeder__", "mcp_feeder_"].into_iter().find_map(|prefix| raw_name.strip_prefix(prefix)) else {
+    let Some(stripped) = FEEDER_TOOL_PREFIXES.into_iter().find_map(|prefix| raw_name.strip_prefix(prefix)) else {
         return false;
     };
     mode.mcp_tools().contains(&stripped)
@@ -662,9 +662,9 @@ mod tests {
             state.receive(&json!({ "id": 3, "error": { "code": -32601, "message": "not implemented" } }), mode, cwd, &tools, "hi").unwrap();
         assert!(
             actions.iter().any(
-                |action| matches!(action, Action::Emit(Event::Notice(text)) if text.contains("custom model") && text.contains("default"))
+                |action| matches!(action, Action::Emit(Event::Notice(text)) if text.contains("that model") && text.contains("default"))
             ),
-            "a -32601 config response is reported instead of being dropped"
+            "an unsupported method for a config response is reported instead of being dropped"
         );
         assert!(actions.iter().any(|action| matches!(action, Action::Send(message) if message["method"] == "session/prompt")));
     }
@@ -701,7 +701,7 @@ mod tests {
         assert_eq!(sent[1]["method"], "session/set_config_option");
         assert_eq!(sent[1]["params"], json!({ "sessionId": "s", "configId": "effort", "value": "high" }));
         assert!(state.receive(&json!({ "id": 3, "result": {} }), mode, cwd, &tools, "hi").unwrap().is_empty());
-        let err = state
+        let rejected = state
             .receive(
                 &json!({ "id": 4, "error": { "code": -32602, "message": "Invalid params: effort not found: high" } }),
                 mode,
@@ -709,8 +709,36 @@ mod tests {
                 &tools,
                 "hi",
             )
+            .unwrap();
+        assert!(
+            rejected.iter().any(
+                |action| matches!(action, Action::Emit(Event::Notice(text)) if text.contains("thinking level") && text.contains("default"))
+            ),
+            "a rejected thinking level falls back to the provider default"
+        );
+        assert!(rejected.iter().any(|action| matches!(action, Action::Send(message) if message["method"] == "session/prompt")));
+
+        let mut model_state = State { model: Some("openai/gpt-6-sol".into()), ..State::default() };
+        model_state.receive(&json!({ "id": 1, "result": { "protocolVersion": 1 } }), mode, cwd, &tools, "hi").unwrap();
+        model_state
+            .receive(
+                &json!({ "id": 2, "result": { "sessionId": "s", "configOptions": [{ "id": "model", "category": "model" }] } }),
+                mode,
+                cwd,
+                &tools,
+                "hi",
+            )
+            .unwrap();
+        let error = model_state
+            .receive(
+                &json!({ "id": 3, "error": { "code": -32602, "message": "Invalid params: unknown model openai/gpt-6-sol" } }),
+                mode,
+                cwd,
+                &tools,
+                "hi",
+            )
             .unwrap_err();
-        assert!(err.to_string().contains("effort not found"));
+        assert!(error.to_string().contains("unknown model"));
         assert!(supported_version("opencode 3.0.0-beta.1", (2, 3, 2)));
         assert!(!supported_version("opencode 2.3.1", (2, 3, 2)));
     }
