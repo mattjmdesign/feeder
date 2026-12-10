@@ -8,7 +8,8 @@ use rune::{
 };
 use rune_kit::search::Fold;
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, Preview, SegmentedControl, Switch, TextInput, Toast, Toolbar,
+    Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, Preview, SegmentedControl, Switch, TextInput, Toast, ToastEvent,
+    Toolbar, scroll_bar,
 };
 
 use crate::connect::{CliStatus, Link, ToolAction};
@@ -746,7 +747,7 @@ fn execute_palette_action(s: &mut State, action: &PaletteAction, tx: &mut Tx) {
     }
 }
 
-pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
+pub fn palette(s: &State, p: &Palette, k: &Kit) -> Option<El> {
     if !s.search.palette_open {
         return None;
     }
@@ -783,10 +784,12 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
             _ => false,
         });
 
+    let input = if items.is_empty() { input } else { input.active_descendant(format!("pal-{selected}")) };
+
     let q = s.search.palette_query.text.trim();
     let searching = !q.is_empty() && s.search.snapshot_query != q;
     let item_count = items.len();
-    let mut list = col().w_full().gap(2.0).padding(8.0);
+    let mut list = col().w_full().gap(2.0).padding(8.0).role("listbox").label("Results");
     if items.is_empty() {
         let msg = if searching { "Searching…" } else { "No matching projects, actions, or updates" };
         list = list.child(text(msg).font(style::META).color(p.text_3).padding(12.0));
@@ -796,8 +799,10 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
             let action = item.action.clone();
             let mut row_el = row()
                 .key(format!("pal-{i}"))
-                .role("button")
+                .role("option")
                 .label(item.title.clone())
+                .position_in_set(i + 1, item_count)
+                .focus_selected(active)
                 .w_full()
                 .px(10.0)
                 .py(8.0)
@@ -853,6 +858,8 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
     let max_list_h = (s.window_size[1] - top_pad - 76.0).clamp(120.0, 380.0);
     let rows_total = item_count + usize::from(searching && item_count > 0);
     let list_h = if rows_total == 0 { 56.0 } else { (14.0 + rows_total as f32 * 38.0).min(max_list_h) };
+    let list_viewport = col().w_full().grow(1.0).min_h(0.0).child(list).scroll(ScrollSpec { stick_bottom: false });
+    let list_area = scroll_bar(k, "palette-scroll-area", "palette-list", list_viewport).w_full().h(list_h);
 
     let panel = col()
         .key("palette-panel")
@@ -867,7 +874,7 @@ pub fn palette(s: &State, p: &Palette, _k: &Kit) -> Option<El> {
         .modal(true, |s: &mut State| s.close_palette())
         .child(row().w_full().px(14.0).py(12.0).gap(10.0).center_y().child(input).child(text("⌘K").font(style::META).color(p.text_3)))
         .child(rune::rule(1.0, p.hairline))
-        .child(col().w_full().h(list_h).child(list).scroll(ScrollSpec { stick_bottom: false }));
+        .child(list_area);
 
     Some(
         col()
@@ -941,7 +948,20 @@ pub fn toasts(s: &State, p: &Palette, k: &Kit) -> Option<El> {
     let bottom = if s.updates.is_visible() { 52.0 } else { 16.0 };
     #[cfg(not(feeder_sparkle))]
     let bottom = 16.0;
-    Some(col().key("toast-region").role("region").label("Notifications").pin(None, None, Some(16.0), Some(bottom)).gap(8.0).children(items))
+    Some(
+        col()
+            .key("toast-region")
+            .role("region")
+            .label("Notifications")
+            .pin(None, None, Some(16.0), Some(bottom))
+            .gap(8.0)
+            .on_hover_change(|s: &mut State, inside: bool, tx: &mut Tx| {
+                let now = s.clock;
+                s.toasts.step(if inside { ToastEvent::PointerOver { now } } else { ToastEvent::PointerLeft { now } });
+                tx.wake_after(std::time::Duration::from_millis(16));
+            })
+            .children(items),
+    )
 }
 
 pub fn delete_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
@@ -1098,14 +1118,14 @@ pub fn settings(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) {
             .key("settings-done"),
     );
 
-    let scroll = col()
-        .key("settings-body")
+    let viewport = col()
         .grow(1.0)
         .min_w(0.0)
         .min_h(0.0)
         .child(col().w_full().px(36.0).pt(4.0).pb(32.0).child(page).key(format!("settings-page-{:?}", s.nav.settings_page)))
         .scroll(ScrollSpec { stick_bottom: false })
         .scroll_edge_fade(12.0);
+    let scroll = scroll_bar(k, "settings-scroll-area", "settings-body", viewport).grow(1.0).min_w(0.0).min_h(0.0);
 
     let content = col().grow(1.0).min_w(0.0).h_full().child(done).child(scroll);
 

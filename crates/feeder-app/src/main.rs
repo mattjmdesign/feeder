@@ -1614,7 +1614,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Skills {
         skills::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && s.nav.tab == Tab::Progress {
-        standup::shell(s, &p, &k, inset, reduced_motion)
+        standup::shell(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if s.nav.open.is_none() && planner::is_planner(s.nav.tab) {
         planner::view(s, &p, &k, inset, reduced_motion, &mut layer)
     } else if show_onboarding {
@@ -2004,6 +2004,20 @@ mod tests {
 
     fn failed_refresh(message: &str) -> Snapshot {
         Snapshot { error: Some(message.into()), ..Snapshot::default() }
+    }
+
+    #[test]
+    fn a_toast_holds_its_time_while_the_pointer_is_over_the_stack() {
+        let mut s = State::new();
+        s.push_toast("archive", ToastItem { title: "Archived".into(), description: None, kind: ToastKind::Info }, Some(4.0));
+
+        s.toasts.step(ToastEvent::PointerOver { now: 1.0 });
+        s.toasts.step(ToastEvent::Tick { now: 10.0 });
+        assert_eq!(s.toasts.entries().len(), 1, "the pointer pauses the countdown");
+
+        s.toasts.step(ToastEvent::PointerLeft { now: 10.0 });
+        let due = s.toasts.next_due().expect("the countdown resumes once the pointer leaves");
+        assert!(due > 10.0);
     }
 
     #[test]

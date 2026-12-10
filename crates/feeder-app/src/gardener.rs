@@ -859,7 +859,7 @@ fn fold_group(s: &State, start: usize, run: usize, open: bool, p: &Palette, k: &
         .collect();
     let more = if run > labels.len() { ", …" } else { "" };
     let title = format!("Checked {run} sources · {}{more}", labels.join(", "));
-    let toggle = disclosure(format!("gardener-fold-{start}"), title, open, p, k, move |s: &mut State| {
+    let toggle = disclosure(format!("gardener-fold-{start}"), title.clone(), open, p, k, move |s: &mut State| {
         let expanded = &mut s.notebook.chat.expanded;
         match expanded.iter().position(|&x| x == start) {
             Some(at) => {
@@ -874,7 +874,7 @@ fn fold_group(s: &State, start: usize, run: usize, open: bool, p: &Palette, k: &
         for j in start..start + run {
             inner = inner.child(item_view(s, j, p, k));
         }
-        group = group.child(disclosed(inner));
+        group = group.child(disclosed(&title, inner));
     }
     group
 }
@@ -909,7 +909,8 @@ fn thinking(i: usize, thought: &str, open: bool, p: &Palette, k: &Kit) -> El {
     });
     let mut block = col().w_full().child(toggle);
     if open {
-        block = block.child(disclosed(text(thought.trim().to_string()).font(style::META).color(p.text_3).wrap().selectable(true)));
+        block =
+            block.child(disclosed("Reasoning", text(thought.trim().to_string()).font(style::META).color(p.text_3).wrap().selectable(true)));
     }
     block
 }
@@ -1225,7 +1226,7 @@ fn tool_step(s: &State, i: usize, call: &ToolCall, result: Option<&ToolResult>, 
         Some(r) if r.failed => format!("{} · Refused", tool_label(s, call)),
         _ => tool_label(s, call),
     };
-    let toggle = disclosure(format!("gardener-tool-{i}"), label, open, p, k, move |s: &mut State| {
+    let toggle = disclosure(format!("gardener-tool-{i}"), label.clone(), open, p, k, move |s: &mut State| {
         if let Some(Item::Tool { open, .. }) = s.notebook.chat.items.get_mut(i) {
             *open = !*open;
         }
@@ -1234,7 +1235,10 @@ fn tool_step(s: &State, i: usize, call: &ToolCall, result: Option<&ToolResult>, 
     if open {
         let output =
             result.map_or_else(|| "Running…".to_string(), |r| r.output.lines().take(TOOL_OUTPUT_LINES).collect::<Vec<_>>().join("\n"));
-        step = step.child(disclosed(text(format!("{}\n\n{output}", call.input)).font(style::PATH).color(p.text_2).wrap().selectable(true)));
+        step = step.child(disclosed(
+            &label,
+            text(format!("{}\n\n{output}", call.input)).font(style::PATH).color(p.text_2).wrap().selectable(true),
+        ));
     }
     step
 }
@@ -1258,8 +1262,8 @@ fn disclosure(key: String, label: String, open: bool, p: &Palette, k: &Kit, togg
         .child(text(label).font(style::META).color(p.text_2).truncate().shrink().min_w(0.0).a11y_hidden())
 }
 
-fn disclosed(body: El) -> El {
-    col().w_full().pl(18.0).pb(4.0).child(body)
+fn disclosed(label: &str, body: El) -> El {
+    col().w_full().pl(18.0).pb(4.0).role("region").label(label.to_string()).child(body)
 }
 
 fn bucket(started_at: i64, now: i64) -> &'static str {

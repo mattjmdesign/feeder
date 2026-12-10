@@ -5,7 +5,7 @@ use feeder_core::standup::{StandupNote, StandupWeek};
 use feeder_core::{Store, local_time, now_ms};
 use rune::{Color, Cursor, El, Icon, ScrollSpec, TextEdit, Tx, auto_grow, col, el, icon, row, text, text_input};
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
-use rune_kit::{Button, ButtonVariant, ControlSize, Kit, SegmentedControl, SplitView, Toolbar};
+use rune_kit::{Button, ButtonVariant, Kit, Menu, MenuItem, Placement, SegmentedControl, SplitView, Toolbar, scroll_bar};
 
 use crate::hex::{self, Capture, Outcome};
 use crate::style::{self, Palette};
@@ -75,6 +75,9 @@ impl Standup {
 
     fn close(&mut self) {
         self.generation += 1;
+        if self.notes.is_none() {
+            self.loaded_day = None;
+        }
         self.phase = Phase::Closed;
         self.commands = None;
         self.events = None;
@@ -104,6 +107,9 @@ impl Standup {
 
 fn apply(standup: &mut Standup, event: Event) -> Option<ToastItem> {
     if event.generation != standup.generation {
+        if matches!(event.kind, EventKind::Loaded(_)) {
+            standup.loaded_day = None;
+        }
         return None;
     }
     match event.kind {
@@ -404,11 +410,11 @@ fn actions(phase: &Phase, k: &Kit) -> El {
     }
 }
 
-pub fn shell(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool) -> El {
+pub fn shell(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
     let toolbar = Toolbar::new()
         .leading(text("Progress").font(style::CONTROL).color(p.text).px(crate::notebook::CRUMB_PAD))
         .trailing(crate::widgets::curator_button(s, p, k));
-    let content = col()
+    let viewport = col()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -421,10 +427,11 @@ pub fn shell(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool) 
                 .gap(18.0)
                 .child(text("Progress").font(style::TITLE).color(p.text))
                 .child(week_controls(s, k))
-                .child(notes_view(s, p, k)),
+                .child(notes_view(s, p, k, layer)),
         )
         .items_center()
         .scroll(ScrollSpec { stick_bottom: false });
+    let content = scroll_bar(k, "progress-scroll-area", "progress-scroll", viewport).w_full().grow(1.0).min_h(0.0);
     SplitView::new(content)
         .sidebar(&s.feed_pane, |s: &mut State| &mut s.feed_pane, crate::widgets::app_nav(s, k))
         .toolbar(toolbar)
@@ -478,48 +485,34 @@ fn week_controls(s: &State, k: &Kit) -> El {
         )
 }
 
-fn note_actions(s: &State, note: &StandupNote, p: &Palette, k: &Kit) -> El {
+fn note_menu(note: &StandupNote, confirming: bool, trigger: El, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = note.id;
-    let transcript = note.transcript.clone();
     let captured_at = note.captured_at;
-    let confirming = s.standup.delete_confirm == Some(id);
-    let actions = row().key(format!("progress-note-actions-{id}")).w_full().gap(6.0).center_y().py(4.0).child(
-        Button::new("Edit Note")
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Regular)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| edit_note(s, tx, id, captured_at, transcript.clone()))
-            .build(k),
-    );
-    if confirming {
-        actions
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut State| s.standup.delete_confirm = None)
-                    .build(k),
-            )
-            .child(
-                Button::new("Confirm Delete")
-                    .variant(ButtonVariant::Danger)
-                    .control_size(ControlSize::Regular)
-                    .on_press(move |s: &mut State| delete_note(s, id))
-                    .build(k),
-            )
+    let transcript = note.transcript.clone();
+    let menu = Menu::new(format!("progress-note-menu-{id}"))
+        .trigger(trigger)
+        .open(true)
+        .placement(Placement::BottomEnd)
+        .min_width(160.0)
+        .on_close(|s: &mut State| {
+            s.standup.menu_open = None;
+            s.standup.delete_confirm = None;
+        });
+    let menu = if confirming {
+        menu.item(MenuItem::new("Cancel").on_select(|s: &mut State| s.standup.delete_confirm = None))
+            .item(MenuItem::new("Confirm Delete").danger(true).on_select(move |s: &mut State| delete_note(s, id)))
     } else {
-        actions.child(
-            Button::new("Delete Note")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .on_press(move |s: &mut State| s.standup.delete_confirm = Some(id))
-                .build(k),
+        menu.item(
+            MenuItem::new("Edit Note")
+                .on_select_tx(move |s: &mut State, tx: &mut Tx| edit_note(s, tx, id, captured_at, transcript.clone())),
         )
-    }
-    .child(rune::spacer())
-    .border_sides([1.0, 0.0, 0.0, 0.0], p.hairline)
+        .separator()
+        .item(MenuItem::new("Delete Note").danger(true).on_select(move |s: &mut State| s.standup.delete_confirm = Some(id)))
+    };
+    menu.build(k, layer)
 }
 
-fn notes_view(s: &State, p: &Palette, k: &Kit) -> El {
+fn notes_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let mut list = col().key("progress-notes").w_full().gap(12.0).min_w(0.0);
     let message = match &s.standup.notes {
         None => "Loading updates…",
@@ -539,6 +532,7 @@ fn notes_view(s: &State, p: &Palette, k: &Kit) -> El {
                 let id = note.id;
                 let date = local_time(note.captured_at);
                 let open = s.standup.menu_open == Some(id);
+                let confirming = s.standup.delete_confirm == Some(id);
                 let trigger = row()
                     .key(format!("progress-note-more-{id}"))
                     .role("button")
@@ -555,7 +549,8 @@ fn notes_view(s: &State, p: &Palette, k: &Kit) -> El {
                         s.standup.delete_confirm = None;
                     })
                     .child(icon(&MORE_ICON, 15.0).color(k.c.icon_muted));
-                let mut item = col()
+                let trigger = if open { note_menu(note, confirming, trigger, k, layer) } else { trigger };
+                let item = col()
                     .key(format!("progress-note-{id}"))
                     .w_full()
                     .gap(5.0)
@@ -571,9 +566,6 @@ fn notes_view(s: &State, p: &Palette, k: &Kit) -> El {
                             .child(trigger),
                     )
                     .child(text(note.transcript.clone()).font(style::BODY).color(p.text).wrap().selectable(true));
-                if open {
-                    item = item.child(note_actions(s, note, p, k));
-                }
                 list = list.child(item);
             }
             return list;
@@ -703,6 +695,29 @@ mod tests {
         assert!(apply(&mut standup, stale).is_none());
         assert!(matches!(standup.phase, Phase::Closed));
         assert!(standup.transcript.text.is_empty());
+    }
+
+    #[test]
+    fn a_stale_load_asks_for_another_load() {
+        let mut standup = Standup { generation: 3, loaded_day: Some(5), ..Standup::default() };
+        let stale = Event { generation: 2, kind: EventKind::Loaded(Ok(notes())) };
+        assert!(apply(&mut standup, stale).is_none());
+        assert!(standup.notes.is_none());
+        assert!(standup.loaded_day.is_none(), "no notes arrived, so the page must load them again");
+    }
+
+    #[test]
+    fn closing_before_notes_arrive_asks_for_another_load() {
+        let mut standup = Standup { phase: Phase::Recording, loaded_day: Some(5), ..Standup::default() };
+        standup.close();
+        assert!(standup.loaded_day.is_none());
+    }
+
+    #[test]
+    fn closing_with_notes_on_screen_keeps_the_loaded_day() {
+        let mut standup = Standup { phase: Phase::Review(None), notes: Some(Ok(notes())), loaded_day: Some(5), ..Standup::default() };
+        standup.close();
+        assert_eq!(standup.loaded_day, Some(5));
     }
 
     #[test]
