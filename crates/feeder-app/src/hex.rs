@@ -1,11 +1,15 @@
 use std::fmt::Write as _;
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+
+const HEX_NOT_INSTALLED: &str = "Hex isn’t installed. Get it from github.com/anomalyco/hex, then try again.";
+const HEX_NOT_RUNNING: &str = "Open Hex and enable its local API, then try again.";
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,11 +31,20 @@ pub enum Capture {
     Cancel,
 }
 
+pub enum Outcome {
+    Cancelled,
+    Transcript(String),
+}
+
+fn config_hint(applications: &Path, home: &Path) -> &'static str {
+    if applications.join("Hex.app").is_dir() || home.join("Applications/Hex.app").is_dir() { HEX_NOT_RUNNING } else { HEX_NOT_INSTALLED }
+}
+
 impl Endpoint {
     fn connect() -> Result<Self, String> {
         let home = std::env::home_dir().ok_or("Couldn’t locate your home folder.")?;
         let bytes = std::fs::read(home.join("Library/Application Support/hex/local-api.json"))
-            .map_err(|_| "Open Hex and enable its local API, then try again.")?;
+            .map_err(|_| config_hint(Path::new("/Applications"), &home))?;
         let endpoint: Self = serde_json::from_slice(&bytes).map_err(|_| "Hex returned an invalid local API configuration.")?;
         if endpoint.api_version != "2" || endpoint.port == 0 {
             return Err("Update Hex to a version that supports local recording.".into());
@@ -96,7 +109,7 @@ fn credential(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
-pub fn record(commands: &Receiver<Capture>, started: impl FnOnce()) -> Result<Option<String>, String> {
+pub fn record(commands: &Receiver<Capture>, started: impl FnOnce()) -> Result<Outcome, String> {
     let hex = Endpoint::connect()?;
     let capabilities = hex.request("GET", "/capabilities", None, None, "5")?;
     if capabilities["serviceCapture"] != true {
@@ -110,15 +123,15 @@ pub fn record(commands: &Receiver<Capture>, started: impl FnOnce()) -> Result<Op
     let result = loop {
         match commands.recv_timeout(Duration::from_secs(3)) {
             Ok(Capture::Finish) => {
-                break hex.request("POST", &format!("{path}/finish"), owner, None, "120").and_then(|reply| {
+                break hex.request("POST", &format!("{path}/finish"), owner, None, "45").and_then(|reply| {
                     reply["transcript"]
                         .as_str()
                         .filter(|text| !text.trim().is_empty())
-                        .map(|text| Some(text.to_owned()))
+                        .map(|text| Outcome::Transcript(text.to_owned()))
                         .ok_or_else(|| "Hex didn’t hear any speech. Try recording again.".into())
                 });
             }
-            Ok(Capture::Cancel) | Err(RecvTimeoutError::Disconnected) => break Ok(None),
+            Ok(Capture::Cancel) | Err(RecvTimeoutError::Disconnected) => break Ok(Outcome::Cancelled),
             Err(RecvTimeoutError::Timeout) => {
                 if let Err(error) = hex.request("POST", &format!("{path}/heartbeat"), owner, None, "4") {
                     break Err(error);
@@ -126,11 +139,34 @@ pub fn record(commands: &Receiver<Capture>, started: impl FnOnce()) -> Result<Op
             }
         }
     };
-    if !matches!(result, Ok(Some(_))) {
-        let cancel = hex.request("POST", &format!("{path}/cancel"), owner, None, "5");
-        if result.is_ok() {
-            cancel?;
-        }
+    if !matches!(result, Ok(Outcome::Transcript(_))) {
+        let _ = hex.request("POST", &format!("{path}/cancel"), owner, None, "5");
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_missing_config_says_whether_hex_is_installed() {
+        let root = std::env::temp_dir().join(format!("feeder-hex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let applications = root.join("Applications");
+        let home = root.join("home");
+        std::fs::create_dir_all(&applications).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        assert_eq!(config_hint(&applications, &home), HEX_NOT_INSTALLED);
+
+        std::fs::create_dir_all(home.join("Applications/Hex.app")).unwrap();
+        assert_eq!(config_hint(&applications, &home), HEX_NOT_RUNNING);
+
+        std::fs::remove_dir_all(home.join("Applications")).unwrap();
+        std::fs::create_dir_all(applications.join("Hex.app")).unwrap();
+        assert_eq!(config_hint(&applications, &home), HEX_NOT_RUNNING);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
