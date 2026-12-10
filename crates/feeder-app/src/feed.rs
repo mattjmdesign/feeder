@@ -64,9 +64,17 @@ fn project_head_row(s: &State, id: i64, summary: &ProjectSummary, p: &Palette, k
             .child(agents::post_mark(s, agent, summary.last_via.as_deref(), p, 13.0));
     }
     if let Some(path) = &summary.project.path {
-        meta = meta
-            .child(text("·").font(style::META).color(p.text_3))
-            .child(text(style::home_relative(path)).font(style::PATH).color(p.text_3).truncate().shrink().min_w(0.0));
+        let display_path = style::home_relative(path);
+        meta = meta.child(text("·").font(style::META).color(p.text_3)).child(
+            text(display_path.clone())
+                .key("project-path")
+                .font(style::PATH)
+                .color(p.text_3)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .help_when_truncated(&display_path),
+        );
     }
 
     let mut has_badges = false;
@@ -380,23 +388,6 @@ fn brief_card(s: &State, p: &Palette, k: &Kit, summary: &ProjectSummary) -> El {
 }
 
 fn project_toolbar(s: &State, p: &Palette) -> El {
-    let chip = |key: &str, label: &str, active: bool| {
-        row()
-            .key(key.to_string())
-            .role("button")
-            .label(label.to_string())
-            .focusable(true)
-            .h(26.0)
-            .px(10.0)
-            .center_y()
-            .radius(8.0)
-            .fill(if active { p.hover } else { p.card.alpha(0.0) })
-            .border(1.0, if active { p.text_3.alpha(0.45) } else { p.hairline })
-            .hover(p.hover)
-            .cursor(Cursor::Pointer)
-            .child(text(label.to_string()).font(style::META).color(if active { p.text } else { p.text_3 }))
-    };
-
     let mut bar = row().key("project-toolbar").w_full().pb(14.0).gap(6.0).center_y().flex_wrap();
     if s.search.project_open || !s.search.project.text.is_empty() {
         let search = text_input(&s.search.project, style::META)
@@ -451,7 +442,30 @@ fn project_toolbar(s: &State, p: &Palette) -> El {
         bar = bar.child(search_box);
     }
     if let Some(branch) = &s.nav.branch_filter {
-        bar = bar.child(chip("pv-branch-clear", &format!("Branch: {branch} ×"), true).on_press(|s: &mut State| s.nav.branch_filter = None));
+        bar = bar.child(
+            row()
+                .key("pv-branch-clear")
+                .role("button")
+                .label(format!("Clear branch filter: {branch}"))
+                .focusable(true)
+                .shrink()
+                .h(26.0)
+                .px(10.0)
+                .gap(4.0)
+                .center_y()
+                .radius(8.0)
+                .fill(p.hover)
+                .border(1.0, p.text_3.alpha(0.45))
+                .hover(p.hover)
+                .cursor(Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    s.nav.branch_filter = None;
+                    s.lightbox.dirty = true;
+                })
+                .child(text("Branch:").font(style::META).color(p.text))
+                .child(text(branch.clone()).font(style::META).color(p.text).truncate_middle().shrink().help_when_truncated(branch))
+                .child(text("×").font(style::META).color(p.text)),
+        );
     }
     bar
 }
@@ -807,7 +821,7 @@ pub(crate) fn update_card(
                 .gap(8.0)
                 .center_y()
                 .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 16.0))
-                .child(text(u.agent.clone()).font(style::AGENT).color(p.text))
+                .child(text(u.agent.clone()).font(style::AGENT).color(p.text).truncate().shrink().help_when_truncated(&u.agent))
                 .child(text("·").font(style::META).color(p.text_3))
                 .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3))
                 .child(rune::spacer())
@@ -861,7 +875,7 @@ pub(crate) fn update_card(
                 .center_y()
                 .child(open_project("project", text(summary.project.name.clone()).font(style::NAME).color(p.text).truncate()).shrink())
                 .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 14.0))
-                .child(text(u.agent.clone()).font(style::META).color(p.text_2).truncate().shrink())
+                .child(text(u.agent.clone()).font(style::META).color(p.text_2).truncate().shrink().help_when_truncated(&u.agent))
                 .child(action_dot(p))
                 .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3));
             head = head.child(rune::spacer()).child(update_actions(s, p, u, true, menu_trigger));
@@ -1024,11 +1038,14 @@ pub fn replies_section(s: &State, p: &Palette, k: &Kit, u: &FeedUpdate) -> Optio
     for r in replies {
         let rid = r.id;
         let reply_body = r.body.clone();
-        let mut meta = row().w_full().gap(6.0).center_y().child(text(r.author.clone()).font(style::AGENT).color(if r.from_human {
-            p.text
-        } else {
-            p.text_2
-        }));
+        let mut meta = row().w_full().gap(6.0).center_y().child(
+            text(r.author.clone())
+                .font(style::AGENT)
+                .color(if r.from_human { p.text } else { p.text_2 })
+                .truncate()
+                .shrink()
+                .help_when_truncated(&r.author),
+        );
         if r.from_human && r.read_at.is_none() {
             meta = meta.child(
                 el().px(5.0).py(1.0).radius(4.0).fill(p.amber.alpha(0.14)).child(text("Waiting on agent").font(style::META).color(p.amber)),
@@ -1084,7 +1101,7 @@ pub fn replies_section(s: &State, p: &Palette, k: &Kit, u: &FeedUpdate) -> Optio
             .on_submit(move |s: &mut State, _tx: &mut Tx| s.submit_reply(uid))
             .on_input_key(|s: &mut State, e: &KeyEvent, _tx: &mut Tx| {
                 if matches!(e.key, Key::Escape) {
-                    s.editors.replying_to = None;
+                    s.stash_reply_draft();
                     return true;
                 }
                 false
@@ -1102,7 +1119,7 @@ pub fn replies_section(s: &State, p: &Palette, k: &Kit, u: &FeedUpdate) -> Optio
                         .on_press(move |s: &mut State| s.submit_reply(uid))
                         .build(k),
                 )
-                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.editors.replying_to = None).build(k)),
+                .child(Button::new("Cancel").variant(ButtonVariant::Ghost).on_press(|s: &mut State| s.discard_reply()).build(k)),
         );
     }
 

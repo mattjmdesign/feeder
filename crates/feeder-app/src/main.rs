@@ -209,11 +209,35 @@ pub struct Editors {
     pub edit_update_body: TextEdit,
     pub replying_to: Option<i64>,
     pub reply_draft: TextEdit,
+    pub reply_drafts: HashMap<i64, String>,
 }
 
 impl Editors {
+    fn stash_reply(&mut self) {
+        if let Some(uid) = self.replying_to.take() {
+            if self.reply_draft.text.trim().is_empty() {
+                self.reply_drafts.remove(&uid);
+            } else {
+                self.reply_drafts.insert(uid, self.reply_draft.text.clone());
+            }
+        }
+        self.reply_draft = TextEdit::new("");
+    }
+
+    fn discard_reply(&mut self) {
+        if let Some(uid) = self.replying_to.take() {
+            self.reply_drafts.remove(&uid);
+        }
+        self.reply_draft = TextEdit::new("");
+    }
+
     fn close(&mut self) {
-        *self = Editors::default();
+        self.stash_reply();
+        self.editing = None;
+        self.brief_editing = None;
+        self.brief_draft = TextEdit::new("");
+        self.editing_update = None;
+        self.edit_update_body = TextEdit::new("");
     }
 
     fn is_open(&self) -> bool {
@@ -706,8 +730,26 @@ impl State {
         }
     }
 
+    pub fn stash_reply_draft(&mut self) {
+        self.editors.stash_reply();
+    }
+
+    pub fn discard_reply(&mut self) {
+        self.editors.discard_reply();
+    }
+
     pub fn start_reply(&mut self, uid: i64, tx: &mut Tx) {
-        let mut edit = TextEdit::new("");
+        if self.editors.replying_to == Some(uid) {
+            self.editors.editing = None;
+            self.editors.brief_editing = None;
+            self.editors.editing_update = None;
+            self.editors.reply_draft.focused = true;
+            tx.focus_when_shown(format!("reply-input-{uid}"), false);
+            return;
+        }
+        self.editors.stash_reply();
+        let saved = self.editors.reply_drafts.get(&uid).map_or("", String::as_str);
+        let mut edit = TextEdit::new(saved);
         edit.focused = true;
         self.open_editor(EditorTarget::Reply(uid), edit);
         tx.focus_when_shown(format!("reply-input-{uid}"), false);
@@ -720,6 +762,7 @@ impl State {
         }
         self.editors.replying_to = None;
         self.editors.reply_draft = TextEdit::new("");
+        self.editors.reply_drafts.remove(&uid);
         let project_id = self.find_update(uid).map_or(0, |u| u.project_id);
         let entry = self.replies.entry(uid).or_default();
         let temp_id = entry.iter().map(|r| r.id).min().unwrap_or(0).min(0) - 1;
@@ -1090,7 +1133,7 @@ impl State {
         } else {
             self.dismiss_menus();
             self.editors.editing_update = None;
-            self.editors.replying_to = None;
+            self.editors.stash_reply();
             self.nav.delete_confirm = None;
             self.close_lightbox();
         }
@@ -1554,8 +1597,10 @@ impl State {
                     if self.nav.feed_selected == Some(target) {
                         self.nav.feed_selected = None;
                     }
+                    self.editors.reply_drafts.remove(&target);
                     if self.editors.replying_to == Some(target) {
                         self.editors.replying_to = None;
+                        self.editors.reply_draft = TextEdit::new("");
                     }
                     self.push_toast(
                         "missing-update-url",
@@ -2462,5 +2507,39 @@ mod tests {
         s.start_onboarding();
         assert!(!s.settings.onboarding_skipped);
         assert_eq!(s.nav.onboarding_step, Some(OnboardingStep::Connect));
+    }
+
+    #[test]
+    fn reply_drafts_persist_across_updates_and_navigation() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+
+        s.start_reply(10, &mut tx);
+        s.editors.reply_draft = TextEdit::new("Ship 0.5.31 after testing");
+        s.start_reply(10, &mut tx);
+        assert_eq!(s.editors.reply_draft.text, "Ship 0.5.31 after testing");
+
+        s.start_reply(20, &mut tx);
+        assert_eq!(s.editors.replying_to, Some(20));
+        assert_eq!(s.editors.reply_draft.text, "");
+        s.editors.reply_draft = TextEdit::new("Hold off on the migration");
+
+        s.close_project();
+        assert_eq!(s.editors.replying_to, None);
+        assert_eq!(s.editors.reply_draft.text, "");
+
+        s.start_reply(10, &mut tx);
+        assert_eq!(s.editors.reply_draft.text, "Ship 0.5.31 after testing");
+
+        s.submit_reply(10);
+        assert_eq!(s.editors.replying_to, None);
+        s.start_reply(10, &mut tx);
+        assert_eq!(s.editors.reply_draft.text, "");
+
+        s.start_reply(20, &mut tx);
+        assert_eq!(s.editors.reply_draft.text, "Hold off on the migration");
+        s.discard_reply();
+        s.start_reply(20, &mut tx);
+        assert_eq!(s.editors.reply_draft.text, "");
     }
 }

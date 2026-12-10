@@ -6,11 +6,12 @@ What changed in each version of Feeder, newest first. Each section is copied fro
 ## 0.5.31
 
 - **Capture a link or guide into the Library.** Press **⌘⇧V** anywhere in Feeder, or choose **Capture** in the Library sidebar, paste a post or article, add its source URL and author, and save. Feeder writes a Library note tagged `captured` with the source at the top.
-- **Capture from a Shortcut or terminal.** `feeder capture --url … --author … --text …` does the same thing; `pbpaste | feeder capture --url …` reads the text from stdin. This is the path an X bookmarks sync will use later.
-- **Refine or promote later.** Captured notes are ordinary Library notes, so you can edit them, tag them, link them, or ask Curator to turn related captures into a skill.
-- **Track weekly updates in Progress.** Open the Progress tab with **⌘6**. Type, paste, or dictate into a note, or record with the Hex app. Switch between this week and last week to see what you’ve saved.
-- **Draft a weekly standup.** In Progress, pick a week and choose **Draft Standup**. Curator combines those notes into a draft you can review and paste into Slack.
-- **Past days are easier to read in Calendar.** Earlier days use a subtle background in both appearances.
+- **Capture from a Shortcut or terminal.** `feeder capture --url … --author … --text …` does the same thing; `pbpaste | feeder capture --url …` reads the text from stdin.
+- **Track weekly updates and draft standups in Progress.** Open Progress with **⌘6** to write, edit, delete, or dictate notes with Hex, with a Cancel button during transcription and clearer status messages. Pick a week and choose **Draft Standup** to have Curator turn your notes into a draft ready for Slack.
+- **Safer Planner and Skills actions.** Removing a task or calendar event now asks first and explains whether a relaying agent could restore it. Calendar events work from the keyboard, past days use a subtle background, and Skills **Clear Log** asks before clearing for good.
+- **Reply drafts stay put.** Switching updates, projects, or tabs no longer wipes a reply you are writing. Long agent names, branch filters, and project paths truncate cleanly with full text on hover.
+- **Steadier Feed, Library, and Curator.** A temporary refresh error keeps the Feed on screen with a toast instead of blanking the view. Library search stays fast while typing and checkboxes toggle the right item after code blocks. Curator explains when another chat is still running, reports sessions that stop mid-answer, and falls back to the default thinking level if a provider rejects one.
+- **Cleaner everyday polish.** Toasts pause while the pointer hovers over them, Quick Jump, Settings, and Progress now show scroll bars, and Escape closes the topmost overlay in a consistent order.
 
 ## 0.5.30
 

@@ -186,7 +186,7 @@ fn escape(s: &mut State, tx: &mut Tx) -> bool {
         return true;
     }
     if s.editors.replying_to.is_some() {
-        s.editors.replying_to = None;
+        s.stash_reply_draft();
         return true;
     }
     if s.editors.brief_editing.is_some() {

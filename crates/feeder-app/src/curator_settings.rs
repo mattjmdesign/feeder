@@ -274,7 +274,8 @@ pub fn pane(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.curator.edit(|p| p.default = pick.map(|b| b.as_str().to_string()));
                 s.curator.close_select();
             })
-            .build(k, layer);
+            .build(k, layer)
+            .shrink();
         pane = pane.child(group(p, None, vec![labeled(p, "Default for new chats", None, select)]));
     }
 
@@ -901,7 +902,7 @@ pub fn labeled(p: &Palette, label: &str, hint: Option<&str>, control: El) -> El 
 }
 
 fn field(p: &Palette, label: &str, control: El) -> El {
-    row().w_full().gap(16.0).center_y().child(text(label.to_string()).font(style::BODY).color(p.text_2).grow(1.0)).child(control)
+    row().w_full().gap(16.0).center_y().child(text(label.to_string()).font(style::BODY).color(p.text_2).grow(1.0)).child(control.shrink())
 }
 
 fn pick_model_on_submit(query: &str, show_default: bool, first_match_id: Option<String>) -> Option<Option<String>> {
