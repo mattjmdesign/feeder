@@ -17,6 +17,7 @@ const MAX_CONNECTIONS: usize = 64;
 const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MIN_REMOTE_TOKEN_CHARS: usize = 16;
 const HTML_CSP: &str = "default-src 'self'; img-src 'self' data:; media-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
 
 pub fn serve(bind: &str, token: Option<&str>) -> Result<(), String> {
@@ -52,10 +53,16 @@ pub fn serve(bind: &str, token: Option<&str>) -> Result<(), String> {
 }
 
 fn require_remote_auth(ip: std::net::IpAddr, token: Option<&str>) -> Result<(), String> {
-    if !ip.is_loopback() && token.is_none() {
-        return Err("A non-loopback address requires --token. Use localhost behind an HTTPS proxy for remote access.".into());
+    if ip.is_loopback() {
+        return Ok(());
     }
-    Ok(())
+    match token {
+        None => Err("A non-loopback address requires --token. Use localhost behind an HTTPS proxy for remote access.".into()),
+        Some(tok) if tok.chars().count() < MIN_REMOTE_TOKEN_CHARS => {
+            Err(format!("A non-loopback address needs a --token of at least {MIN_REMOTE_TOKEN_CHARS} characters."))
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -151,7 +158,13 @@ fn handle_connection(mut stream: TcpStream, token: Option<&str>, loopback: bool)
     }
 
     let set_cookie = token.and_then(|expected| {
-        req.query.get("token").filter(|t| ct_eq(t, expected)).map(|t| format!("feeder_token={t}; HttpOnly; SameSite=Strict; Path=/"))
+        req.query.get("token").filter(|t| ct_eq(t, expected)).map(|t| {
+            let mut cookie = format!("feeder_token={t}; HttpOnly; SameSite=Strict; Path=/");
+            if forwarded_over_https(&req) {
+                cookie.push_str("; Secure");
+            }
+            cookie
+        })
     });
 
     let open_store = || match Store::open_default() {
@@ -280,6 +293,13 @@ fn valid_loopback_host(host: Option<&str>) -> bool {
     let name =
         if let Some(rest) = host.strip_prefix('[') { rest.split(']').next().unwrap_or("") } else { host.split(':').next().unwrap_or("") };
     name.eq_ignore_ascii_case("localhost") || name == "127.0.0.1" || name == "::1"
+}
+
+fn forwarded_over_https(req: &HttpRequest) -> bool {
+    req.headers
+        .get("x-forwarded-proto")
+        .and_then(|proto| proto.split(',').next())
+        .is_some_and(|proto| proto.trim().eq_ignore_ascii_case("https"))
 }
 
 fn check_csrf(req: &HttpRequest) -> Result<(), &'static str> {
@@ -1185,8 +1205,44 @@ mod tests {
         for ip in ["0.0.0.0", "::", "192.0.2.5"] {
             let ip = ip.parse().unwrap();
             assert!(require_remote_auth(ip, None).is_err());
-            assert!(require_remote_auth(ip, Some("test-only")).is_ok());
+            assert!(require_remote_auth(ip, Some("sixteen-chars-ok")).is_ok());
         }
+        let remote: std::net::IpAddr = "100.64.0.1".parse().unwrap();
+        let fifteen = "a".repeat(MIN_REMOTE_TOKEN_CHARS - 1);
+        let sixteen = "b".repeat(MIN_REMOTE_TOKEN_CHARS);
+        assert!(require_remote_auth(remote, Some(&fifteen)).is_err());
+        assert!(require_remote_auth(remote, Some(&sixteen)).is_ok());
+    }
+
+    #[test]
+    fn a_forwarded_https_request_marks_the_token_cookie_secure() {
+        let response_for = |extra: &str| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let extra = extra.to_string();
+            let server = std::thread::spawn(move || {
+                let (sock, _) = listener.accept().unwrap();
+                let _ = handle_connection(sock, Some("sixteen-chars-ok"), true);
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let request = format!("GET /?token=sixteen-chars-ok HTTP/1.1\r\nHost: localhost\r\n{extra}\r\n");
+            client.write_all(request.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            client.read_to_end(&mut resp).unwrap();
+            let _ = server.join();
+            String::from_utf8_lossy(&resp).to_string()
+        };
+        let cookie_line =
+            |response: &str| -> String { response.lines().find(|line| line.starts_with("Set-Cookie:")).unwrap_or_default().to_string() };
+
+        let plain = response_for("");
+        assert_eq!(cookie_line(&plain), "Set-Cookie: feeder_token=sixteen-chars-ok; HttpOnly; SameSite=Strict; Path=/", "{plain}");
+        let secure = response_for("X-Forwarded-Proto: HTTPS\r\n");
+        assert_eq!(
+            cookie_line(&secure),
+            "Set-Cookie: feeder_token=sixteen-chars-ok; HttpOnly; SameSite=Strict; Path=/; Secure",
+            "{secure}"
+        );
     }
 
     #[test]

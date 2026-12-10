@@ -250,7 +250,7 @@ enum Command {
         #[arg(help = "Address and port to bind (e.g. 127.0.0.1:7331 or your Tailscale IP).")]
         #[arg(long, default_value = "127.0.0.1:7331")]
         bind: String,
-        #[arg(help = "Bearer token required when binding beyond localhost.")]
+        #[arg(help = "Bearer token required when binding beyond localhost (or set FEEDER_TOKEN).")]
         #[arg(long)]
         token: Option<String>,
     },
@@ -447,7 +447,10 @@ fn main() -> ExitCode {
             let role = if skills_only { mcp::Role::Skills } else { gardener_run.map_or(mcp::Role::Agent, mcp::Role::Gardener) };
             mcp::serve(role).map_err(CliError::from)
         }
-        Command::Serve { bind, token } => web::serve(&bind, token.as_deref()).map_err(CliError::from),
+        Command::Serve { bind, token } => {
+            let token = token.or_else(|| std::env::var("FEEDER_TOKEN").ok().filter(|t| !t.is_empty()));
+            web::serve(&bind, token.as_deref()).map_err(CliError::from)
+        }
         Command::Guide => {
             print!("{GUIDE}");
             Ok(())

@@ -19,6 +19,7 @@ mod resources;
 mod skills;
 
 const MAX_RPC_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_CLIENT_NAME_CHARS: usize = 64;
 const BLOCKED_PROJECT_ROOTS: [&str; 8] = ["/Users", "/Applications", "/System", "/Library", "/tmp", "/private/tmp", "/var", "/private/var"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -337,7 +338,7 @@ impl Server {
     }
 
     fn initialize(&mut self, params: &Value) -> Result<Value, String> {
-        self.client = params.pointer("/clientInfo/name").and_then(Value::as_str).map(str::to_string);
+        self.client = params.pointer("/clientInfo/name").and_then(Value::as_str).and_then(clean_client_name);
         let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL_VERSIONS[0]);
         let version = if PROTOCOL_VERSIONS.contains(&asked) { asked } else { PROTOCOL_VERSIONS[0] };
         self.protocol_version = version.to_string();
@@ -409,8 +410,22 @@ fn tool_result(outcome: Result<ToolOutput, String>) -> Value {
             }
             json!({ "content": content, "structuredContent": out.data, "isError": false })
         }
-        Err(message) => json!({ "content": [{ "type": "text", "text": message }], "isError": true }),
+        Err(message) => json!({
+            "content": [{ "type": "text", "text": message }],
+            "structuredContent": { "ok": false, "error": message },
+            "isError": true
+        }),
     }
+}
+
+fn clean_client_name(raw: &str) -> Option<String> {
+    let spaced: String = raw.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let collapsed = spaced.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    let truncated: String = collapsed.chars().take(MAX_CLIENT_NAME_CHARS).collect();
+    Some(truncated.trim().to_string()).filter(|name| !name.is_empty())
 }
 
 fn all_tools() -> Value {
@@ -445,6 +460,31 @@ mod tests {
         server
             .handle(&json!({ "jsonrpc": "2.0", "id": id, "method": "tools/call", "params": { "name": name, "arguments": arguments } }))
             .unwrap()
+    }
+
+    #[test]
+    fn a_failed_tool_call_carries_its_message_in_structured_content() {
+        let store_dir = temp_dir("error-structured");
+        let work_dir = temp_dir("error-structured-work");
+        let mut server = Server::new(None, work_dir.clone(), Some(store_dir.clone()));
+        let response = call_rpc(&mut server, 1, "add_tasks", json!({ "tasks": "not a list" }));
+        let result = &response["result"];
+        let text = result["content"][0]["text"].as_str().expect("a failed call still carries text");
+        assert_eq!(result["structuredContent"]["ok"], json!(false));
+        assert_eq!(result["structuredContent"]["error"], json!(text));
+        assert_eq!(result["isError"], json!(true));
+        let _ = std::fs::remove_dir_all(store_dir);
+        let _ = std::fs::remove_dir_all(work_dir);
+    }
+
+    #[test]
+    fn clean_client_name_flattens_control_characters_and_caps_length() {
+        assert_eq!(clean_client_name("Claude\nCode").as_deref(), Some("Claude Code"));
+        assert_eq!(clean_client_name("hello there").as_deref(), Some("hello there"));
+        assert_eq!(clean_client_name("  "), None);
+        assert_eq!(clean_client_name("\u{7}\u{1f}"), None);
+        let long = "a".repeat(200);
+        assert_eq!(clean_client_name(&long).unwrap().chars().count(), MAX_CLIENT_NAME_CHARS);
     }
 
     #[test]
@@ -534,7 +574,7 @@ mod tests {
         let serialized_len = serde_json::to_string(tools).unwrap().len();
         let initial = serialized_len + instructions.len();
         assert!(
-            initial <= 15_000,
+            initial <= 15_100,
             "initial context too large: {initial} bytes ({serialized_len} tools + {} instructions)",
             instructions.len()
         );

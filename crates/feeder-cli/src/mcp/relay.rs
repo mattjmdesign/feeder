@@ -5,7 +5,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
-use super::protocol::{ann_local_idempotent, ann_read_only, decode_args, non_empty};
+use super::protocol::{ann_local_write, ann_read_only, decode_args, non_empty};
 use super::{Server, ToolOutput};
 
 const MAX_BATCH: usize = 100;
@@ -150,11 +150,9 @@ impl Server {
                 let _ = write!(text, " Kept {} {} done that you completed in Feeder.", kept_done.len(), plural(kept_done.len(), "task"));
             }
             if missing_ids > 0 {
-                let _ = write!(
-                    text,
-                    "\n{missing_ids} {} no external_id, so the next relay will add a duplicate instead of updating it.",
-                    plural(missing_ids, "task has")
-                );
+                let noun = if missing_ids == 1 { "task has" } else { "tasks have" };
+                let _ =
+                    write!(text, "\n{missing_ids} {noun} no external_id, so the next relay will add a duplicate instead of updating it.");
             }
             text.push_str(&unmatched.hint());
             text
@@ -167,7 +165,8 @@ impl Server {
                 "kept_removed": kept_removed,
                 "kept_done": kept_done,
                 "tasks": tasks,
-                "unmatched_projects": unmatched.names
+                "unmatched_projects": unmatched.names,
+                "missing_external_id": missing_ids
             }),
         ))
     }
@@ -235,7 +234,7 @@ impl Server {
             format!("Added {} {}. Updated {}.", created.len(), plural(created.len(), "event"), updated.len())
         };
         if !kept_removed.is_empty() {
-            let _ = write!(text, " Kept {} hidden that the user removed in Feeder.", kept_removed.len());
+            let _ = write!(text, " Kept {} hidden that you removed in Feeder.", kept_removed.len());
         }
         if missing_ids > 0 {
             let noun = if missing_ids == 1 { "event has" } else { "events have" };
@@ -253,7 +252,8 @@ impl Server {
                 "kept_removed": kept_removed,
                 "pruned": pruned,
                 "events": events,
-                "unmatched_projects": unmatched.names
+                "unmatched_projects": unmatched.names,
+                "missing_external_id": missing_ids
             }),
         ))
     }
@@ -444,7 +444,7 @@ fn add_tasks_schema() -> Value {
             },
             "required": ["tasks"]
         },
-        "annotations": ann_local_idempotent()
+        "annotations": ann_local_write()
     })
 }
 
@@ -482,6 +482,7 @@ fn add_events_schema() -> Value {
                 },
                 "replace_window": {
                     "type": "object",
+                    "additionalProperties": false,
                     "description": "Range fully sent; drops missing events. Max 92 days",
                                         "properties": { "from": { "type": ["string", "integer"] }, "to": { "type": ["string", "integer"] } },
                     "required": ["from", "to"]
@@ -489,7 +490,7 @@ fn add_events_schema() -> Value {
             },
             "required": ["events"]
         },
-        "annotations": ann_local_idempotent()
+        "annotations": ann_local_write()
     })
 }
 
@@ -529,6 +530,11 @@ mod tests {
         let server = server(&dir);
         let added = server.relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "No stable id" }] })).unwrap();
         assert!(added.text.contains("1 task has no external_id"), "{}", added.text);
+        let pair = server
+            .relay_call("add_tasks", &json!({ "source": "Work Claude", "tasks": [{ "title": "First" }, { "title": "Second" }] }))
+            .unwrap();
+        assert_eq!(pair.data["missing_external_id"], json!(2));
+        assert!(pair.text.contains("2 tasks have no external_id"), "{}", pair.text);
         let event = server
             .relay_call(
                 "add_calendar_events",
@@ -539,6 +545,7 @@ mod tests {
             )
             .unwrap();
         assert!(event.text.contains("1 event has no external_id"), "{}", event.text);
+        assert_eq!(event.data["missing_external_id"], json!(1));
     }
 
     #[test]
