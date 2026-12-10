@@ -45,7 +45,7 @@ use rune_kit::shell::TOOLBAR_HEIGHT;
 use rune_kit::{ImageZoom, PaneState, ToastEvent, ToastStack};
 
 pub use media::{MediaSlide, media_slides};
-use watch::{Want, Watcher};
+use watch::{Snapshot, Want, Watcher};
 
 const PAGE: usize = 25;
 pub const STARTER_PROMPT: &str = "Post a short Feeder update for this project.";
@@ -318,6 +318,7 @@ pub struct State {
     pub clock: f64,
     pub window_size: [f32; 2],
     pub error: Option<String>,
+    pub refresh_error: Option<String>,
     pub editors: Editors,
     pub scratch_edit: TextEdit,
     pub icon: bool,
@@ -374,6 +375,7 @@ impl State {
             clock: 0.0,
             window_size: [1180.0, 760.0],
             error: None,
+            refresh_error: None,
             editors: Editors::default(),
             scratch_edit: TextEdit::new(""),
             icon: false,
@@ -1373,6 +1375,10 @@ impl State {
 
     fn apply_snapshot(&mut self, tx: &mut Tx) -> bool {
         let Some(snap) = self.watcher.as_ref().and_then(Watcher::take) else { return false };
+        self.apply_loaded_snapshot(snap, tx)
+    }
+
+    fn apply_loaded_snapshot(&mut self, snap: Snapshot, tx: &mut Tx) -> bool {
         let was_loaded = self.loaded;
         if !self.loaded {
             tx.instant();
@@ -1473,7 +1479,20 @@ impl State {
             self.search.snapshot_query = snap.search_query;
             self.search.hits = snap.search_hits;
         }
-        self.error = snap.error;
+        if load_failed {
+            let message = snap.error.unwrap_or_default();
+            if self.refresh_error.as_deref() != Some(message.as_str()) {
+                self.push_toast(
+                    "store-refresh-error",
+                    ToastItem { title: "Couldn't refresh".into(), description: Some(message.clone()), kind: ToastKind::Error },
+                    Some(6.0),
+                );
+            }
+            self.refresh_error = Some(message);
+        } else {
+            self.refresh_error = None;
+            self.error = snap.error;
+        }
         self.loaded = true;
         self.reconcile_home_filter();
         if self.nav.auto_open_first_project && self.nav.open.is_none() && !self.projects.is_empty() {
@@ -1973,6 +1992,69 @@ mod tests {
         assert!(failed_load_keeps_content(true, true));
         assert!(!failed_load_keeps_content(true, false));
         assert!(!failed_load_keeps_content(false, true));
+    }
+
+    fn loaded_state_with_one_project() -> (State, Tx) {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        let mut snap = Snapshot::default();
+        snap.projects.push(sample_summary(1, "alpha", "Alpha"));
+        s.apply_loaded_snapshot(snap, &mut tx);
+        assert_eq!(s.projects.len(), 1);
+        (s, tx)
+    }
+
+    fn failed_refresh(message: &str) -> Snapshot {
+        Snapshot { error: Some(message.into()), ..Snapshot::default() }
+    }
+
+    #[test]
+    fn refresh_error_keeps_the_loaded_projects_and_toasts_once() {
+        let (mut s, mut tx) = loaded_state_with_one_project();
+
+        s.apply_loaded_snapshot(failed_refresh("busy"), &mut tx);
+
+        assert!(s.error.is_none(), "the Feed must not fall back to the store error page");
+        assert_eq!(s.projects.len(), 1);
+        assert_eq!(s.refresh_error.as_deref(), Some("busy"));
+        assert_eq!(s.toasts.entries().len(), 1);
+        assert_eq!(s.toasts.entries()[0].key, "store-refresh-error");
+    }
+
+    #[test]
+    fn refresh_error_repeated_does_not_stack_toasts() {
+        let (mut s, mut tx) = loaded_state_with_one_project();
+
+        s.apply_loaded_snapshot(failed_refresh("busy"), &mut tx);
+        s.apply_loaded_snapshot(failed_refresh("busy"), &mut tx);
+
+        assert_eq!(s.toasts.entries().len(), 1);
+        assert_eq!(s.refresh_error.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn refresh_error_clears_on_the_next_good_snapshot() {
+        let (mut s, mut tx) = loaded_state_with_one_project();
+
+        s.apply_loaded_snapshot(failed_refresh("busy"), &mut tx);
+        assert!(s.refresh_error.is_some());
+
+        s.apply_loaded_snapshot(Snapshot::default(), &mut tx);
+
+        assert!(s.refresh_error.is_none());
+        assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn refresh_error_before_the_first_load_stays_a_store_error() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+
+        s.apply_loaded_snapshot(failed_refresh("no such table"), &mut tx);
+
+        assert_eq!(s.error.as_deref(), Some("no such table"));
+        assert!(s.refresh_error.is_none());
+        assert!(s.toasts.entries().is_empty());
     }
 
     #[test]
