@@ -300,7 +300,7 @@ pub struct Store {
     curator_ready: Cell<bool>,
 }
 
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 
 fn unsupported_schema(version: i64) -> Error {
     Error::Invalid(format!(
@@ -311,6 +311,25 @@ fn unsupported_schema(version: i64) -> Error {
 fn stored_schema_version(path: &Path) -> Option<i64> {
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     conn.query_row("PRAGMA user_version", [], |row| row.get(0)).ok()
+}
+
+fn duplicate_relay_identity(conn: &Connection) -> Result<Option<String>> {
+    for (table, label) in [("tasks", "to-dos"), ("calendar_events", "calendar events")] {
+        let query = format!(
+            "SELECT lower(source) || ' / ' || external_id FROM {table} \
+             WHERE source IS NOT NULL AND external_id IS NOT NULL \
+             GROUP BY lower(source), external_id HAVING COUNT(*) > 1 LIMIT 1"
+        );
+        let duplicate = conn.query_row(&query, [], |row| row.get::<_, String>(0)).optional()?;
+        if let Some(identity) = duplicate {
+            return Ok(Some(format!("two {label} share the relay identity {identity}")));
+        }
+    }
+    Ok(None)
+}
+
+fn duplicate_relay_error(identity: &str) -> Error {
+    Error::Invalid(format!("{identity}; delete the duplicate rows and open Feeder again"))
 }
 
 impl Store {
@@ -360,12 +379,25 @@ impl Store {
                 crate::notebook::migrate(&tx)?;
                 crate::knowledge::migrate(&tx)?;
                 crate::skills::migrate(&tx)?;
-                retire_planner(&tx)?;
+                crate::standup::migrate(&tx)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             }
             tx.commit()?;
         }
+        ensure_column(&conn, "tasks", "url", "TEXT")?;
+        ensure_column(&conn, "tasks", "removed_at", "INTEGER")?;
         ensure_column(&conn, "skills", "on_request", "INTEGER NOT NULL DEFAULT 0")?;
+        ensure_column(&conn, "calendar_events", "url", "TEXT")?;
+        for (column, definition) in [("meeting_url", "TEXT"), ("color", "TEXT"), ("removed_at", "INTEGER")] {
+            ensure_column(&conn, "calendar_events", column, definition)?;
+        }
+        if let Some(identity) = duplicate_relay_identity(&conn)? {
+            return Err(duplicate_relay_error(&identity));
+        }
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
+             CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
+        )?;
         Ok(Store { conn, dir: dir.to_path_buf(), curator_ready: Cell::new(false) })
     }
 
@@ -1451,11 +1483,6 @@ fn check_identifier(name: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-fn retire_planner(conn: &Connection) -> Result<()> {
-    conn.execute_batch("DROP TABLE IF EXISTS calendar_events; DROP TABLE IF EXISTS tasks;")?;
-    Ok(())
-}
-
 fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS projects (
@@ -1529,8 +1556,47 @@ fn migrate_core(conn: &Connection, dir: &Path) -> Result<()> {
             created_at INTEGER NOT NULL,
             completed_at INTEGER
         );
-        CREATE INDEX IF NOT EXISTS todos_by_project ON todos(project_id, position ASC, id ASC);",
+        CREATE INDEX IF NOT EXISTS todos_by_project ON todos(project_id, position ASC, id ASC);
+        CREATE TABLE IF NOT EXISTS tasks (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            notes TEXT,
+            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+            status TEXT NOT NULL DEFAULT 'todo',
+            priority TEXT,
+            due_at INTEGER,
+            url TEXT,
+            source TEXT,
+            external_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            completed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS tasks_by_status ON tasks(status, due_at, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS tasks_by_external_ci ON tasks(lower(source), external_id) WHERE external_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS calendar_events (
+            id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            notes TEXT,
+            location TEXT,
+            starts_at INTEGER NOT NULL,
+            ends_at INTEGER NOT NULL,
+            all_day INTEGER NOT NULL DEFAULT 0,
+            project_id INTEGER REFERENCES projects(id) ON DELETE SET NULL,
+            task_id INTEGER REFERENCES tasks(id) ON DELETE SET NULL,
+            url TEXT,
+            source TEXT,
+            external_id TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            meeting_url TEXT,
+            color TEXT,
+            removed_at INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS calendar_by_start ON calendar_events(starts_at, id);
+        CREATE UNIQUE INDEX IF NOT EXISTS calendar_by_external_ci ON calendar_events(lower(source), external_id) WHERE external_id IS NOT NULL;",
     )?;
+    ensure_column(conn, "tasks", "removed_at", "INTEGER")?;
     migrate_projects(conn)?;
     migrate_updates(conn, dir)?;
     conn.execute("CREATE INDEX IF NOT EXISTS updates_by_commit ON updates(project_id, commit_sha) WHERE commit_sha IS NOT NULL", [])?;
@@ -1895,48 +1961,41 @@ mod tests {
     }
 
     #[test]
-    fn upgrading_retires_the_planner_tables() {
-        let (store, dir) = temp_store("retire-planner");
-        let project = store.project_named("Retire fixture", None).unwrap();
+    fn upgrades_version_eight_stores_with_workspace_tables() {
+        let (store, dir) = temp_store("workspace-upgrade");
+        let project = store.project_named("Workspace fixture", None).unwrap();
         store.post(project.id, note("Kept update")).unwrap();
-        store
-            .connection()
-            .execute_batch(
-                "CREATE TABLE tasks (id INTEGER PRIMARY KEY);
-                 CREATE TABLE calendar_events (id INTEGER PRIMARY KEY, task_id INTEGER REFERENCES tasks(id));
-                 INSERT INTO tasks (id) VALUES (1);
-                 PRAGMA user_version = 10;",
-            )
-            .unwrap();
+        store.connection().execute_batch("DROP TABLE tasks; DROP TABLE calendar_events; PRAGMA user_version = 8;").unwrap();
         drop(store);
 
         let store = Store::open(&dir).unwrap();
+        assert!(store.tasks(None, None, 10).unwrap().is_empty());
+        assert!(store.calendar_events(0, i64::MAX / 2).unwrap().is_empty());
+        let (task, created) = store.add_task(crate::NewTask { title: "After upgrade".into(), ..crate::NewTask::default() }).unwrap();
+        assert!(created);
+        assert_eq!(store.task(task.id).unwrap().unwrap().title, "After upgrade");
         assert_eq!(store.timeline(10).unwrap()[0].body, "Kept update");
-        let retired: i64 = store
-            .connection()
-            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('tasks', 'calendar_events')", [], |row| {
-                row.get(0)
-            })
-            .unwrap();
-        assert_eq!(retired, 0);
-        let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 11);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
-    fn upgrades_version_nine_stores_without_skill_columns() {
+    fn upgrades_version_nine_stores_without_task_or_skill_columns() {
         let (store, dir) = temp_store("v9-columns-upgrade");
+        let (task, _) = store.add_task(crate::NewTask { title: "Survives the upgrade".into(), ..crate::NewTask::default() }).unwrap();
         let draft = crate::skills::SkillDraft::new("upgrade-column", "Upgrade column fixture.", "Keep this body.");
         store.create_skill(&draft).unwrap();
-        store.connection().execute_batch("ALTER TABLE skills DROP COLUMN on_request; PRAGMA user_version = 9;").unwrap();
+        store
+            .connection()
+            .execute_batch("ALTER TABLE tasks DROP COLUMN removed_at; ALTER TABLE skills DROP COLUMN on_request; PRAGMA user_version = 9;")
+            .unwrap();
         drop(store);
 
         let store = Store::open(&dir).unwrap();
+        assert_eq!(store.task(task.id).unwrap().map(|task| task.title), Some("Survives the upgrade".to_string()));
         assert!(store.skill("upgrade-column").unwrap().is_some_and(|skill| !skill.on_request));
         let version: i64 = store.connection().query_row("PRAGMA user_version", [], |row| row.get(0)).unwrap();
-        assert_eq!(version, 11);
+        assert_eq!(version, SCHEMA_VERSION);
         drop(store);
         std::fs::remove_dir_all(dir).ok();
     }
@@ -2453,6 +2512,26 @@ mod tests {
         let error = Store::open(&dir).err().expect("a newer store must fail to open");
         assert!(error.to_string().contains("newer Feeder"), "{error}");
         assert_eq!(std::fs::read(&database).unwrap(), before);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn open_reports_duplicate_relay_identities() {
+        let (store, dir) = temp_store("duplicate-relay");
+        store.connection().execute_batch("DROP INDEX tasks_by_external_ci").unwrap();
+        for _ in 0..2 {
+            store
+                .connection()
+                .execute(
+                    "INSERT INTO tasks (title, source, external_id, created_at, updated_at) VALUES ('Same task', 'Codex', 'abc', 0, 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        drop(store);
+        let error = Store::open(&dir).err().expect("a store with duplicate rows must fail to open");
+        assert!(error.to_string().contains("relay identity"), "{error}");
+        assert!(error.to_string().contains("codex / abc"), "{error}");
         std::fs::remove_dir_all(dir).ok();
     }
 }

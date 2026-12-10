@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use feeder_core::gardener::{Backend, ChatSummary, Run, RunStatus};
 use feeder_core::skills::{BlockKind, DisabledSkill, SkillBlock, SkillEvent, SkillInstall, SkillSuggestion};
 use feeder_core::{
-    Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, NotebookStamp, OnSimilar, Page, PageDraft, PageFilter,
-    ProjectSummary, Proposal, Reply, Settings, Skill, Standing, Store, now_ms,
+    CalendarEvent, Change, FeedReviewStatus, FeedUpdate, Flag, FlagStatus, GARDENER, HUMAN_AUTHOR, NotebookStamp, OnSimilar, Page,
+    PageDraft, PageFilter, ProjectSummary, Proposal, Reply, Settings, Skill, Standing, Store, Task, TaskStatus, now_ms,
 };
 use feeder_gardener::GardenerStoreExt;
 
@@ -44,6 +44,33 @@ enum Msg {
     PreviewSkillSync,
     ClearSkillActivity,
     Skills(SkillOp),
+    Workspace(WorkspaceOp),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkspaceOp {
+    Task(i64, TaskStatus),
+    AddTask(String, TaskStatus),
+    DeleteTask(i64),
+    RemoveEvent(i64),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WorkspaceData {
+    pub tasks: Vec<Task>,
+    pub events: Vec<CalendarEvent>,
+}
+
+const WORKSPACE_LIST: usize = 500;
+const CALENDAR_BEHIND_MS: i64 = 21 * 86_400_000;
+const CALENDAR_AHEAD_MS: i64 = 56 * 86_400_000;
+
+fn workspace_data(s: &Store) -> feeder_core::Result<WorkspaceData> {
+    let now = now_ms();
+    Ok(WorkspaceData {
+        tasks: s.tasks(None, None, WORKSPACE_LIST)?,
+        events: s.calendar_events(now - CALENDAR_BEHIND_MS, now + CALENDAR_AHEAD_MS)?,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +99,7 @@ pub enum FailedWrite {
     EditUpdate { update_id: i64, body: String },
     Brief { project_id: i64, body: Option<String> },
     Rename { project_id: i64, name: String },
+    Task { title: String, status: TaskStatus },
     CreatePage(PageDraft),
     RevisePage { id: i64, draft: PageDraft },
 }
@@ -101,6 +129,7 @@ enum WriteOp {
     Delete(i64),
     Reply { update_id: i64, body: String },
     Notebook(NotebookOp),
+    Workspace(WorkspaceOp),
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,6 +196,7 @@ struct Loaded {
     skill_suggestion: Option<SkillSuggestion>,
     skill_blocks: Vec<SkillBlock>,
     gardener: GardenerView,
+    workspace: WorkspaceData,
 }
 
 #[derive(Default)]
@@ -189,6 +219,7 @@ pub struct Snapshot {
     pub skill_blocks: Option<Vec<SkillBlock>>,
     pub skills_notice: Option<SkillNotice>,
     pub gardener: Option<GardenerView>,
+    pub workspace: Option<WorkspaceData>,
     pub agent_apps: Vec<(String, PathBuf)>,
     pub error: Option<String>,
     pub mutation_error: Option<String>,
@@ -204,6 +235,7 @@ fn failed_write_of(op: &WriteOp) -> Option<FailedWrite> {
         WriteOp::Brief { id, body } => Some(FailedWrite::Brief { project_id: *id, body: body.clone() }),
         WriteOp::Edit { id, body } => Some(FailedWrite::EditUpdate { update_id: *id, body: body.clone() }),
         WriteOp::Reply { update_id, body } => Some(FailedWrite::Reply { update_id: *update_id, body: body.clone() }),
+        WriteOp::Workspace(WorkspaceOp::AddTask(title, status)) => Some(FailedWrite::Task { title: title.clone(), status: *status }),
         WriteOp::Notebook(NotebookOp::Create(draft)) => Some(FailedWrite::CreatePage(draft.clone())),
         WriteOp::Notebook(NotebookOp::Revise(id, draft)) => Some(FailedWrite::RevisePage { id: *id, draft: draft.clone() }),
         _ => None,
@@ -236,6 +268,17 @@ fn apply_write_op(s: &Store, op: WriteOp, created: &mut Option<i64>) -> Option<S
         WriteOp::Edit { id, body } => s.edit_update(id, &body).err().map(|e| format!("Edit failed: {e}")),
         WriteOp::Delete(id) => s.delete_update(id).err().map(|e| format!("Delete failed: {e}")),
         WriteOp::Reply { update_id, body } => s.add_reply(update_id, "You", true, &body).err().map(|e| format!("Reply failed: {e}")),
+        WriteOp::Workspace(WorkspaceOp::Task(id, status)) => {
+            s.set_task_status(id, status).err().map(|e| format!("Couldn't update the task: {e}"))
+        }
+        WriteOp::Workspace(WorkspaceOp::AddTask(title, status)) => s
+            .add_task(feeder_core::NewTask { title, status: Some(status), ..feeder_core::NewTask::default() })
+            .err()
+            .map(|e| format!("Couldn't add the task: {e}")),
+        WriteOp::Workspace(WorkspaceOp::DeleteTask(id)) => s.delete_task(id).err().map(|e| format!("Couldn't delete the task: {e}")),
+        WriteOp::Workspace(WorkspaceOp::RemoveEvent(id)) => {
+            s.delete_calendar_event(id).err().map(|e| format!("Couldn't remove the event: {e}"))
+        }
         WriteOp::Notebook(op) => {
             let result = match op {
                 NotebookOp::Create(draft) => s.create_page(draft.clone(), "You", None, OnSimilar::Allow).map(|page| {
@@ -334,6 +377,7 @@ impl Watcher {
                                 Msg::DeleteUpdate(id) => writes.push(WriteOp::Delete(id)),
                                 Msg::AddReply(update_id, body) => writes.push(WriteOp::Reply { update_id, body }),
                                 Msg::Notebook(op) => writes.push(WriteOp::Notebook(op)),
+                                Msg::Workspace(op) => writes.push(WriteOp::Workspace(op)),
                                 Msg::SaveSettings(settings) => {
                                     if let Err(e) = settings.save(&feeder_core::data_dir()) {
                                         mutation_error = Some(format!("Couldn't save settings: {e}"));
@@ -435,6 +479,7 @@ impl Watcher {
                     let disabled_skills = s.disabled_skills()?;
                     let skill_suggestion = s.pending_skill_suggestion()?;
                     let skill_blocks = s.skill_blocks()?;
+                    let workspace = workspace_data(s)?;
                     Ok(Loaded {
                         projects,
                         feed,
@@ -449,6 +494,7 @@ impl Watcher {
                         skill_suggestion,
                         skill_blocks,
                         gardener,
+                        workspace,
                     })
                 });
                 let skill_installs = if installs_scanned_at.is_none_or(|at| at.elapsed() >= INSTALL_RESCAN) {
@@ -498,6 +544,7 @@ impl Watcher {
                             skill_blocks: Some(loaded.skill_blocks),
                             skills_notice,
                             gardener: Some(loaded.gardener),
+                            workspace: Some(loaded.workspace),
                             agent_apps,
                             want,
                             timeline_limit,
@@ -613,6 +660,10 @@ impl Watcher {
         self.tx.send(Msg::Skills(op)).ok();
     }
 
+    pub fn workspace(&self, op: WorkspaceOp) {
+        self.tx.send(Msg::Workspace(op)).ok();
+    }
+
     pub fn notebook(&self, op: NotebookOp) {
         self.tx.send(Msg::Notebook(op)).ok();
     }
@@ -649,6 +700,9 @@ fn publish(slot: &Mutex<Option<Snapshot>>, wake: &rune::Waker, mut snapshot: Sna
             }
             if snapshot.skill_blocks.is_none() {
                 snapshot.skill_blocks = prev.skill_blocks;
+            }
+            if snapshot.workspace.is_none() {
+                snapshot.workspace = prev.workspace;
             }
             if snapshot.skills_notice.is_none() {
                 snapshot.skills_notice = prev.skills_notice;
@@ -823,7 +877,12 @@ mod tests {
     }
 
     #[test]
-    fn rename_writes_keep_their_text_when_they_fail() {
+    fn task_and_rename_writes_keep_their_text_when_they_fail() {
+        let task = failed_write_of(&WriteOp::Workspace(WorkspaceOp::AddTask("Write the tests".into(), TaskStatus::Todo)));
+        assert!(
+            matches!(task, Some(FailedWrite::Task { ref title, status }) if title == "Write the tests" && status == TaskStatus::Todo),
+            "{task:?}"
+        );
         let rename = failed_write_of(&WriteOp::Rename { id: 3, name: "New Name".into() });
         assert!(matches!(rename, Some(FailedWrite::Rename { project_id: 3, ref name }) if name == "New Name"), "{rename:?}");
         assert!(failed_write_of(&WriteOp::AllSeen).is_none());

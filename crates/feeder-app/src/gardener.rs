@@ -166,6 +166,21 @@ impl State {
         self.notebook.gardener.chats.retain(|c| c.run_id != run_id);
     }
 
+    pub fn start_standup_review(&mut self, prompt: String, tx: &mut Tx) -> bool {
+        if self.notebook.chat.phase == Phase::Working
+            || is_busy(self)
+            || self.wake.is_none()
+            || crate::curator_settings::selected(self).is_none()
+            || self.notebook.gardener.running.is_some()
+        {
+            return false;
+        }
+        self.gardener_close();
+        self.select_tab(crate::Tab::Curator, tx);
+        self.gardener_start(Scope::Notebook, SessionMode::Ask, prompt, Some("Weekly standup"));
+        true
+    }
+
     pub fn ask_curator(&mut self, question: String) {
         self.notebook.query = TextEdit::new("");
         self.notebook.apply_tree_filter();

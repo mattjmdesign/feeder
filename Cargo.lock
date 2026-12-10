@@ -1015,6 +1015,8 @@ dependencies = [
  "feeder-gardener",
  "rune",
  "rune-kit",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

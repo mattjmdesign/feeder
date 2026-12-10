@@ -168,6 +168,10 @@ pub fn local_time(ms: i64) -> LocalTime {
     LocalTime { year, month, day, weekday, minute_of_day: (secs.rem_euclid(86_400) / 60) as u16 }
 }
 
+pub fn local_day_start(day_key: i64) -> i64 {
+    local_seconds_to_ms(day_key * 86_400)
+}
+
 pub fn day_key(ms: i64) -> i64 {
     let (y, m, d, _) = local_ymd(ms);
     days_from_civil(y, m, d)

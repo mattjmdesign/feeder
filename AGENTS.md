@@ -38,6 +38,7 @@ pnpm --dir site dev
 | `crates/feeder-core` | The store (SQLite), Library, knowledge flags/changes, and agent setup (`setup` edits each tool's MCP config) |
 | `crates/feeder-gardener` | The Curator runtime and storage: provider sessions, ACP, authentication, browser login, profile, preferences, stream parsing, and the run/chat tables |
 | `crates/feeder-core/src/gardener` | Shared Curator types and instructions (`Backend`, `Run`, `SessionMode`, `Event`); the run/chat tables and store methods live in `feeder-gardener` |
+| `crates/feeder-core/src/workspace.rs` | Tasks and calendar events relayed in by other agents over MCP (`add_tasks`, `add_calendar_events`, `get_workspace`). Idempotent on `(source, external_id)`. |
 | `crates/feeder-core/src/skills` | The shared Skills hub: `SKILL.md` frontmatter, file manifests and SHA-256 digests, import/sync from upstream folders, and the SQLite metadata. `homes.rs` is the one table of agent skill folders; `disable.rs` finds every install and disables/restores them; `delete.rs` deletes them for good and keeps deleted skills and packages out of imports; `suggest.rs` stores Curator's cleanup suggestions. `feeder mcp` serves the hub as tools plus the official Skills over MCP extension |
 | `crates/feeder-cli` | The `feeder` command, MCP server (`feeder mcp`), Curator CLI (`feeder curator`), and optional local HTTP companion (`feeder serve`) |
 | `crates/feeder-app` | The window, in [Rune](https://github.com/anomalyco/rune). Includes Feed (projects sidebar, timeline, project updates), Library, Skills, Curator (`gardener.rs`, `curator_settings.rs`, `curator_sign_in.rs`), scoped media loading (`media.rs`), `updater.m` (Sparkle), and `notify.m` (UserNotifications) |
@@ -163,8 +164,8 @@ target/debug/feeder-app --snap "$TMPDIR/nb.png" --scene notebook --size 1180x760
 
 - Home is the default; other scenes include `feed`, `feed-project`, `notebook`, `notebook-page`,
   `notebook-new`, `notebook-gardener`, `notebook-gardener-working`, `notebook-curator-background`,
-  `notebook-curator-revision`, `notebook-curator-diagram`, `curator`, `skills`, `skills-activity`,
-  `skills-design`, `skills-detail`, `skills-menu`, `skills-review`,
+  `notebook-curator-revision`, `notebook-curator-diagram`, `curator`, `tasks`, `tasks-done`,
+  `calendar`, `skills`, `skills-activity`, `skills-design`, `skills-detail`, `skills-menu`, `skills-review`,
   `skills-package-review`, `skills-disabled`, `skills-sync-check`, `settings`, `settings-curator`, `curator-picker`, and
   `app-icon` (see `scenes` in `crates/feeder-app/src/main.rs`).
 - Rune's built-in headless CLI flags (`--snap`, `--frames`, `--script`, `--realtime`, `--trace`)
