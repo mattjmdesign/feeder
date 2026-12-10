@@ -27,14 +27,7 @@ pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
     let sk = &s.skills;
     let mut top = row().w_full().gap(12.0).center_y().child(text("Activity").font(style::DISPLAY).color(p.text));
     if !sk.activity.is_empty() {
-        top = top.child(rune::spacer()).child(
-            Button::new("Clear Log")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| s.clear_skill_activity())
-                .build(k)
-                .key("skills-activity-clear"),
-        );
+        top = top.child(rune::spacer()).child(clear_log_control(sk.confirm_clear, k));
     }
     let page = col().key("skills-activity").w_full().max_w(INDEX_MAX_W).gap(32.0).child(top);
     if sk.activity.is_empty() {
@@ -50,6 +43,39 @@ pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
         page = page.child(skills_section(s, p));
     }
     page.child(recent_section(s, p))
+}
+
+fn clear_log_control(confirming: bool, k: &Kit) -> El {
+    if !confirming {
+        return Button::new("Clear Log")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.skills.confirm_clear = true)
+            .build(k)
+            .key("skills-activity-clear");
+    }
+    row()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Clear Log for Good")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| {
+                    s.skills.confirm_clear = false;
+                    s.clear_skill_activity();
+                })
+                .build(k)
+                .key("skills-activity-clear-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut State| s.skills.confirm_clear = false)
+                .build(k)
+                .key("skills-activity-clear-cancel"),
+        )
 }
 
 fn card() -> El {

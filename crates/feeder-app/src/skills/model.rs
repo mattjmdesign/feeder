@@ -1,13 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 use feeder_core::setup::Tool;
 use feeder_core::skills::{
     DisabledSkill, SKILL_FILE, Skill, SkillActivitySummary, SkillBlock, SkillEvent, SkillFile, SkillInstall, SkillState, SkillSuggestion,
     ToolActivity, catalog_package, client_name, package_rank, parse_frontmatter, read_file, read_tree, skill_package,
 };
-use rune::{TextEdit, Waker};
+use rune::{Latest, TextEdit, Waker};
 use rune_kit::TreeModel;
 
 use super::files::FileBrowser;
@@ -172,10 +171,9 @@ pub struct SkillDetail {
 }
 
 struct SkillLoadDone {
-    generation: u64,
     skill_name: String,
     active_file: String,
-    result: Result<SkillDetail, String>,
+    detail: SkillDetail,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -223,13 +221,16 @@ pub struct Skills {
     pub blocks: Vec<SkillBlock>,
     pub review: Option<SkillReview>,
     pub confirm_delete: Option<String>,
+    pub confirm_clear: bool,
     pub suggestion: Option<SkillSuggestion>,
     pub suggestion_skipped: HashSet<String>,
     scene_candidates: Vec<String>,
     scene_review: Option<SceneReview>,
-    generation: u64,
-    in_flight: Option<(u64, String, String, String)>,
-    pending_load: Arc<Mutex<Option<SkillLoadDone>>>,
+    in_flight: Option<(String, String, String)>,
+    detail_load: Latest<SkillLoadDone>,
+    load_waker_set: bool,
+    #[cfg(test)]
+    rebuilds: usize,
 }
 
 const OTHER_TOOL_LABELS: &[&str] = &["Amp", "Claude", "Copilot", "Gemini", "OpenBot", "Shared agents", "Windsurf", "Zed"];
@@ -277,13 +278,16 @@ impl Default for Skills {
             blocks: Vec::new(),
             review: None,
             confirm_delete: None,
+            confirm_clear: false,
             suggestion: None,
             suggestion_skipped: HashSet::new(),
             scene_candidates: Vec::new(),
             scene_review: None,
-            generation: 0,
             in_flight: None,
-            pending_load: Arc::new(Mutex::new(None)),
+            detail_load: Latest::default(),
+            load_waker_set: false,
+            #[cfg(test)]
+            rebuilds: 0,
         }
     }
 }
@@ -403,11 +407,13 @@ impl Skills {
 
     pub fn set_skills(&mut self, mut list: Vec<Skill>, wake: Option<&Waker>) {
         list.sort_by(|a, b| a.name.cmp(&b.name));
-        self.list = list;
-        self.rebuild_derived();
-        self.resolve_scene_candidates();
-        self.resolve_scene_review();
-        self.sync_tree();
+        if list != self.list {
+            self.list = list;
+            self.rebuild_derived();
+            self.resolve_scene_candidates();
+            self.resolve_scene_review();
+            self.sync_tree();
+        }
         if let Some(name) = self.open.clone() {
             let need_reload = match &self.detail {
                 Some(d) if d.name == name && d.active_file == self.active_file => {
@@ -478,6 +484,10 @@ impl Skills {
     }
 
     fn rebuild_derived(&mut self) {
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
         let collections = classify_skills(&self.list);
         let mut skill_collection = HashMap::new();
         for (idx, col) in collections.iter().enumerate() {
@@ -561,6 +571,7 @@ impl Skills {
         self.sync_check = None;
         self.review = None;
         self.confirm_delete = None;
+        self.confirm_clear = false;
         self.open = None;
         self.active_file = SKILL_FILE.to_string();
         self.loading_file = None;
@@ -622,6 +633,7 @@ impl Skills {
         let Some(name) = self.open.clone() else { return };
         let hash = self.skill(&name).map_or("", |s| s.content_hash.as_str());
         let result = read_skill_detail(&self.skill_root(), &name, &self.active_file, hash);
+        self.detail_load.cancel();
         self.detail = Some(result);
         self.loading_file = None;
         self.in_flight = None;
@@ -639,47 +651,41 @@ impl Skills {
             self.loading_file = None;
             return;
         }
-        if self.in_flight.as_ref().is_some_and(|(_, n, f, h)| *n == name && *f == file && *h == hash) {
+        if self.in_flight.as_ref().is_some_and(|(n, f, h)| *n == name && *f == file && *h == hash) {
             return;
         }
-        if wake.is_none() {
+        self.attach_load_waker(wake);
+        if wake.is_none() || !self.load_waker_set {
             self.load_detail_sync();
             return;
         }
-        self.generation = self.generation.wrapping_add(1);
-        let gen_id = self.generation;
-        self.in_flight = Some((gen_id, name.clone(), file.clone(), hash.clone()));
-        self.loading_file = Some(file.clone());
         let root = self.skill_root();
-        let slot = self.pending_load.clone();
-        let wake = wake.cloned();
-        let spawned = std::thread::Builder::new().name("feeder-skill-read".into()).spawn(move || {
-            let detail = read_skill_detail(&root, &name, &file, &hash);
-            store_load(&slot, SkillLoadDone { generation: gen_id, skill_name: name, active_file: file, result: Ok(detail) });
-            if let Some(w) = wake {
-                w();
-            }
+        self.in_flight = Some((name.clone(), file.clone(), hash.clone()));
+        self.loading_file = Some(file.clone());
+        self.detail_load.request((root, name, file, hash), |(root, skill_name, active_file, hash)| SkillLoadDone {
+            detail: read_skill_detail(&root, &skill_name, &active_file, &hash),
+            skill_name,
+            active_file,
         });
-        if spawned.is_err() {
-            self.load_detail_sync();
+    }
+
+    fn attach_load_waker(&mut self, wake: Option<&Waker>) {
+        if self.load_waker_set {
+            return;
         }
+        let Some(wake) = wake else { return };
+        self.detail_load.set_waker(wake.clone());
+        self.load_waker_set = true;
     }
 
     pub fn poll(&mut self) -> bool {
-        let Ok(mut guard) = self.pending_load.lock() else { return false };
-        let Some(done) = guard.take() else { return false };
-        drop(guard);
-        if done.generation != self.generation
-            || self.open.as_deref() != Some(done.skill_name.as_str())
-            || self.active_file != done.active_file
-        {
+        let Some(done) = self.detail_load.take() else { return false };
+        if self.open.as_deref() != Some(done.skill_name.as_str()) || self.active_file != done.active_file {
             return false;
         }
         self.loading_file = None;
         self.in_flight = None;
-        if let Ok(detail) = done.result {
-            self.detail = Some(detail);
-        }
+        self.detail = Some(done.detail);
         true
     }
 
@@ -697,9 +703,10 @@ impl Skills {
         if self.file_browser.close() {
             return true;
         }
-        if self.review.is_some() || self.confirm_delete.is_some() {
+        if self.review.is_some() || self.confirm_delete.is_some() || self.confirm_clear {
             self.review = None;
             self.confirm_delete = None;
+            self.confirm_clear = false;
             return true;
         }
         if self.open.is_some() && self.active_file != SKILL_FILE {
@@ -789,14 +796,6 @@ impl Skills {
             return Vec::new();
         };
         col.members.iter().filter(|m| m.as_str() != name).filter_map(|m| self.skill(m)).take(limit).collect()
-    }
-}
-
-fn store_load(slot: &Mutex<Option<SkillLoadDone>>, done: SkillLoadDone) {
-    if let Ok(mut pending) = slot.lock()
-        && pending.as_ref().is_none_or(|held| held.generation < done.generation)
-    {
-        *pending = Some(done);
     }
 }
 
@@ -1659,12 +1658,8 @@ mod tests {
     #[test]
     fn opening_a_skill_selects_its_tree_row_and_shelves_select_packages() {
         let root = TempDir::new("selection");
-        let mut skills = Skills {
-            list: vec![sample_skill("motion-craft", "Spring animations.", None, None)],
-            root_override: Some(root.path().to_path_buf()),
-            ..Default::default()
-        };
-        skills.set_skills(skills.list.clone(), None);
+        let mut skills = Skills { root_override: Some(root.path().to_path_buf()), ..Default::default() };
+        skills.set_skills(vec![sample_skill("motion-craft", "Spring animations.", None, None)], None);
 
         skills.open_skill("motion-craft", None);
         assert!(skills.tree.is_selected("skill:motion-craft"));
@@ -1733,39 +1728,54 @@ mod tests {
 
     #[test]
     fn a_slower_older_read_cannot_replace_a_newer_one() {
-        let detail = |body: &str| SkillDetail {
-            name: "demo".to_string(),
-            active_file: "notes.md".to_string(),
-            content_hash: "abc".to_string(),
-            files: Vec::new(),
-            frontmatter: Vec::new(),
-            copy_source: Some(body.to_string()),
-            body: Some(FileBody::Markdown(body.to_string())),
-            error: None,
-        };
-        let mut skills = Skills {
-            list: vec![sample_skill("demo", "Demo skill.", None, None)],
-            open: Some("demo".to_string()),
-            active_file: "notes.md".to_string(),
-            loading_file: Some("notes.md".to_string()),
-            generation: 2,
-            in_flight: Some((2, "demo".to_string(), "notes.md".to_string(), "abc".to_string())),
-            ..Default::default()
-        };
+        let root = TempDir::new("latest");
+        let dir = root.path().join("demo");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(SKILL_FILE), "---\nname: demo\ndescription: Demo skill.\n---\n\n# Demo\n").unwrap();
+        std::fs::write(dir.join("notes.md"), "# Notes\n\nOlder.\n").unwrap();
 
-        let load = |generation: u64, body: &str| SkillLoadDone {
-            generation,
-            skill_name: "demo".to_string(),
-            active_file: "notes.md".to_string(),
-            result: Ok(detail(body)),
-        };
-        store_load(&skills.pending_load, load(2, "newest"));
-        store_load(&skills.pending_load, load(1, "stale"));
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake: Waker = std::sync::Arc::new(move || {
+            let _ = wake_tx.send(());
+        });
+        let mut skills = Skills { root_override: Some(root.path().to_path_buf()), ..Default::default() };
+        skills.set_skills(vec![sample_skill("demo", "Demo skill.", None, None)], None);
 
-        assert!(skills.poll());
-        assert!(matches!(skills.detail.as_ref().and_then(|detail| detail.copy_source.as_deref()), Some("newest")));
+        skills.open_skill("demo", Some(&wake));
+        skills.open_file("notes.md", Some(&wake));
+        assert_eq!(skills.loading_file.as_deref(), Some("notes.md"));
+        skills.open_file(SKILL_FILE, Some(&wake));
+        assert_eq!(skills.loading_file.as_deref(), Some(SKILL_FILE));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !skills.poll() {
+            assert!(std::time::Instant::now() < deadline, "the newest read never lands");
+            wake_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("a read lands");
+        }
+        let detail = skills.detail.as_ref().expect("the newest read lands");
+        assert_eq!(detail.active_file, SKILL_FILE);
+        assert!(matches!(&detail.body, Some(FileBody::Markdown(body)) if body.contains("# Demo")));
         assert!(skills.loading_file.is_none());
         assert!(skills.in_flight.is_none());
+        assert!(!skills.poll(), "the older read's answer never replaces the newest");
+    }
+
+    #[test]
+    fn repeating_the_same_skill_list_leaves_the_derived_work_alone() {
+        let list = vec![sample_skill("better-ui", "Surface polish.", None, None), sample_skill("better-colors", "Palettes.", None, None)];
+        let mut skills = Skills::default();
+        skills.set_skills(list.clone(), None);
+        let first = skills.rebuilds;
+        assert_eq!(first, 1);
+        let sources = skills.sources.clone();
+
+        skills.set_skills(list.clone(), None);
+        assert_eq!(skills.rebuilds, first, "an unchanged list is not reclassified or rebuilt");
+
+        skills.set_skills(vec![sample_skill("better-ui", "Surface polish and motion.", None, None)], None);
+        assert_eq!(skills.rebuilds, first + 1, "a changed list is reclassified");
+        assert_ne!(skills.sources, sources);
+        assert_eq!(skills.sources.iter().map(|source| source.members.len()).sum::<usize>(), 1);
     }
 
     #[test]
@@ -2031,5 +2041,19 @@ mod tests {
         assert!(skills.escape(None));
         assert!(skills.review.is_none());
         assert_eq!(skills.open.as_deref(), Some("coss"));
+    }
+
+    #[test]
+    fn a_pending_clear_waits_for_a_second_press_or_escape() {
+        let mut skills = Skills::default();
+        assert!(!skills.confirm_clear);
+
+        skills.confirm_clear = true;
+        assert!(skills.escape(None));
+        assert!(!skills.confirm_clear);
+
+        skills.confirm_clear = true;
+        skills.set_shelf(SkillShelf::All);
+        assert!(!skills.confirm_clear, "changing where you look drops a pending clear");
     }
 }
