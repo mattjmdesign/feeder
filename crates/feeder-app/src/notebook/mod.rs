@@ -1,13 +1,14 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
 use feeder_core::{
     CANONICAL_TOPICS, Kind, Page, PageDraft, Standing, TopicSummary, ago, infer_topic, normalize_topic, toggle_markdown_task, topic_counts,
     topic_label,
 };
 use rune::{
-    Color, Cursor, El, Icon, Key, KeyEvent, Link, LinkPaint, ScrollSpec, TextEdit, Transition, Tx, auto_grow, col, el, icon, memo, oklch,
-    row, text, text_input,
+    Color, Cursor, El, Icon, Key, KeyEvent, ScrollSpec, Span, TextEdit, Transition, Tx, auto_grow, col, el, icon, memo, oklch, row, text,
+    text_input,
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
@@ -63,7 +64,7 @@ pub enum Shelf {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NavNode {
     Topic { slug: String, label: String, count: usize },
-    Page { id: i64, title: String, kind: Kind, topic: String, search_blob: String },
+    Page { id: i64, title: String, kind: Kind, topic: String },
 }
 
 impl NavNode {
@@ -75,6 +76,26 @@ impl NavNode {
     }
 }
 
+struct SearchText {
+    title: String,
+    topic_slug: String,
+    topic_label: String,
+    tags: Vec<String>,
+    body: String,
+}
+
+impl SearchText {
+    fn new(p: &Page) -> SearchText {
+        SearchText {
+            title: p.title.to_lowercase(),
+            topic_slug: p.topic.to_lowercase(),
+            topic_label: topic_label(&p.topic).to_lowercase(),
+            tags: p.tags.iter().map(|t| t.to_lowercase()).collect(),
+            body: p.body.to_lowercase(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Derived {
     pages_revision: u64,
@@ -82,6 +103,7 @@ struct Derived {
     topics: Vec<TopicSummary>,
     backlinks: HashMap<i64, Vec<i64>>,
     related: HashMap<i64, Vec<i64>>,
+    search: Vec<SearchText>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,7 +190,28 @@ pub struct Editor {
     pub preview: bool,
     pub discard_confirm: bool,
     pub error: Option<String>,
+    decorations: DecorationCache,
     initial: (Kind, TopicChoice, String, String, String, Vec<String>),
+}
+
+type DecorationCache = RefCell<Option<(u64, usize, bool, Vec<Span>)>>;
+
+fn decoration_key(text: &str, dark: bool) -> (u64, usize, bool) {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    (hasher.finish(), text.len(), dark)
+}
+
+fn cached_decorations(cache: &DecorationCache, text: &str, dark: bool, build: impl FnOnce() -> Vec<Span>) -> Vec<Span> {
+    let key = decoration_key(text, dark);
+    if let Some((hash, len, cached_dark, spans)) = cache.borrow().as_ref()
+        && (*hash, *len, *cached_dark) == key
+    {
+        return spans.clone();
+    }
+    let spans = build();
+    *cache.borrow_mut() = Some((key.0, key.1, key.2, spans.clone()));
+    spans
 }
 
 pub struct CaptureEditor {
@@ -208,6 +251,7 @@ impl Editor {
             preview: false,
             discard_confirm: false,
             error: None,
+            decorations: RefCell::new(None),
             initial,
         }
     }
@@ -229,6 +273,7 @@ impl Editor {
             preview: false,
             discard_confirm: false,
             error: None,
+            decorations: RefCell::new(None),
             initial,
         }
     }
@@ -252,6 +297,7 @@ impl Editor {
             preview: false,
             discard_confirm: false,
             error: err,
+            decorations: RefCell::new(None),
             initial: (draft.kind, topic_choice, String::new(), String::new(), String::new(), Vec::new()),
         }
     }
@@ -288,6 +334,10 @@ impl Editor {
     fn is_typing(&self) -> bool {
         self.title.focused || self.topic_custom.focused || self.body.focused
     }
+
+    fn decorations(&self, p: &Palette, k: &Kit) -> Vec<Span> {
+        cached_decorations(&self.decorations, &self.body.text, p.dark, || markdown_decorations(&self.body.text, p, k))
+    }
 }
 
 impl Notebook {
@@ -319,6 +369,7 @@ impl Notebook {
     fn rebuild_derived(&mut self) {
         let topics = topic_counts(&self.pages);
         let index = self.pages.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
+        let search = self.pages.iter().map(SearchText::new).collect();
         let (backlinks, related) = link_index(&self.pages);
         let visible = self.visible.get_mut();
         visible.key = None;
@@ -329,6 +380,7 @@ impl Notebook {
         derived.topics = topics;
         derived.backlinks = backlinks;
         derived.related = related;
+        derived.search = search;
     }
 
     fn topics(&self) -> &[TopicSummary] {
@@ -364,12 +416,10 @@ impl Notebook {
             let mut topic_pages: Vec<&Page> = self.pages.iter().filter(|p| !p.is_archived() && p.topic == ts.topic).collect();
             topic_pages.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
             for pg in topic_pages {
-                let search_blob =
-                    format!("{} {} {} {} {}", pg.title, pg.topic, topic_label(&pg.topic), pg.tags.join(" "), pg.body).to_lowercase();
                 self.tree.insert(
                     Some(&folder_id),
                     format!("page:{}", pg.id),
-                    NavNode::Page { id: pg.id, title: pg.title.clone(), kind: pg.kind, topic: pg.topic.clone(), search_blob },
+                    NavNode::Page { id: pg.id, title: pg.title.clone(), kind: pg.kind, topic: pg.topic.clone() },
                 );
             }
             let open = was_expanded.get(&folder_id).copied().unwrap_or(true);
@@ -381,15 +431,22 @@ impl Notebook {
     }
 
     pub fn apply_tree_filter(&mut self) {
-        let words: Vec<String> = self.query.text.split_whitespace().map(str::to_lowercase).collect();
+        let words = query_words(&self.query.text);
         if words.is_empty() {
             self.tree.clear_filter();
-        } else {
-            self.tree.filter(|node| match node {
-                NavNode::Topic { .. } => false,
-                NavNode::Page { search_blob, .. } => words.iter().all(|w| search_blob.contains(w.as_str())),
-            });
+            return;
         }
+        let keep: HashSet<i64> = self
+            .pages
+            .iter()
+            .zip(&self.derived.search)
+            .filter(|(_, text)| score(text, &words).is_some())
+            .map(|(page, _)| page.id)
+            .collect();
+        self.tree.filter(|node| match node {
+            NavNode::Topic { .. } => false,
+            NavNode::Page { id, .. } => keep.contains(id),
+        });
     }
 
     pub fn sync_tree_selection(&mut self) {
@@ -417,7 +474,7 @@ impl Notebook {
         if cached {
             return;
         }
-        let words: Vec<String> = self.query.text.split_whitespace().map(str::to_lowercase).collect();
+        let words = query_words(&self.query.text);
         let search_all_active = !words.is_empty() && !matches!(self.shelf, Shelf::Archived);
         let on_shelf = |p: &&Page| -> bool {
             if search_all_active {
@@ -429,8 +486,13 @@ impl Notebook {
                 Shelf::Archived => p.is_archived(),
             }
         };
-        let mut scored: Vec<(usize, &Page)> =
-            self.pages.iter().filter(on_shelf).filter_map(|p| score(p, &words).map(|sc| (sc, p))).collect();
+        let mut scored: Vec<(usize, &Page)> = self
+            .pages
+            .iter()
+            .zip(&self.derived.search)
+            .filter(|(p, _)| on_shelf(p))
+            .filter_map(|(p, text)| score(text, &words).map(|sc| (sc, p)))
+            .collect();
         if !words.is_empty() {
             scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.updated_at.cmp(&a.1.updated_at)));
         }
@@ -440,22 +502,22 @@ impl Notebook {
     }
 }
 
-fn score(p: &Page, words: &[String]) -> Option<usize> {
+fn query_words(query: &str) -> Vec<String> {
+    query.split_whitespace().map(str::to_lowercase).collect()
+}
+
+fn score(text: &SearchText, words: &[String]) -> Option<usize> {
     if words.is_empty() {
         return Some(0);
     }
-    let title = p.title.to_lowercase();
-    let topic_slug = p.topic.to_lowercase();
-    let topic_name = topic_label(&p.topic).to_lowercase();
-    let body = p.body.to_lowercase();
     words.iter().try_fold(0, |acc, w| {
-        let hit = if title.contains(w.as_str()) {
+        let hit = if text.title.contains(w.as_str()) {
             6
-        } else if topic_slug.contains(w.as_str()) || topic_name.contains(w.as_str()) {
+        } else if text.topic_slug.contains(w.as_str()) || text.topic_label.contains(w.as_str()) {
             5
-        } else if p.tags.iter().any(|t| t.to_lowercase().contains(w.as_str())) {
+        } else if text.tags.iter().any(|t| t.contains(w.as_str())) {
             4
-        } else if body.contains(w.as_str()) {
+        } else if text.body.contains(w.as_str()) {
             2
         } else {
             return None;
@@ -1101,9 +1163,6 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
     let id = page.id;
     let copied = s.is_copied(CopyTarget::NotebookPage(id));
 
-    let back_a11y = if page.is_archived() { "Back to Archived".to_string() } else { format!("Back to {}", topic_label(&page.topic)) };
-    let back_shelf = if page.is_archived() { Shelf::Archived } else { Shelf::Topic(page.topic.clone()) };
-
     let copy_btn = Button::new(if copied { "Copied" } else { "Copy" })
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Regular)
@@ -1175,20 +1234,7 @@ fn page_view(s: &State, page: &Page, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
 
     let actions = row().gap(6.0).center_y().child(copy_btn).child(edit_btn).child(more_menu);
 
-    let top_bar = row()
-        .w_full()
-        .pb(20.0)
-        .center_y()
-        .child(
-            text("Back")
-                .key("nb-back")
-                .font(style::CONTROL)
-                .color(p.text_2)
-                .link(Link::new(0.."Back".len(), "back").label(back_a11y).hover(LinkPaint::new().color(p.text).underline(p.text_3)))
-                .on_link(move |s: &mut State, _: &str, _: &mut Tx| s.notebook_shelf(back_shelf.clone())),
-        )
-        .child(rune::spacer())
-        .child(actions);
+    let top_bar = row().w_full().pb(20.0).center_y().child(rune::spacer()).child(actions);
 
     let banner = pattern_banner(&page.topic, topic_slot(&page.topic), p.dark).mb(28.0);
     let mut doc = col().key(format!("nb-sheet-{id}")).w_full().max_w(DOC_MAX_W).transition(Transition::none()).child(top_bar).child(banner);
@@ -1744,10 +1790,10 @@ fn editor_view(nb: &Notebook, ed: &Editor, p: &Palette, k: &Kit, layer: &mut Vec
         if ed.body.text.trim().is_empty() {
             text("Nothing to preview yet.").font(style::PROSE).color(p.text_3).mt(24.0)
         } else {
-            render_article_markdown(&ed.body.text, None, p, k).mt(22.0)
+            memo("nb-editor-preview", (&ed.body.text, p.dark), || render_article_markdown(&ed.body.text, None, p, k)).mt(22.0)
         }
     } else {
-        let spans = markdown_decorations(&ed.body.text, p, k);
+        let spans = ed.decorations(p, k);
         text_input(&ed.body, style::PROSE)
             .key("nb-f-body")
             .w_full()
@@ -2230,6 +2276,106 @@ mod tests {
         assert_eq!(nb.visible().iter().map(|p| p.id).collect::<Vec<_>>(), [4], "topic label matches search too");
     }
 
+    fn search_notebook() -> Notebook {
+        let mut nb = Notebook::default();
+        let mut pages = vec![
+            page(1, Kind::Pitfall, "rust", "Scroll view collapses", &["layout"], Standing::Current),
+            page(2, Kind::Fix, "sqlite", "Reads stall on long writes", &["locks"], Standing::Current),
+            page(3, Kind::Pattern, "nextjs", "Keep metadata in server components", &["app-router"], Standing::Current),
+        ];
+        pages[0].body = "The volcano erupted during the migration.".into();
+        pages[1].body = "Writes pile up while readers wait.".into();
+        pages[2].body = "Renders on the server before hydration.".into();
+        nb.set_pages(pages);
+        nb
+    }
+
+    fn visible_ids(nb: &Notebook) -> Vec<i64> {
+        nb.visible().iter().map(|p| p.id).collect()
+    }
+
+    fn tree_page_ids(nb: &Notebook) -> Vec<String> {
+        let mut ids: Vec<String> = (0..nb.tree.visible_len())
+            .filter_map(|row| nb.tree.visible_id(row))
+            .filter(|id| id.starts_with("page:"))
+            .map(str::to_string)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn search_matches_title_body_tag_and_combined_fields() {
+        let mut nb = search_notebook();
+
+        nb.query = TextEdit::new("scroll");
+        nb.apply_tree_filter();
+        assert_eq!(visible_ids(&nb), [1], "a title word matches");
+        assert_eq!(tree_page_ids(&nb), ["page:1"]);
+
+        nb.query = TextEdit::new("volcano");
+        nb.apply_tree_filter();
+        assert_eq!(visible_ids(&nb), [1], "a body-only word matches");
+        assert_eq!(tree_page_ids(&nb), ["page:1"]);
+
+        nb.query = TextEdit::new("app-router");
+        nb.apply_tree_filter();
+        assert_eq!(visible_ids(&nb), [3], "a tag-only word matches");
+        assert_eq!(tree_page_ids(&nb), ["page:3"]);
+
+        nb.query = TextEdit::new("scroll layout");
+        nb.apply_tree_filter();
+        assert_eq!(visible_ids(&nb), [1], "two words in different fields on one note match");
+        assert_eq!(tree_page_ids(&nb), ["page:1"]);
+
+        nb.query = TextEdit::new("metadata app-router");
+        nb.apply_tree_filter();
+        assert_eq!(visible_ids(&nb), [3], "title word and tag word combine");
+        assert_eq!(tree_page_ids(&nb), ["page:3"]);
+
+        nb.query = TextEdit::new("zebra");
+        nb.apply_tree_filter();
+        assert!(visible_ids(&nb).is_empty(), "a word in no field matches nothing");
+        assert!(tree_page_ids(&nb).is_empty());
+    }
+
+    #[test]
+    fn editor_decorations_compute_once_per_text_and_theme() {
+        let p = style::palette(true);
+        let k = style::kit(&p);
+        let cache: DecorationCache = RefCell::new(None);
+        let src = "# Heading\n\n**bold** and `code`\n";
+        let mut calls = 0;
+
+        let first = cached_decorations(&cache, src, true, || {
+            calls += 1;
+            markdown_decorations(src, &p, &k)
+        });
+        assert_eq!(calls, 1);
+        assert!(!first.is_empty());
+
+        let second = cached_decorations(&cache, src, true, || {
+            calls += 1;
+            markdown_decorations(src, &p, &k)
+        });
+        assert_eq!(calls, 1, "the same text and theme reuse the cached spans");
+        assert_eq!(first, second);
+
+        let third = cached_decorations(&cache, "# Other\n", true, || {
+            calls += 1;
+            markdown_decorations("# Other\n", &p, &k)
+        });
+        assert_eq!(calls, 2, "new text recomputes");
+        assert_ne!(first, third);
+
+        let fourth = cached_decorations(&cache, "# Other\n", false, || {
+            calls += 1;
+            markdown_decorations("# Other\n", &p, &k)
+        });
+        assert_eq!(calls, 3, "a theme change recomputes");
+        assert_eq!(third, fourth);
+    }
+
     #[test]
     fn category_duotones_spread_hues_and_stay_colored() {
         let mut hues = Vec::new();
@@ -2433,12 +2579,11 @@ mod tests {
         assert_eq!(PatternKind::for_topic("design", topic_slot("design")), PatternKind::Fade);
         assert_eq!(PatternKind::for_topic("general", topic_slot("general")), PatternKind::Bands);
 
-        let first_six: std::collections::HashSet<PatternKind> =
+        let first_six: HashSet<PatternKind> =
             CANONICAL_TOPICS[..6].iter().map(|t| PatternKind::for_topic(t.slug, topic_slot(t.slug))).collect();
         assert_eq!(first_six.len(), 6, "first six canonical topics should cover all pattern kinds");
 
-        let rest: std::collections::HashSet<PatternKind> =
-            CANONICAL_TOPICS[6..].iter().map(|t| PatternKind::for_topic(t.slug, topic_slot(t.slug))).collect();
+        let rest: HashSet<PatternKind> = CANONICAL_TOPICS[6..].iter().map(|t| PatternKind::for_topic(t.slug, topic_slot(t.slug))).collect();
         assert_eq!(rest.len(), CANONICAL_TOPICS.len() - 6, "remaining canonical topics should not collide");
     }
 }
