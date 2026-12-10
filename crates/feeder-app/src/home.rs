@@ -5,11 +5,12 @@ use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Spinner, Switch, scroll_
 
 use crate::connect::{Link, ToolAction};
 use crate::style::{self, Palette};
+use crate::widgets::{Empty, empty_state};
 use crate::{CopyTarget, HomeFilter, OnboardingStep, State, agents, feed, orb};
 
 pub fn onboarding_or_empty(s: &State, p: &Palette, k: &Kit) -> El {
     let body = if let Some(err) = &s.error {
-        message(p, "Can't open the store", err)
+        empty_state(Empty::new("message", "Can't open the store", err).centered(), p).grow(1.0).center()
     } else if !s.loaded {
         el().key("loading").grow(1.0)
     } else if let Some(step) = s.nav.onboarding_step {
@@ -493,15 +494,4 @@ fn onboarding_footer(s: &State, step: OnboardingStep, k: &Kit) -> El {
         );
     }
     footer
-}
-
-fn message(p: &Palette, title: &str, detail: &str) -> El {
-    col()
-        .key("message")
-        .grow(1.0)
-        .w_full()
-        .center()
-        .gap(8.0)
-        .child(text(title.to_string()).font(style::NAME).color(p.text))
-        .child(text(detail.to_string()).font(style::META).color(p.text_3).wrap().max_w(420.0))
 }

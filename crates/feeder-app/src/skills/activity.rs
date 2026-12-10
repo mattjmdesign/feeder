@@ -7,6 +7,7 @@ use super::INDEX_MAX_W;
 use crate::State;
 use crate::agents;
 use crate::style::{self, Palette};
+use crate::widgets::PillTone;
 
 pub(super) static ACTIVITY_ICON: Icon = Icon {
     name: "skills-activity",
@@ -355,8 +356,8 @@ fn skill_line(lead: &str, skill: &str, file: Option<&str>, p: &Palette) -> El {
         .child(phrase(&[(lead, p.text_2), (skill, p.text), (&file, p.text_3)]))
 }
 
-fn chip(label: String, fill: Color, color: Color) -> El {
-    row().h(20.0).px(7.0).center_y().radius(6.0).fill(fill).child(text(label).font(style::META).color(color))
+fn chip(label: String, fill: Color, color: Color, p: &Palette) -> El {
+    crate::widgets::pill(label, PillTone::Tint { fill, text: color, font: style::META }, p)
 }
 
 fn results_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
@@ -366,16 +367,16 @@ fn results_row(s: &State, event: &SkillEvent, p: &Palette) -> El {
         return plain(&format!("Already available locally · {name}"), p);
     }
     if event.results.is_empty() {
-        return row().child(chip("No match".into(), p.amber.alpha(0.14), p.amber));
+        return row().child(chip("No match".into(), p.amber.alpha(0.14), p.amber, p));
     }
     let loaded = s.skills.activity_summary.read_after.get(&event.id);
     let mut chips = row().gap(6.0).flex_wrap();
     for name in &event.results {
         let was_loaded = loaded.is_some_and(|names| names.contains(name));
         let item = if was_loaded {
-            chip(format!("{name} · loaded"), p.accent.alpha(0.14), p.accent)
+            chip(format!("{name} · loaded"), p.accent.alpha(0.14), p.accent, p)
         } else {
-            chip(name.clone(), p.hover, p.text_2)
+            chip(name.clone(), p.hover, p.text_2, p)
         };
         let open = name.clone();
         chips = chips.child(

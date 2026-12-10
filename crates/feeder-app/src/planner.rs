@@ -4,8 +4,8 @@ use std::rc::Rc;
 
 use feeder_core::{CalendarEvent, Task, TaskStatus, ago, day_key, local_day_start, local_time};
 use rune::{
-    Align, Color, Cursor, Drag, El, Icon, Key, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, oklch,
-    row, text, text_input,
+    Color, Cursor, Drag, El, Icon, Key, KeyEvent, Phase, PointerPress, ScrollSpec, TextEdit, Transition, Tx, col, el, icon, oklch, row,
+    text, text_input,
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
@@ -15,6 +15,7 @@ use rune_kit::{
 
 use crate::style::{self, Palette};
 use crate::watch::{WorkspaceData, WorkspaceOp};
+use crate::widgets::{Empty, PillTone, empty_state, pill};
 use crate::{State, Tab};
 
 const HOUR_H: f32 = 48.0;
@@ -416,8 +417,8 @@ fn source_tint(source: &str, p: &Palette) -> (Color, Color) {
 }
 
 fn source_chip(source: &str, p: &Palette) -> El {
-    let (bg, fg) = source_tint(source, p);
-    row().h(20.0).px(7.0).center_y().radius(6.0).fill(bg).child(text(source_label(source)).font(style::LABEL).color(fg))
+    let (fill, text) = source_tint(source, p);
+    pill(source_label(source), PillTone::Tint { fill, text, font: style::LABEL }, p)
 }
 
 fn clock_label(minute_of_day: u16) -> String {
@@ -635,17 +636,6 @@ fn heading(title: &str, p: &Palette) -> El {
     text(title.to_string()).font(style::DISPLAY).color(p.text)
 }
 
-fn empty_state(key: &str, title: &str, detail: &str, p: &Palette) -> El {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .py(56.0)
-        .gap(6.0)
-        .items_center()
-        .child(text(title.to_string()).font(style::NAME).color(p.text))
-        .child(text(detail.to_string()).font(style::META).color(p.text_3).wrap().align(Align::Center).max_w(360.0))
-}
-
 fn setup_hint(p: &Palette) -> El {
     let steps = [
         ("Connect an agent that can see your work tools", "Settings › Agents"),
@@ -807,17 +797,12 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
             return page;
         }
         if pl.data.tasks.is_empty() && pl.data.events.is_empty() {
-            return page
-                .child(empty_state(
-                    "planner-tasks-first",
-                    "No tasks yet",
-                    "Add one yourself, or let your agents relay tasks from Asana, Linear or anywhere else.",
-                    p,
-                ))
-                .child(setup_hint(p));
+            let detail = "Add one yourself, or let your agents relay tasks from Asana, Linear or anywhere else.";
+            let first = Empty::new("planner-tasks-first", "No tasks yet", detail).centered();
+            return page.child(empty_state(first, p)).child(setup_hint(p));
         }
         let detail = if pl.source.is_some() { "Nothing from this source right now." } else { "Add a task, or wait for your next relay." };
-        return page.child(empty_state("planner-tasks-empty", "No tasks", detail, p));
+        return page.child(empty_state(Empty::new("planner-tasks-empty", "No tasks", detail).centered(), p));
     }
 
     let stacked = board_stacked(pl.tasks_w, s.window_size[0]);

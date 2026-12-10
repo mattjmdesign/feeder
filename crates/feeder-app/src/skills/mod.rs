@@ -17,7 +17,7 @@ use rune_kit::{
 
 use crate::notebook::CRUMB_PAD;
 use crate::style::{self, Palette};
-use crate::widgets::reveal_path;
+use crate::widgets::{Empty, PillTone, empty_state, pill, reveal_path};
 use crate::{CopyTarget, State, agents, feed};
 
 pub use model::*;
@@ -444,27 +444,16 @@ fn index_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
         return page.child(empty_library_view(sk.syncing, p, k));
     }
     if sk.shelf == SkillShelf::All && sk.sources.is_empty() {
-        return page.child(
-            col()
-                .w_full()
-                .py(48.0)
-                .gap(12.0)
-                .child(
-                    text("No shared skills yet. Open an installed skill to share it with agents through Feeder.")
-                        .font(style::BODY)
-                        .color(p.text_2)
-                        .wrap(),
-                )
-                .child(
-                    row().child(
-                        Button::new("View Installed Skills")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press(|s: &mut State| s.skills_shelf(SkillShelf::Installed))
-                            .build(k),
-                    ),
-                ),
-        );
+        let action = Button::new("View Installed Skills")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| s.skills_shelf(SkillShelf::Installed))
+            .build(k);
+        return page.child(empty_state(
+            Empty::new("skills-empty-shared", "", "No shared skills yet. Open an installed skill to share it with agents through Feeder.")
+                .action(action),
+            p,
+        ));
     }
 
     let show_grouped =
@@ -576,7 +565,7 @@ fn skill_card(s: &State, skill: &Skill, p: &Palette, k: &Kit) -> El {
     match skill.state() {
         SkillState::Synced => {}
         SkillState::Edited => {
-            top = top.child(status_pill("Edited", p.amber, p));
+            top = top.child(pill("Edited", PillTone::Tint { fill: p.amber.alpha(0.14), text: p.amber, font: style::META }, p));
         }
         SkillState::Manual => {
             top = top.child(Badge::new("Manual").variant(BadgeVariant::Subtle).build(k));
@@ -764,11 +753,11 @@ fn metadata_strip(s: &State, skill: &Skill, detail: Option<&SkillDetail>, p: &Pa
     }
 
     if skill.state() == SkillState::Edited {
-        strip = strip.child(status_pill("Edited locally", p.amber, p));
+        strip = strip.child(pill("Edited locally", PillTone::Tint { fill: p.amber.alpha(0.14), text: p.amber, font: style::META }, p));
     }
 
     if skill.on_request {
-        strip = strip.child(status_pill("On request only", p.accent, p));
+        strip = strip.child(pill("On request only", PillTone::Tint { fill: p.accent.alpha(0.14), text: p.accent, font: style::META }, p));
     }
 
     if let Some(d) = detail {
@@ -919,22 +908,18 @@ fn related_grid(related: &[&Skill], p: &Palette, k: &Kit) -> El {
 
 fn missing_skill_view(s: &State, p: &Palette, k: &Kit) -> El {
     let name = s.skills.open.as_deref().unwrap_or("Skill");
-    col()
-        .w_full()
-        .max_w(DOC_MAX_W)
-        .py(48.0)
-        .gap(12.0)
-        .child(text(format!("{name} isn't installed in your Feeder library.")).font(style::SECTION_TITLE).color(p.text))
-        .child(text("Use Check for Changes on Installed on This Mac to bring in skills from your tools.").font(style::META).color(p.text_3))
-        .child(
-            row().gap(8.0).child(
-                Button::new("Back to All Skills")
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
-                    .on_press(|s: &mut State| s.skills_shelf(SkillShelf::All))
-                    .build(k),
-            ),
-        )
+    let title = format!("{name} isn't installed in your Feeder library.");
+    let action = Button::new("Back to All Skills")
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Regular)
+        .on_press(|s: &mut State| s.skills_shelf(SkillShelf::All))
+        .build(k);
+    empty_state(
+        Empty::new("skills-missing", &title, "Use Check for Changes on Installed on This Mac to bring in skills from your tools.")
+            .action(action),
+        p,
+    )
+    .max_w(DOC_MAX_W)
 }
 
 fn empty_library_view(syncing: bool, p: &Palette, k: &Kit) -> El {
@@ -945,19 +930,15 @@ fn empty_library_view(syncing: bool, p: &Palette, k: &Kit) -> El {
         .on_press(|s: &mut State| s.sync_skills())
         .build(k)
         .key("skills-empty-sync");
-    col()
-        .w_full()
-        .py(56.0)
-        .gap(12.0)
-        .child(text("No skills gathered yet.").font(style::SECTION_TITLE).color(p.text))
-        .child(
-            text("Feeder collects agent skills across Claude Code, Codex, Antigravity, OpenCode, T3 Code, and Cursor into one searchable library.")
-                .font(style::BODY)
-                .color(p.text_2)
-                .wrap()
-                .max_w(520.0),
+    empty_state(
+        Empty::new(
+            "skills-empty-library",
+            "No skills gathered yet.",
+            "Feeder collects agent skills across Claude Code, Codex, Antigravity, OpenCode, T3 Code, and Cursor into one searchable library.",
         )
-        .child(row().pt(4.0).child(action))
+        .action(action),
+        p,
+    )
 }
 
 fn empty_filter_view(query_active: bool, status_active: bool, p: &Palette, k: &Kit) -> El {
@@ -978,11 +959,7 @@ fn empty_filter_view(query_active: bool, status_active: bool, p: &Palette, k: &K
     } else {
         "No skills in this status filter."
     };
-    col().w_full().py(48.0).gap(12.0).child(text(msg).font(style::BODY).color(p.text_2)).child(row().child(clear))
-}
-
-fn status_pill(label: &str, color: Color, _p: &Palette) -> El {
-    row().h(20.0).px(7.0).center_y().radius(6.0).fill(color.alpha(0.14)).child(text(label.to_string()).font(style::META).color(color))
+    empty_state(Empty::new("skills-empty-filter", "", msg).action(clear), p)
 }
 
 fn source_mark(s: &State, src: &SkillSource, p: &Palette, size: f32) -> El {

@@ -13,6 +13,7 @@ use rune_kit::{
 use crate::notebook::CRUMB_PAD;
 use crate::style::{self, Palette};
 use crate::watch::TIMELINE_PAGE;
+use crate::widgets::{Empty, empty_state};
 use crate::{HomeFilter, State, feed, home, orb};
 
 const FEED_MAX_W: f32 = 720.0;
@@ -343,23 +344,15 @@ fn all_activity_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El
                 .build(k)
                 .key("timeline-empty-connect")
         };
-        return col()
-            .key("timeline-empty")
-            .w_full()
-            .max_w(480.0)
-            .py(48.0)
-            .items_center()
-            .gap(14.0)
-            .child(text("No updates yet").font(style::SECTION_TITLE).color(p.text))
-            .child(
-                text("Updates from your coding agents across all projects stream in here.")
-                    .font(style::BODY)
-                    .color(p.text_2)
-                    .wrap()
-                    .align(rune::Align::Center),
-            )
-            .child(home::starter_prompt(s, p, k, p.card, "timeline-empty-copy"))
-            .child(tools_action.mt(4.0));
+        let action =
+            col().w_full().gap(14.0).child(home::starter_prompt(s, p, k, p.card, "timeline-empty-copy")).child(tools_action.mt(4.0));
+        return empty_state(
+            Empty::new("timeline-empty", "No updates yet", "Updates from your coding agents across all projects stream in here.")
+                .action(action)
+                .centered(),
+            p,
+        )
+        .max_w(480.0);
     }
 
     let heading_text = if !query.is_empty() {
@@ -416,19 +409,18 @@ fn all_activity_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El
     let footer = if !s.loaded {
         el()
     } else if visible.is_empty() {
-        col().items_center().gap(10.0).py(24.0).child(text("No updates match these filters.").font(style::META).color(p.text_3)).child(
-            Button::new("Clear Filters")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut State| {
-                    s.search.feed.text.clear();
-                    s.nav.branch_filter = None;
-                    s.nav.home_filter = HomeFilter::All;
-                    s.sync_search();
-                })
-                .build(k)
-                .key("timeline-clear-filters"),
-        )
+        let clear = Button::new("Clear Filters")
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut State| {
+                s.search.feed.text.clear();
+                s.nav.branch_filter = None;
+                s.nav.home_filter = HomeFilter::All;
+                s.sync_search();
+            })
+            .build(k)
+            .key("timeline-clear-filters");
+        empty_state(Empty::new("timeline-filter-empty", "", "No updates match these filters.").action(clear), p)
     } else if !query.is_empty() && s.search.snapshot_query == query {
         let n = visible.len();
         text(format!("{n} match{} across full history", if n == 1 { "" } else { "es" })).font(style::META).color(p.text_3)

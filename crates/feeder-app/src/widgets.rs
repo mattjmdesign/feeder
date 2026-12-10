@@ -1,6 +1,7 @@
 use std::path::Path;
 
-use rune::{Cursor, El, Tx, col, el, oklch, row, text};
+use rune::tok::TextStyle;
+use rune::{Align, Color, Cursor, El, Tx, col, el, oklch, row, text};
 use rune_kit::{Divider, Kit, SegmentedControl, SidebarRow, Spinner};
 
 use crate::style::{self, Palette};
@@ -191,6 +192,57 @@ pub fn bar_button(key: &str, label: &str, p: &Palette) -> El {
         .hover(p.hover)
         .cursor(Cursor::Pointer)
         .child(text(label.to_string()).font(style::META).color(p.text_2))
+}
+
+#[derive(Clone, Copy)]
+pub enum PillTone {
+    Outline(Color),
+    Tint { fill: Color, text: Color, font: TextStyle },
+}
+
+pub fn pill(label: impl Into<String>, tone: PillTone, p: &Palette) -> El {
+    let (chip, color, font) = match tone {
+        PillTone::Outline(color) => (row().radius(6.0).border(1.0, p.hairline), color, style::META),
+        PillTone::Tint { fill, text, font } => (row().radius(6.0).fill(fill), text, font),
+    };
+    chip.h(20.0).px(7.0).center_y().child(text(label).font(font).color(color))
+}
+
+pub struct Empty<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub action: Option<El>,
+    pub centered: bool,
+}
+
+impl<'a> Empty<'a> {
+    pub fn new(key: &'a str, title: &'a str, detail: &'a str) -> Self {
+        Self { key, title, detail, action: None, centered: false }
+    }
+
+    pub fn action(self, action: El) -> Self {
+        Self { action: Some(action), ..self }
+    }
+
+    pub fn centered(self) -> Self {
+        Self { centered: true, ..self }
+    }
+}
+
+pub fn empty_state(e: Empty, p: &Palette) -> El {
+    let detail = text(e.detail).font(style::BODY).color(p.text_2).wrap().max_w(480.0);
+    let detail = if e.centered { detail.align(Align::Center) } else { detail };
+    let mut body = col().key(e.key.to_string()).w_full().py(48.0).gap(8.0);
+    body = if e.centered { body.items_center() } else { body };
+    if !e.title.is_empty() {
+        body = body.child(text(e.title).font(style::SECTION_TITLE).color(p.text));
+    }
+    let body = body.child(detail);
+    match e.action {
+        Some(action) => body.child(row().pt(4.0).child(action)),
+        None => body,
+    }
 }
 
 pub fn reveal_path(path: &Path) {

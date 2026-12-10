@@ -18,6 +18,7 @@ use rune_kit::{
 
 use crate::style::{self, Palette};
 use crate::watch::NotebookOp;
+use crate::widgets::{Empty, empty_state};
 use crate::{CopyTarget, State, ToastItem, ToastKind, agents};
 
 pub(crate) const INDEX_MAX_W: f32 = 720.0;
@@ -2148,22 +2149,16 @@ fn empty_notebook(s: &State, p: &Palette, k: &Kit) -> El {
             .key("nb-empty-curator")
     };
 
-    col()
-        .key("nb-empty")
-        .w_full()
-        .items_center()
-        .pt(88.0)
-        .gap(14.0)
-        .child(text("Your Library is empty").font(style::DISPLAY).color(p.text))
-        .child(
-            text("Save decisions, fixes, and gotchas once so every coding agent reads them next time.")
-                .font(style::BODY)
-                .color(p.text_2)
-                .wrap()
-                .max_w(440.0)
-                .align(rune::Align::Center),
+    empty_state(
+        Empty::new(
+            "nb-empty",
+            "Your Library is empty",
+            "Save decisions, fixes, and gotchas once so every coding agent reads them next time.",
         )
-        .child(row().gap(8.0).mt(4.0).center_y().child(primary).child(secondary))
+        .action(row().gap(8.0).mt(4.0).center_y().child(primary).child(secondary))
+        .centered(),
+        p,
+    )
 }
 
 #[cfg(test)]

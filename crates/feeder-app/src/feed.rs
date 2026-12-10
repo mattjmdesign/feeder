@@ -9,6 +9,7 @@ use rune_kit::search::Fold;
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Markdown, MarkdownStyle, Menu, MenuItem, Placement};
 
 use crate::style::{self, Palette};
+use crate::widgets::{PillTone, pill};
 use crate::{CopyTarget, State, agents, orb, prose};
 use std::fmt::Write as _;
 
@@ -91,13 +92,11 @@ fn project_head_row(s: &State, id: i64, summary: &ProjectSummary, p: &Palette, k
         has_badges = true;
     }
     if pinned {
-        badges =
-            badges.child(el().px(7.0).py(1.5).radius(6.0).border(1.0, p.hairline).child(text("Pinned").font(style::META).color(p.text_2)));
+        badges = badges.child(pill("Pinned", PillTone::Outline(p.text_2), p));
         has_badges = true;
     }
     if archived {
-        badges = badges
-            .child(el().px(7.0).py(1.5).radius(6.0).border(1.0, p.hairline).child(text("Archived").font(style::META).color(p.text_3)));
+        badges = badges.child(pill("Archived", PillTone::Outline(p.text_3), p));
         has_badges = true;
     }
 
@@ -635,7 +634,7 @@ pub fn card_attention_tags(s: &State, p: &Palette, u: &FeedUpdate) -> Vec<El> {
         return vec![attention_badge(p, Some(kind)), dismiss];
     }
     if s.has_human_reply(u.id) {
-        return vec![el().px(6.0).py(1.5).radius(5.0).border(1.0, p.hairline).child(text("Answered").font(style::META).color(p.text_3))];
+        return vec![pill("Answered", PillTone::Outline(p.text_3), p)];
     }
     vec![]
 }
