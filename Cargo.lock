@@ -1008,7 +1008,7 @@ dependencies = [
 
 [[package]]
 name = "feeder-app"
-version = "0.5.31"
+version = "0.5.32"
 dependencies = [
  "cc",
  "feeder-core",
@@ -1021,7 +1021,7 @@ dependencies = [
 
 [[package]]
 name = "feeder-cli"
-version = "0.5.31"
+version = "0.5.32"
 dependencies = [
  "clap",
  "dirs",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "feeder-core"
-version = "0.5.31"
+version = "0.5.32"
 dependencies = [
  "dirs",
  "fastrand",
@@ -1048,7 +1048,7 @@ dependencies = [
 
 [[package]]
 name = "feeder-gardener"
-version = "0.5.31"
+version = "0.5.32"
 dependencies = [
  "dirs",
  "fastrand",

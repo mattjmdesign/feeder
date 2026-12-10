@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/feeder-core", "crates/feeder-gardener", "crates/feeder-cli", "crates/feeder-app"]
 
 [workspace.package]
-version = "0.5.31"
+version = "0.5.32"
 edition = "2024"
 license = "MIT"
 

@@ -3,6 +3,11 @@
 What changed in each version of Feeder, newest first. Each section is copied from
 `release-notes/<version>.md` by `scripts/changelog.sh`; edit those files, not this one.
 
+## 0.5.32
+
+- **Skills Activity tells real use apart from a connection.** "Last used" now counts searches, suggestions, and skill loads through Feeder. A tool that only reconnected shows **Never** and "Connected … · no skill lookups yet", so you can see which agents actually looked for a skill. Feeder also says plainly that it only sees calls through its MCP server.
+- **Agents look for skills before unfamiliar work.** The MCP instructions now ask connected tools to search the shared hub with the task before improvising, then load a clearly matching skill. The tool descriptions explain the same path, so skills get used instead of sitting in the catalog.
+
 ## 0.5.31
 
 - **Capture a link or guide into the Library.** Press **⌘⇧V** anywhere in Feeder, or choose **Capture** in the Library sidebar, paste a post or article, add its source URL and author, and save. Feeder writes a Library note tagged `captured` with the source at the top.
