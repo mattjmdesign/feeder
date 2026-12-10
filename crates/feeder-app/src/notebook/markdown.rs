@@ -1,3 +1,4 @@
+use feeder_core::Fences;
 use feeder_core::count_markdown_tasks;
 use rune::{Color, El, Icon, Span, Tx, col, el, icon, oklch, row, text};
 use rune_kit::syntax::{self, SyntaxTheme};
@@ -131,21 +132,11 @@ fn parse_callout_header(line: &str) -> Option<(CalloutKind, String)> {
     Some((kind, title))
 }
 
-fn parse_fence_line(line: &str) -> Option<(char, usize)> {
-    let trimmed = line.trim_start();
-    let ch = trimmed.bytes().next()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let count = trimmed.bytes().take_while(|&b| b == ch).count();
-    (count >= 3).then_some((ch as char, count))
-}
-
 pub(super) fn split_article_chunks(src: &str) -> Vec<ArticleChunk> {
     let lines: Vec<&str> = src.lines().collect();
     let mut chunks = Vec::new();
     let mut buf: Vec<&str> = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fences = Fences::default();
     let mut task_offset = 0usize;
     let mut i = 0;
 
@@ -168,17 +159,7 @@ pub(super) fn split_article_chunks(src: &str) -> Vec<ArticleChunk> {
 
     while i < lines.len() {
         let line = lines[i];
-        if let Some((ch, count)) = parse_fence_line(line) {
-            match fence {
-                None => fence = Some((ch, count)),
-                Some((open_ch, open_count)) if open_ch == ch && count >= open_count => fence = None,
-                _ => {}
-            }
-            buf.push(line);
-            i += 1;
-            continue;
-        }
-        if fence.is_none()
+        if !fences.step(line)
             && let Some((kind, title)) = parse_callout_header(line)
         {
             flush_md(&mut buf, &mut chunks, &mut task_offset);
@@ -471,4 +452,37 @@ pub(super) fn parse_ordered_prefix(rest: &str) -> Option<(usize, usize)> {
     }
     let n: usize = rest[..digits_len].parse().ok()?;
     Some((digits_len + 2, n + 1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task_offsets(chunks: &[ArticleChunk]) -> Vec<usize> {
+        chunks
+            .iter()
+            .map(|chunk| match chunk {
+                ArticleChunk::Markdown { task_offset, .. } | ArticleChunk::Callout { task_offset, .. } => *task_offset,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn chunks_number_checkboxes_the_way_the_store_toggles_them() {
+        let body = "```\ncode\n``` end\n- [ ] a\n```\n- [ ] b\n";
+        assert_eq!(count_markdown_tasks(body), 1);
+        assert_eq!(task_offsets(&split_article_chunks(body)), [0]);
+        let toggled = feeder_core::toggle_markdown_task(body, 0, true).expect("the first checkbox toggles");
+        assert!(toggled.contains("- [x] b"));
+        assert!(toggled.contains("- [ ] a"));
+    }
+
+    #[test]
+    fn a_callout_inside_an_unclosed_fence_stays_fenced() {
+        let body = "```\n``` end\n> [!note]\n> - [ ] powered\n\n- [ ] real\n";
+        let chunks = split_article_chunks(body);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(task_offsets(&chunks), [0]);
+        assert_eq!(count_markdown_tasks(body), 0);
+    }
 }

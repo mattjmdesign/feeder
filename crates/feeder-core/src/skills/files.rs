@@ -3,6 +3,7 @@ use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::backup::hex;
 use crate::{Error, Result};
 
 pub const MAX_SKILL_FILES: usize = 512;
@@ -112,10 +113,6 @@ pub fn manifest_hash(files: &[SkillFile]) -> String {
 
 pub fn digest(data: &[u8]) -> String {
     format!("sha256:{}", hex(&Sha256::digest(data)))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 pub fn copy_tree(source: &Path, target: &Path, files: &[SkillFile]) -> Result<()> {

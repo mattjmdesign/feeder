@@ -16,6 +16,8 @@ pub const FLAG_SUGGESTION_MAX_CHARS: usize = 10_000;
 
 pub const REASON_MAX_CHARS: usize = 1_000;
 
+const FLAG_RESOLUTION_MAX_CHARS: usize = 2_000;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FlagKind {
     Missing,
@@ -458,7 +460,13 @@ impl Store {
             return Err(Error::NotFound(format!("no Library change {change}")));
         }
         let note = note.trim().to_string();
+        if note.chars().count() > FLAG_RESOLUTION_MAX_CHARS {
+            return Err(Error::Invalid(format!("keep the resolution under {FLAG_RESOLUTION_MAX_CHARS} characters")));
+        }
         reject_control_chars("flag resolution", &note)?;
+        if let Some(what) = secret_in(&note) {
+            return Err(Error::Invalid(format!("flag resolution looks like {what} — remove the secret before saving")));
+        }
         reject_control_chars("flag resolver", by)?;
         let changed = self.conn.execute(
             "UPDATE knowledge_flags SET status = ?1, resolution = ?2, resolved_by = ?3, change_id = ?4, resolved_at = ?5
@@ -1250,6 +1258,21 @@ mod tests {
         assert_eq!(s.open_flag_count().expect("count"), 0);
         assert_eq!(s.flags(Some(FlagStatus::Open), 10).expect("list").len(), 0);
         assert_eq!(s.flags(None, 10).expect("list").len(), 1);
+    }
+
+    #[test]
+    fn flag_resolutions_reject_secrets_and_very_long_notes() {
+        let t = temp_store("flag-resolution-guards");
+        let s = &t.store;
+        let flag = s.flag_knowledge(missing("How to run the site build"), "Codex").expect("flag saves");
+        let leaked = FlagOutcome::Dismissed { note: "rotate sk-abcdefghijklmnopqrstuvwxyz123456 first".into() };
+        let refused = s.close_flag(flag.id, leaked, "You").expect_err("a secret is refused");
+        assert!(refused.to_string().contains("remove the secret before saving"), "{refused}");
+        let long = FlagOutcome::Dismissed { note: "a".repeat(FLAG_RESOLUTION_MAX_CHARS + 1) };
+        let refused = s.close_flag(flag.id, long, "You").expect_err("a long note is refused");
+        assert!(refused.to_string().contains("keep the resolution under 2000 characters"), "{refused}");
+        assert_eq!(s.flag(flag.id).expect("read").expect("exists").status, FlagStatus::Open);
+        s.close_flag(flag.id, FlagOutcome::Dismissed { note: "Already in README".into() }, "You").expect("closes");
     }
 
     #[test]

@@ -45,7 +45,7 @@ pub fn parse_timestamp(text: &str) -> Option<i64> {
         return None;
     }
     if let Ok(ms) = text.parse::<i64>() {
-        return (ms.abs() >= 1_000_000_000_000).then_some(ms);
+        return (ms.unsigned_abs() >= 1_000_000_000_000).then_some(ms);
     }
     let (date, rest) = text.find(['T', ' ']).map_or((text, ""), |at| (&text[..at], &text[at + 1..]));
     let mut parts = date.split('-');
@@ -241,6 +241,13 @@ mod tests {
         assert_eq!(parse_timestamp("2026-13-01"), None);
         assert_eq!(parse_timestamp("2026-02-31"), None);
         assert_eq!(parse_timestamp("not a date"), None);
+    }
+
+    #[test]
+    fn millisecond_detection_survives_the_smallest_timestamp() {
+        assert_eq!(parse_timestamp("-9223372036854775808"), Some(i64::MIN));
+        assert_eq!(parse_timestamp("-1700000000000"), Some(-1_700_000_000_000));
+        assert_eq!(parse_timestamp("1700000000"), None);
     }
 
     #[test]

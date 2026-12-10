@@ -40,14 +40,6 @@ impl MediaAttachment {
     pub fn kind(&self) -> Option<MediaKind> {
         media_kind_for_path(&self.path)
     }
-
-    pub fn is_image(&self) -> bool {
-        self.kind() == Some(MediaKind::Image)
-    }
-
-    pub fn is_video(&self) -> bool {
-        self.kind() == Some(MediaKind::Video)
-    }
 }
 
 pub fn media_kind_for_path(path: &Path) -> Option<MediaKind> {
@@ -260,14 +252,6 @@ impl FeedUpdate {
     pub fn media_kind(&self) -> Option<MediaKind> {
         self.media.first().and_then(MediaAttachment::kind).or_else(|| self.screenshot.as_deref().and_then(media_kind_for_path))
     }
-
-    pub fn has_image(&self) -> bool {
-        if !self.media.is_empty() { self.media.iter().any(MediaAttachment::is_image) } else { self.media_kind() == Some(MediaKind::Image) }
-    }
-
-    pub fn has_video(&self) -> bool {
-        if !self.media.is_empty() { self.media.iter().any(MediaAttachment::is_video) } else { self.media_kind() == Some(MediaKind::Video) }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -293,6 +277,10 @@ const PROJECT_COLS: &str = "id, slug, name, path, orb, created_at, archived, see
 const UPDATE_COLS: &str =
     "id, project_id, agent, body, screenshot, media_w, media_h, branch, created_at, diff_stat, commit_sha, attention_dismissed_at, via";
 const UPDATE_U_COLS: &str = "u.id, u.project_id, u.agent, u.body, u.screenshot, u.media_w, u.media_h, u.branch, u.created_at, u.diff_stat, u.commit_sha, u.attention_dismissed_at, u.via";
+
+const PENDING_ATTENTION_WHERE: &str = "u.attention = 1
+  AND u.attention_dismissed_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)";
 
 pub struct Store {
     pub(crate) conn: Connection,
@@ -435,34 +423,23 @@ impl Store {
         for pulse in self.active_pulses_at(now)? {
             pulse_map.entry(pulse.project_id).or_insert(pulse);
         }
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT p.id, p.slug, p.name, p.path, p.orb, p.created_at, p.archived, p.seen_at, p.pinned, p.brief,
                     (SELECT COUNT(*) FROM updates u WHERE u.project_id = p.id),
                     l.id, l.created_at, l.agent, l.body,
                     (SELECT COUNT(*) FROM replies r WHERE r.project_id = p.id AND r.from_human = 1 AND r.read_at IS NULL),
                     (SELECT COUNT(*) FROM todos t WHERE t.project_id = p.id AND t.done = 0),
                     l.via,
-                    (
-                        SELECT u.id FROM updates u
-                        WHERE u.project_id = p.id
-                          AND u.attention = 1
-                          AND u.attention_dismissed_at IS NULL
-                          AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
-                        ORDER BY u.created_at DESC, u.id DESC LIMIT 1
-                    ),
-                    (
-                        SELECT u.body FROM updates u
-                        WHERE u.project_id = p.id
-                          AND u.attention = 1
-                          AND u.attention_dismissed_at IS NULL
-                          AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
-                        ORDER BY u.created_at DESC, u.id DESC LIMIT 1
-                    )
+                    pa.id, pa.body
              FROM projects p
              LEFT JOIN updates l ON l.id = (
                 SELECT id FROM updates WHERE project_id = p.id ORDER BY created_at DESC, id DESC LIMIT 1)
-             ORDER BY p.pinned DESC, COALESCE(l.created_at, p.created_at) DESC, l.id DESC, p.id DESC",
-        )?;
+             LEFT JOIN updates pa ON pa.id = (
+                SELECT u.id FROM updates u
+                WHERE u.project_id = p.id AND {PENDING_ATTENTION_WHERE}
+                ORDER BY u.created_at DESC, u.id DESC LIMIT 1)
+             ORDER BY p.pinned DESC, COALESCE(l.created_at, p.created_at) DESC, l.id DESC, p.id DESC"
+        ))?;
         let rows = stmt.query_map([], |r| {
             let project = project_row(r)?;
             let updates: i64 = r.get(10)?;
@@ -709,12 +686,11 @@ impl Store {
         let row: Option<(i64, String)> = self
             .conn
             .query_row(
-                "SELECT u.id, u.body FROM updates u
-                 WHERE u.project_id = ?1
-                   AND u.attention = 1
-                   AND u.attention_dismissed_at IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM replies r WHERE r.update_id = u.id AND r.from_human = 1)
-                 ORDER BY u.created_at DESC, u.id DESC LIMIT 1",
+                &format!(
+                    "SELECT u.id, u.body FROM updates u
+                     WHERE u.project_id = ?1 AND {PENDING_ATTENTION_WHERE}
+                     ORDER BY u.created_at DESC, u.id DESC LIMIT 1"
+                ),
                 [project_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -2121,8 +2097,7 @@ mod tests {
                 },
             )
             .unwrap();
-        assert!(u.has_video());
-        assert!(!u.has_image());
+        assert_eq!(u.media_kind(), Some(MediaKind::Video));
         assert!(s.has_commit(p.id, "abc1234").unwrap());
         let sum = &s.projects().unwrap()[0];
         assert!(sum.active_pulse.is_none());

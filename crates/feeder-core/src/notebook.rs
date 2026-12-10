@@ -482,7 +482,7 @@ impl Store {
                 break;
             }
             let page = row?;
-            if passes(&page, filter) && in_project_scope(&page, project_scope) && keep(&page) {
+            if keep(&page) {
                 found.push(page);
             }
         }
@@ -528,11 +528,7 @@ impl Store {
             params![fts, standing, kind, topic, filter.project_id, tag, project_scope, i64::try_from(limit).unwrap_or(i64::MAX)],
             page_row,
         )?;
-        let mut hits: Vec<Page> = rows
-            .collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter()
-            .filter(|p| passes(p, filter) && in_project_scope(p, project_scope))
-            .collect();
+        let mut hits: Vec<Page> = rows.collect::<rusqlite::Result<Vec<_>>>()?;
         if hits.is_empty() {
             let needle = query.trim().to_lowercase();
             hits = self.scan_pages(filter, project_scope, |page| page_matches(page, &needle), Some(limit))?;
@@ -719,18 +715,6 @@ pub fn topic_counts(pages: &[Page]) -> Vec<TopicSummary> {
     out
 }
 
-pub fn tag_counts(pages: &[Page]) -> Vec<TagCount> {
-    let mut counts: HashMap<&str, usize> = HashMap::new();
-    for p in pages.iter().filter(|p| !p.is_archived()) {
-        for t in &p.tags {
-            *counts.entry(t.as_str()).or_default() += 1;
-        }
-    }
-    let mut out: Vec<TagCount> = counts.into_iter().map(|(tag, pages)| TagCount { tag: tag.to_string(), pages }).collect();
-    out.sort_by(|a, b| b.pages.cmp(&a.pages).then_with(|| a.tag.cmp(&b.tag)));
-    out
-}
-
 pub fn normalize_tags(raw: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     raw.iter()
@@ -752,12 +736,12 @@ fn preview_excerpt(md: &str, max_chars: usize) -> String {
 }
 
 #[derive(Default)]
-struct Fences {
+pub struct Fences {
     open: Option<(u8, usize)>,
 }
 
 impl Fences {
-    fn step(&mut self, line: &str) -> bool {
+    pub fn step(&mut self, line: &str) -> bool {
         let trimmed = line.trim();
         let mut fence_line = false;
         if let Some(&marker @ (b'`' | b'~')) = trimmed.as_bytes().first() {
@@ -1015,29 +999,10 @@ fn find_task_box_offset(line: &str) -> Option<usize> {
     }
 }
 
-fn in_project_scope(p: &Page, project_scope: Option<i64>) -> bool {
-    project_scope.is_none_or(|id| p.project_id.is_none_or(|pid| pid == id))
-}
-
 fn page_matches(page: &Page, needle: &str) -> bool {
     [&page.topic, &page.title, &page.body].iter().any(|text| text.to_lowercase().contains(needle))
         || page.topic_label().to_lowercase().contains(needle)
         || page.tags.iter().any(|tag| tag.contains(needle))
-}
-
-fn passes(p: &Page, f: &PageFilter) -> bool {
-    (f.include_archived || !p.is_archived())
-        && f.kind.is_none_or(|k| p.kind == k)
-        && f.topic.as_deref().is_none_or(|t| {
-            let want = normalize_topic(t).unwrap_or_else(|| t.to_ascii_lowercase());
-            p.topic == want
-        })
-        && f.tag.as_deref().is_none_or(|t| {
-            let trimmed = t.trim().trim_start_matches('#');
-            let want = crate::slugify(trimmed);
-            p.tags.iter().any(|pt| pt == &want || pt.eq_ignore_ascii_case(trimmed))
-        })
-        && f.project_id.is_none_or(|id| p.project_id == Some(id))
 }
 
 fn within(part: &str, text: &str, range: std::ops::RangeInclusive<usize>, advice: &str) -> Result<()> {
@@ -1590,6 +1555,85 @@ mod tests {
 
         let unique = s.search_pages("zpinneedle", &PageFilter::default(), 5).unwrap();
         assert_eq!(unique.iter().map(|page| page.id).collect::<Vec<_>>(), [ids[42]]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn every_library_filter_dimension_is_applied_by_sql() {
+        let (s, dir) = temp_store("filter-dimensions");
+        for (id, slug) in [(80_i64, "own"), (81, "foreign")] {
+            s.conn
+                .execute("INSERT INTO projects (id, slug, name, orb, created_at) VALUES (?1, ?2, ?2, '{}', 0)", params![id, slug])
+                .unwrap();
+        }
+        let make = |page: PageDraft, project: Option<i64>| s.create_page(page, "Codex", project, OnSimilar::Allow).unwrap();
+        let tagged = make(
+            PageDraft {
+                kind: Kind::Fix,
+                topic: Some("sqlite".into()),
+                title: "Rare tag deploy note".into(),
+                tags: vec!["rare-tag".into()],
+                body: "The deployzpin runbook lives behind the rare tag.".into(),
+            },
+            None,
+        );
+        let own = make(
+            PageDraft {
+                kind: Kind::Note,
+                topic: Some("sqlite".into()),
+                title: "Own project deploy note".into(),
+                tags: vec!["bulk".into()],
+                body: "The deployzpin runbook belongs to the own project.".into(),
+            },
+            Some(80),
+        );
+        let foreign = make(
+            PageDraft {
+                kind: Kind::Note,
+                topic: Some("rust".into()),
+                title: "Foreign project deploy note".into(),
+                tags: vec!["bulk".into()],
+                body: "The deployzpin runbook belongs to another project.".into(),
+            },
+            Some(81),
+        );
+        let archived = make(
+            PageDraft {
+                kind: Kind::Fix,
+                topic: Some("tooling".into()),
+                title: "Archived deploy note".into(),
+                tags: vec!["bulk".into()],
+                body: "The deployzpin runbook was archived.".into(),
+            },
+            None,
+        );
+        s.set_page_standing(archived.id, Standing::Archived).unwrap();
+        let ids = |pages: Vec<Page>| sorted_ids(&pages);
+
+        assert_eq!(ids(s.pages(&PageFilter::default()).unwrap()), [tagged.id, own.id, foreign.id]);
+
+        let by_tag = PageFilter { tag: Some("#Rare-Tag".into()), ..PageFilter::default() };
+        assert_eq!(ids(s.pages(&by_tag).unwrap()), [tagged.id]);
+
+        let by_topic = PageFilter { topic: Some("SQLite".into()), ..PageFilter::default() };
+        assert_eq!(ids(s.pages(&by_topic).unwrap()), [tagged.id, own.id]);
+
+        let by_kind = PageFilter { kind: Some(Kind::Fix), ..PageFilter::default() };
+        assert_eq!(ids(s.pages(&by_kind).unwrap()), [tagged.id]);
+        let all_fixes = PageFilter { kind: Some(Kind::Fix), include_archived: true, ..PageFilter::default() };
+        assert_eq!(ids(s.pages(&all_fixes).unwrap()), [tagged.id, archived.id]);
+
+        let by_project = PageFilter { project_id: Some(80), ..PageFilter::default() };
+        assert_eq!(ids(s.pages(&by_project).unwrap()), [own.id]);
+
+        assert_eq!(ids(s.pages_scoped(&PageFilter::default(), Some(80), None).unwrap()), [tagged.id, own.id]);
+
+        assert_eq!(ids(s.search_pages("deployzpin", &by_tag, 10).unwrap()), [tagged.id]);
+        assert_eq!(ids(s.search_pages("deployzpin", &by_topic, 10).unwrap()), [tagged.id, own.id]);
+        assert_eq!(ids(s.search_pages("deployzpin", &by_kind, 10).unwrap()), [tagged.id]);
+        assert_eq!(ids(s.search_project_notes(80, "deployzpin", &PageFilter::default(), 10).unwrap()), [tagged.id, own.id]);
+        assert_eq!(s.search_pages("deployzpin", &PageFilter::default(), 10).unwrap().len(), 3);
+
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -93,7 +93,8 @@ impl OrbSize {
         }
     }
 
-    pub fn row_width(self) -> f32 {
+    #[cfg(test)]
+    pub(crate) fn row_width(self) -> f32 {
         let (w, gap) = self.column();
         let n = self.columns() as f32;
         n * w + (n - 1.0) * gap

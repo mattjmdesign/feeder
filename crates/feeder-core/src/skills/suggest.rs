@@ -95,7 +95,12 @@ impl Store {
         let Some((id, run_id, summary, skills, created_at)) = row else { return Ok(None) };
         let skills: Vec<SuggestedSkill> =
             serde_json::from_str(&skills).map_err(|e| Error::Invalid(format!("skill suggestion {id} is unreadable: {e}")))?;
-        let present: Vec<SuggestedSkill> = skills.into_iter().filter(|skill| self.skill(&skill.name).ok().flatten().is_some()).collect();
+        let mut present = Vec::with_capacity(skills.len());
+        for skill in skills {
+            if self.skill(&skill.name)?.is_some() {
+                present.push(skill);
+            }
+        }
         if present.is_empty() {
             self.resolve_skill_suggestion(id, false)?;
             return Ok(None);

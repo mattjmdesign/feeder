@@ -58,7 +58,7 @@ pub fn read_by(id: &str) -> Vec<&'static str> {
     HOMES.iter().filter(|spec| spec.reads.contains(&id)).map(|spec| spec.label).collect()
 }
 
-pub fn claude_dir(home: &Path, claude_config_dir: Option<&Path>) -> PathBuf {
+fn claude_dir(home: &Path, claude_config_dir: Option<&Path>) -> PathBuf {
     let base = find(CLAUDE).map_or_else(|| home.join(".claude/skills"), |spec| home.join(spec.dir));
     claude_config_dir.filter(|dir| !dir.as_os_str().is_empty()).map_or(base, |dir| dir.join("skills"))
 }
