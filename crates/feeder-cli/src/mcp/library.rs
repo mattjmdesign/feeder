@@ -7,13 +7,13 @@ use serde_json::{Value, json};
 use super::protocol::{ann_local_write, ann_read_only, decode_args, non_empty, project_path_schema, project_schema};
 use super::{Server, ToolOutput};
 use crate::notebook::{page_json_with, page_summaries_json, project_name};
+use crate::render::flag_json;
 use std::fmt::Write as _;
 
 pub(super) const TOOLS: [&str; 6] =
     ["search_library", "read_library", "flag_knowledge", "search_notebook", "read_page", "mark_page_helped"];
 
 const MAX_READ_NOTES: usize = 5;
-const MAX_BATCH_IDS: usize = 20;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,7 +71,7 @@ pub(super) fn dedup_ids(ids: impl IntoIterator<Item = i64>, max: usize, label: &
 }
 
 pub(super) fn validate_existing_pages(store: &Store, ids: &[i64]) -> Result<Vec<i64>, String> {
-    let ids = dedup_ids(ids.iter().copied(), MAX_BATCH_IDS, "helped_notes")?;
+    let ids = dedup_ids(ids.iter().copied(), super::feed::MAX_BATCH_ITEMS, "helped_notes")?;
     for &id in &ids {
         store.page(id).map_err(|e| e.to_string())?.ok_or_else(|| format!("no Library note {id}"))?;
     }
@@ -219,18 +219,9 @@ impl Server {
         if !helped_ids.is_empty() {
             let _ = write!(text, " Marked {} note(s) helpful.", helped_ids.len());
         }
-        Ok(ToolOutput::text(
-            text,
-            json!({
-                "id": flag.id,
-                "kind": flag.kind.as_str(),
-                "page_id": flag.page_id,
-                "project_id": flag.project_id,
-                "source_update_id": flag.source_update_id,
-                "helped_notes": helped_ids,
-                "status": "open"
-            }),
-        ))
+        let mut ack = flag_json(&flag);
+        ack["helped_notes"] = json!(helped_ids);
+        Ok(ToolOutput::text(text, ack))
     }
 }
 
@@ -288,7 +279,7 @@ pub(super) fn tools() -> Vec<Value> {
                     "project": project_schema(),
                     "project_path": project_path_schema(),
                     "shared": { "type": "boolean" },
-                    "helped_notes": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_IDS },
+                    "helped_notes": { "type": "array", "items": { "type": "integer" }, "maxItems": super::feed::MAX_BATCH_ITEMS },
                     "agent": { "type": "string" }
                 },
                 "required": ["note"]

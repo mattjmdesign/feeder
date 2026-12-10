@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use super::Server;
 use super::protocol::rpc_error;
 use crate::project_json;
-use crate::render::{media_lines, pending_decision_line, unread_reply_line};
+use crate::render::{PendingSnapshot, media_lines};
 use std::fmt::Write as _;
 
 impl Server {
@@ -118,30 +118,8 @@ impl Server {
             return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "application/json", "text": text }] }));
         }
         if uri == "feeder://pending" {
-            let now = now_ms();
-            let unread = store.unread_human_replies(None).map_err(|e| (-32603, e.to_string()))?;
-            let summaries = store.projects().map_err(|e| (-32603, e.to_string()))?;
-            let names: std::collections::HashMap<i64, String> = summaries.iter().map(|s| (s.project.id, s.project.name.clone())).collect();
-            let needs_you: Vec<_> = summaries.into_iter().filter(|s| !s.project.archived && s.needs_you).collect();
-            let mut md = String::from("# Pending decisions and unread replies\n");
-            if unread.is_empty() && needs_you.is_empty() {
-                md.push_str("\nNo pending decisions or unread human replies.\n");
-            } else {
-                if !unread.is_empty() {
-                    let _ = write!(md, "\n## Unread human replies ({})\n", unread.len());
-                    for r in &unread {
-                        let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
-                        let _ = write!(md, "\n{}\n", unread_reply_line(pname, r, now));
-                    }
-                }
-                if !needs_you.is_empty() {
-                    let _ = write!(md, "\n## Open Decision / Blocked cards ({})\n", needs_you.len());
-                    for s in &needs_you {
-                        let Some(pending) = s.pending.as_ref() else { continue };
-                        let _ = write!(md, "\n{}\n", pending_decision_line(&s.project.name, pending, s.last_at, now));
-                    }
-                }
-            }
+            let pending = PendingSnapshot::load(&store, None).map_err(|e| (-32603, e.to_string()))?;
+            let md = pending.markdown(now_ms());
             return Ok(json!({ "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": md }] }));
         }
         if uri == "feeder://library" || uri == "feeder://notebook" {

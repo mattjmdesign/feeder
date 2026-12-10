@@ -1,5 +1,5 @@
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use feeder_core::{
     NewUpdate, Store, agent_display_name, agent_from_env, ago, detect_git_meta, detect_project, install_post_commit_hook,
@@ -23,6 +23,10 @@ pub struct PostArgs {
     pub json: bool,
 }
 
+pub(crate) fn git_folder(base: &Path, explicit_dir: bool, explicit_project: bool, project_path: Option<&Path>) -> Option<PathBuf> {
+    if explicit_dir || !explicit_project { Some(base.to_path_buf()) } else { project_path.map(PathBuf::from).filter(|path| path.exists()) }
+}
+
 pub fn post(store: &Store, args: PostArgs, out: &mut dyn Write) -> CliResult<()> {
     let body = read_body(&args.message)?;
     let dir_explicit = args.dir.is_some();
@@ -37,8 +41,7 @@ pub fn post(store: &Store, args: PostArgs, out: &mut dyn Write) -> CliResult<()>
     };
     let agent = agent_display_name(&args.agent.unwrap_or_else(default_agent));
     let screenshots: Vec<PathBuf> = args.screenshot.into_iter().map(|path| absolute(&path)).collect();
-    let git_dir =
-        if dir_explicit || !explicit_project { Some(dir) } else { project.path.as_deref().map(PathBuf::from).filter(|path| path.exists()) };
+    let git_dir = git_folder(&dir, dir_explicit, explicit_project, project.path.as_deref());
     let meta = git_dir.as_deref().map_or_default(detect_git_meta);
     let branch = args
         .branch
@@ -523,7 +526,7 @@ pub fn pulse(store: &Store, args: PulseArgs, out: &mut dyn Write) -> CliResult<(
         return Ok(());
     }
     let status = if args.status.is_empty() { "Working".to_string() } else { args.status.join(" ") };
-    let git_dir = if !explicit_project { Some(dir) } else { project.path.as_deref().map(PathBuf::from).filter(|path| path.exists()) };
+    let git_dir = git_folder(&dir, false, explicit_project, project.path.as_deref());
     let branch = args.branch.or_else(|| git_dir.as_deref().and_then(|dir| detect_git_meta(dir).branch));
     let ttl = i64::try_from(args.ttl.saturating_mul(1000)).unwrap_or(120_000);
     let pulse = store.set_pulse(project.id, &agent, branch.as_deref(), &status, ttl)?;
@@ -745,7 +748,7 @@ pub fn setup_tools(args: &SetupArgs, out: &mut dyn Write) -> CliResult<()> {
     setup_tools_in(args, &feeder_core::data_dir(), out)
 }
 
-fn setup_tools_in(args: &SetupArgs, data_dir: &std::path::Path, out: &mut dyn Write) -> CliResult<()> {
+fn setup_tools_in(args: &SetupArgs, data_dir: &Path, out: &mut dyn Write) -> CliResult<()> {
     let bin = setup::feeder_binary();
     let mut tools = Vec::new();
     for name in &args.tools {
@@ -869,6 +872,21 @@ mod tests {
         let mut out = Vec::new();
         run(&mut out).unwrap();
         String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn git_folder_prefers_an_explicit_dir_and_checks_the_stored_path() {
+        let temp = TempStore::new("git-folder");
+        let existing = temp.dir.join("project");
+        std::fs::create_dir_all(&existing).unwrap();
+        let base = PathBuf::from("/tmp/feeder-git-base");
+
+        assert_eq!(git_folder(&base, true, true, Some(existing.as_path())), Some(base.clone()));
+        assert_eq!(git_folder(&base, true, false, None), Some(base.clone()));
+        assert_eq!(git_folder(&base, false, false, None), Some(base.clone()));
+        assert_eq!(git_folder(&base, false, true, Some(existing.as_path())), Some(existing));
+        assert_eq!(git_folder(&base, false, true, Some(Path::new("/definitely/missing/feeder-project"))), None);
+        assert_eq!(git_folder(&base, false, true, None), None);
     }
 
     #[test]

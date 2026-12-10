@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use feeder_core::skills::{skill_package, summary};
 use feeder_core::{
-    FeedUpdate, MAX_MEDIA_PER_UPDATE, MAX_PULSE_CHARS, NewFlag, NewUpdate, PageFilter, Reply, Store, TodoItem, ago, detect_git_meta,
-    detect_project, now_ms, secret_in, validate_body,
+    FeedUpdate, MAX_MEDIA_PER_UPDATE, NewFlag, NewUpdate, PageFilter, Reply, Store, TodoItem, ago, detect_git_meta, detect_project, now_ms,
+    secret_in, validate_body,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,15 +15,16 @@ use super::protocol::{
     ann_destructive, ann_local_idempotent, ann_local_write, ann_read_only, decode_args, non_empty, project_path_schema, project_schema,
 };
 use super::{ImageBlock, Server, ToolOutput};
-use crate::render::{ReplyShape, media_lines, pending_decision_line, reply_json, unread_reply_line};
+use crate::commands::git_folder;
+use crate::render::{PendingSnapshot, ReplyShape, media_lines, reply_json};
 use crate::{project_json, todo_json, update_json};
 use std::fmt::Write as _;
 
 const MAX_INLINE_SCREENSHOTS: usize = 6;
 const MAX_INLINE_SCREENSHOT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_INLINE_SCREENSHOT_TOTAL_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BRIEF_CHARS: usize = 600;
-const MAX_BATCH_ITEMS: usize = 20;
+pub(super) const MAX_BATCH_ITEMS: usize = 20;
+const MAX_REPLY_IDS: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -243,10 +244,6 @@ fn validate_todo_titles(titles: Vec<String>) -> Result<Vec<String>, String> {
 
 fn validate_pulse_status(raw: Option<String>) -> Result<String, String> {
     let status = non_empty(raw).unwrap_or_else(|| "Working".into());
-    let chars = status.chars().count();
-    if chars > MAX_PULSE_CHARS {
-        return Err(format!("pulse status is {chars} characters; keep it to {MAX_PULSE_CHARS} or fewer"));
-    }
     if let Some(what) = secret_in(&status) {
         return Err(format!("pulse status looks like {what} — remove the secret before saving"));
     }
@@ -350,7 +347,6 @@ impl Server {
         };
         let store = self.open_store()?;
         let summaries = store.projects().map_err(|e| e.to_string())?;
-        let names: HashMap<i64, String> = summaries.iter().map(|s| (s.project.id, s.project.name.clone())).collect();
         let projects: Vec<_> = summaries
             .into_iter()
             .filter(|p| match filter {
@@ -406,51 +402,20 @@ impl Server {
             list.push(v);
         }
         if filter == "pending" {
-            let unread = store.unread_human_replies(None).map_err(|e| e.to_string())?;
-            if !unread.is_empty() {
-                let _ = write!(text, "\n\nUnread human replies ({}):", unread.len());
-                for r in &unread {
-                    let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
-                    let _ = write!(text, "\n{}", unread_reply_line(pname, r, now));
-                }
+            let pending = PendingSnapshot::load(&store, None).map_err(|e| e.to_string())?;
+            if let Some(block) = pending.unread_block(now) {
+                let _ = write!(text, "\n\n{block}");
             }
-            let flagged: Vec<_> = projects.iter().filter(|p| p.needs_you).collect();
-            if !flagged.is_empty() {
-                let _ = write!(text, "\n\nOpen Decision/Blocked cards ({}):", flagged.len());
-                for s in &flagged {
-                    let Some(pending) = s.pending.as_ref() else { continue };
-                    let _ = write!(text, "\n{}", pending_decision_line(&s.project.name, pending, s.last_at, now));
-                }
+            if let Some(block) = pending.needs_you_block(now) {
+                let _ = write!(text, "\n\n{block}");
             }
-            let unread_json: Vec<_> = unread
-                .iter()
-                .map(|r| {
-                    let mut v = reply_json(r, ReplyShape::Record);
-                    v["project"] = json!(names.get(&r.project_id).cloned().unwrap_or_default());
-                    v
-                })
-                .collect();
-            let flagged_json: Vec<_> = flagged
-                .iter()
-                .filter_map(|s| {
-                    let pending = s.pending.as_ref()?;
-                    Some(json!({
-                        "id": pending.update_id,
-                        "project_id": s.project.id,
-                        "project": s.project.name,
-                        "agent": s.last_agent,
-                        "body": pending.body,
-                        "created_at": s.last_at,
-                    }))
-                })
-                .collect();
             return Ok(ToolOutput::text(
                 text,
                 json!({
                     "filter": filter,
                     "projects": list,
-                    "unread_replies": unread_json,
-                    "needs_you_updates": flagged_json,
+                    "unread_replies": pending.unread_json(),
+                    "needs_you_updates": pending.needs_you_json(),
                 }),
             ));
         }
@@ -693,11 +658,7 @@ impl Server {
         };
 
         let agent = self.resolve_agent(non_empty(parsed.agent).as_deref());
-        let git_dir = if project_path_arg.is_some() || project_name_arg.is_none() {
-            Some(base)
-        } else {
-            project.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
-        };
+        let git_dir = git_folder(&base, project_path_arg.is_some(), project_name_arg.is_some(), project.path.as_deref());
         let meta = git_dir.as_deref().map_or_default(detect_git_meta);
         let branch = non_empty(parsed.branch).or(meta.branch);
         let diff_stat = non_empty(parsed.diff_stat).or(meta.diff_stat);
@@ -829,7 +790,7 @@ impl Server {
         let add_todos = validate_todo_titles(parsed.add_todos.unwrap_or_default())?;
         let complete_todos = dedup_ids(parsed.complete_todos.unwrap_or_default(), MAX_BATCH_ITEMS, "complete_todos")?;
         let reopen_todos = dedup_ids(parsed.reopen_todos.unwrap_or_default(), MAX_BATCH_ITEMS, "reopen_todos")?;
-        let mark_reply_ids = dedup_ids(parsed.mark_reply_ids.unwrap_or_default(), 100, "mark_reply_ids")?;
+        let mark_reply_ids = dedup_ids(parsed.mark_reply_ids.unwrap_or_default(), MAX_REPLY_IDS, "mark_reply_ids")?;
         if complete_todos.iter().any(|id| reopen_todos.contains(id)) {
             return Err("do not pass the same to-do ID in both `complete_todos` and `reopen_todos`".into());
         }
@@ -842,10 +803,6 @@ impl Server {
                 let text = raw.trim().to_string();
                 if text.is_empty() {
                     return Err("pass non-empty `brief` text or set `clear_brief: true`".into());
-                }
-                let chars = text.chars().count();
-                if chars > MAX_BRIEF_CHARS {
-                    return Err(format!("brief is {chars} characters; keep it to {MAX_BRIEF_CHARS} or fewer"));
                 }
                 if let Some(what) = secret_in(&text) {
                     return Err(format!("brief looks like {what} — remove the secret before saving"));
@@ -932,11 +889,8 @@ impl Server {
         };
         let pulse_branch = match (&pulse_plan, &project_opt) {
             (Some(Some((_, branch_override, _))), Some(proj)) => {
-                let git_dir = if project_path_arg.is_some() || project_name_arg.is_none() {
-                    Some(self.base(project_path_arg.as_deref()))
-                } else {
-                    proj.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
-                };
+                let base = self.base(project_path_arg.as_deref());
+                let git_dir = git_folder(&base, project_path_arg.is_some(), project_name_arg.is_some(), proj.path.as_deref());
                 let meta = git_dir.as_deref().map_or_default(detect_git_meta);
                 branch_override.clone().or(meta.branch)
             }
@@ -1081,62 +1035,13 @@ impl Server {
             None
         };
         let pid = scope_project.as_ref().map(|p| p.id);
-        let unread = store.unread_human_replies(pid).map_err(|e| e.to_string())?;
-        if parsed.mark_read.unwrap_or(false) && !unread.is_empty() {
-            let rids: Vec<i64> = unread.iter().map(|r| r.id).collect();
+        let pending = PendingSnapshot::load(&store, pid).map_err(|e| e.to_string())?;
+        if parsed.mark_read.unwrap_or(false) && !pending.unread.is_empty() {
+            let rids: Vec<i64> = pending.unread.iter().map(|r| r.id).collect();
             store.mark_replies_read(&rids).map_err(|e| e.to_string())?;
         }
-        let summaries = store.projects().map_err(|e| e.to_string())?;
-        let names: HashMap<i64, String> = summaries.iter().map(|s| (s.project.id, s.project.name.clone())).collect();
-        let needs_you: Vec<_> =
-            summaries.into_iter().filter(|s| !s.project.archived && s.needs_you && pid.is_none_or(|id| s.project.id == id)).collect();
-        let now = now_ms();
-        let mut text = String::new();
-        if unread.is_empty() && needs_you.is_empty() {
-            text.push_str("No pending decisions or unread replies.");
-        } else {
-            if !unread.is_empty() {
-                let _ = write!(text, "Unread human replies ({}):", unread.len());
-                for r in &unread {
-                    let pname = names.get(&r.project_id).map_or("Unknown", String::as_str);
-                    let _ = write!(text, "\n- reply #{} ({pname}, update #{}, {}): {}", r.id, r.update_id, ago(r.created_at, now), r.body);
-                }
-            }
-            if !needs_you.is_empty() {
-                if !text.is_empty() {
-                    text.push_str("\n\n");
-                }
-                let _ = write!(text, "Open Decision/Blocked cards ({}):", needs_you.len());
-                for s in &needs_you {
-                    let Some(pending) = s.pending.as_ref() else { continue };
-                    let when = s.last_at.map_or_else(|| "recently".into(), |t| ago(t, now));
-                    let _ = write!(text, "\n- {} #{} ({when}): {}", s.project.name, pending.update_id, pending.body);
-                }
-            }
-        }
-        let unread_json: Vec<_> = unread
-            .iter()
-            .map(|r| {
-                let mut v = reply_json(r, ReplyShape::Record);
-                v["project"] = json!(names.get(&r.project_id).cloned().unwrap_or_default());
-                v
-            })
-            .collect();
-        let flagged_json: Vec<_> = needs_you
-            .iter()
-            .filter_map(|s| {
-                let pending = s.pending.as_ref()?;
-                Some(json!({
-                    "id": pending.update_id,
-                    "project_id": s.project.id,
-                    "project": s.project.name,
-                    "agent": s.last_agent,
-                    "body": pending.body,
-                    "created_at": s.last_at,
-                }))
-            })
-            .collect();
-        Ok(ToolOutput::text(text, json!({ "unread_replies": unread_json, "needs_you_updates": flagged_json })))
+        let text = pending.text(now_ms());
+        Ok(ToolOutput::text(text, json!({ "unread_replies": pending.unread_json(), "needs_you_updates": pending.needs_you_json() })))
     }
 
     fn legacy_dismiss_attention(&self, args: &Value) -> Result<ToolOutput, String> {
@@ -1227,11 +1132,12 @@ impl Server {
             ));
         }
         let status = validate_pulse_status(parsed.status)?;
-        let git_dir = if project_path_arg.is_some() || project_name_arg.is_none() {
-            Some(self.base(project_path_arg.as_deref()))
-        } else {
-            project.path.as_deref().map(PathBuf::from).filter(|p| p.exists())
-        };
+        let git_dir = git_folder(
+            &self.base(project_path_arg.as_deref()),
+            project_path_arg.is_some(),
+            project_name_arg.is_some(),
+            project.path.as_deref(),
+        );
         let meta = git_dir.as_deref().map_or_default(detect_git_meta);
         let branch = non_empty(parsed.branch).or(meta.branch);
         let ttl_secs = parsed.ttl_seconds.unwrap_or(120).clamp(5, 3600);
@@ -1579,7 +1485,7 @@ fn update_project_schema() -> Value {
                 "dismiss_attention": { "type": "boolean" },
                 "dismiss_update_id": { "type": "integer" },
                 "mark_replies_read": { "type": "boolean" },
-                "mark_reply_ids": { "type": "array", "items": { "type": "integer" } },
+                "mark_reply_ids": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_REPLY_IDS },
                 "add_todos": { "type": "array", "items": { "type": "string" }, "maxItems": MAX_BATCH_ITEMS },
                 "complete_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS },
                 "reopen_todos": { "type": "array", "items": { "type": "integer" }, "maxItems": MAX_BATCH_ITEMS }
@@ -1657,7 +1563,7 @@ pub(super) fn has_tool(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::test_support::TempDir;
-    use feeder_core::{MAX_TODO_CHARS, MediaAttachment};
+    use feeder_core::{MAX_PULSE_CHARS, MAX_TODO_CHARS, MediaAttachment};
 
     fn feed_update(id: i64) -> FeedUpdate {
         FeedUpdate {
@@ -1688,6 +1594,22 @@ mod tests {
         server.feed_call(name, args).err().unwrap_or_else(|| panic!("{name} unexpectedly accepted {args}"))
     }
 
+    fn pending_fixture(dir: &TempDir) -> Server {
+        let store_dir = dir.path().join("store");
+        {
+            let store = Store::open(&store_dir).unwrap();
+            let orbit = store.project_named("Orbit", None).unwrap();
+            let replied =
+                store.post(orbit.id, NewUpdate { agent: "Codex".into(), body: "Done: shipped.".into(), ..NewUpdate::default() }).unwrap();
+            store.add_reply(replied.id, "You", true, "Ship it today").unwrap();
+            let vega = store.project_named("Vega", None).unwrap();
+            store.post(vega.id, NewUpdate { agent: "Codex".into(), body: PENDING_BODY.into(), ..NewUpdate::default() }).unwrap();
+        }
+        Server::new(None, dir.path().to_path_buf(), Some(store_dir))
+    }
+
+    const PENDING_BODY: &str = "Done: work.\n\nDecision needed: ship?";
+
     fn attachment(id: i64, position: usize, path: PathBuf) -> MediaAttachment {
         MediaAttachment { id, update_id: 1, position, path, width: None, height: None, caption: None }
     }
@@ -1708,13 +1630,10 @@ mod tests {
     }
 
     #[test]
-    fn pulse_status_defaults_trims_and_rejects_secrets_and_length() {
+    fn pulse_status_defaults_trims_and_rejects_secrets() {
         assert_eq!(validate_pulse_status(None).unwrap(), "Working");
         assert_eq!(validate_pulse_status(Some("   ".into())).unwrap(), "Working");
         assert_eq!(validate_pulse_status(Some("  Running tests  ".into())).unwrap(), "Running tests");
-
-        let err = validate_pulse_status(Some("x".repeat(MAX_PULSE_CHARS + 1))).unwrap_err();
-        assert!(err.contains(&format!("{} characters", MAX_PULSE_CHARS + 1)), "{err}");
 
         let err = validate_pulse_status(Some("push with ghp_abcdefghijklmnop".into())).unwrap_err();
         assert!(err.contains("remove the secret"), "{err}");
@@ -1853,12 +1772,14 @@ mod tests {
     #[test]
     fn update_project_rejects_conflicting_fields_before_writing() {
         let dir = TempDir::new("mcp-feed-update-project");
+        let store_dir = dir.path().join("store");
+        Store::open(&store_dir).unwrap().project_named("Orbit", None).unwrap();
         let server = server_with_store(&dir);
         let cases = [
             (json!({ "complete_todos": [4], "reopen_todos": [4] }), "same to-do ID"),
             (json!({ "brief": "Focus.", "clear_brief": true }), "either `brief` or `clear_brief"),
             (json!({ "brief": "   " }), "non-empty `brief`"),
-            (json!({ "pulse": { "status": "x".repeat(MAX_PULSE_CHARS + 1) } }), "pulse status is 121 characters"),
+            (json!({ "project": "Orbit", "pulse": { "status": "x".repeat(MAX_PULSE_CHARS + 1) } }), "pulse status is 121 characters"),
             (json!({ "dismiss_attention": true, "dismiss_update_id": 7 }), "either `dismiss_attention: true` or `dismiss_update_id`"),
         ];
         for (args, expected) in cases {
@@ -1867,6 +1788,23 @@ mod tests {
         }
         let err = error(&server, "update_project", &json!({}));
         assert!(err.contains("pass at least one update field"), "{err}");
+    }
+
+    #[test]
+    fn update_project_reports_long_and_secret_briefs_with_the_store_messages() {
+        let dir = TempDir::new("mcp-feed-brief-limits");
+        let store_dir = dir.path().join("store");
+        Store::open(&store_dir).unwrap().project_named("Orbit", None).unwrap();
+        let server = server_with_store(&dir);
+
+        let err = error(&server, "update_project", &json!({ "project": "Orbit", "brief": "x".repeat(601) }));
+        assert_eq!(err, "brief is 601 characters; keep it to 600 or fewer");
+
+        let err = error(&server, "update_project", &json!({ "project": "Orbit", "brief": "Focus: rotate ghp_abcdefghijklmnop" }));
+        assert_eq!(err, "brief looks like an API key or token — remove the secret before saving");
+
+        let store = Store::open(&store_dir).unwrap();
+        assert_eq!(store.find_project("Orbit").unwrap().unwrap().brief, None, "a rejected brief must not be saved");
     }
 
     #[test]
@@ -1890,6 +1828,58 @@ mod tests {
             &json!({ "summary": "Done: x", "project": "Feeder", "flag_lesson": { "note": "Use temp dirs.", "shared": true } }),
         );
         assert!(err.contains("not both"), "{err}");
+    }
+
+    #[test]
+    fn list_projects_pending_keeps_its_pending_sections() {
+        let dir = TempDir::new("mcp-feed-pending-projects");
+        let server = pending_fixture(&dir);
+        let response = server.call(&json!({ "name": "list_projects", "arguments": { "filter": "pending" } }));
+        assert_eq!(response["isError"], false, "{response}");
+        assert_eq!(
+            response["content"][0]["text"].as_str().unwrap(),
+            "Vega [needs you] — 1 update(s), last update just now by Codex\nOrbit — 1 update(s), 1 unread reply, last update just now by Codex\n\nUnread human replies (1):\n- reply #1 (Orbit, update #1, just now): Ship it today\n\nOpen Decision/Blocked cards (1):\n- Vega #2 (just now): Done: work.\n\nDecision needed: ship?"
+        );
+        let data = &response["structuredContent"];
+        assert_eq!(data["filter"], "pending");
+        assert_eq!(data["unread_replies"][0]["project"], "Orbit");
+        assert_eq!(data["unread_replies"][0]["body"], "Ship it today");
+        assert_eq!(data["unread_replies"][0]["read_at"], Value::Null);
+        assert!(data["unread_replies"][0]["created_at"].is_i64(), "{data}");
+        assert_eq!(data["needs_you_updates"][0]["project"], "Vega");
+        assert_eq!(data["needs_you_updates"][0]["agent"], "Codex");
+        assert_eq!(data["needs_you_updates"][0]["body"], PENDING_BODY);
+        assert_eq!(data["needs_you_updates"][0]["id"], 2);
+        assert!(data["needs_you_updates"][0]["created_at"].is_i64(), "{data}");
+    }
+
+    #[test]
+    fn legacy_pending_alias_keeps_its_pending_sections() {
+        let dir = TempDir::new("mcp-feed-pending-legacy");
+        let server = pending_fixture(&dir);
+        let response = server.call(&json!({ "name": "get_pending_decisions", "arguments": {} }));
+        assert_eq!(response["isError"], false, "{response}");
+        assert_eq!(
+            response["content"][0]["text"].as_str().unwrap(),
+            "Unread human replies (1):\n- reply #1 (Orbit, update #1, just now): Ship it today\n\nOpen Decision/Blocked cards (1):\n- Vega #2 (just now): Done: work.\n\nDecision needed: ship?"
+        );
+        let data = &response["structuredContent"];
+        assert_eq!(data["unread_replies"][0]["project"], "Orbit");
+        assert_eq!(data["unread_replies"][0]["update_id"], 1);
+        assert_eq!(data["needs_you_updates"][0]["project"], "Vega");
+        assert_eq!(data["needs_you_updates"][0]["body"], PENDING_BODY);
+        assert_eq!(data["needs_you_updates"][0]["id"], 2);
+    }
+
+    #[test]
+    fn pending_resource_keeps_its_markdown() {
+        let dir = TempDir::new("mcp-feed-pending-resource");
+        let server = pending_fixture(&dir);
+        let resource = server.resources_read(&json!({ "uri": "feeder://pending" })).unwrap();
+        assert_eq!(
+            resource["contents"][0]["text"].as_str().unwrap(),
+            "# Pending decisions and unread replies\n\n## Unread human replies (1)\n\n- reply #1 (Orbit, update #1, just now): Ship it today\n\n## Open Decision / Blocked cards (1)\n\n- Vega #2 (just now): Done: work.\n\nDecision needed: ship?\n"
+        );
     }
 
     #[test]

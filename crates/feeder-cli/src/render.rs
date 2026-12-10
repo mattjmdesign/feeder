@@ -1,5 +1,8 @@
-use feeder_core::{FeedUpdate, PendingAttention, Reply, ago};
+use std::collections::HashMap;
+
+use feeder_core::{Error, FeedUpdate, Flag, PendingAttention, ProjectSummary, Reply, Store, ago};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyShape {
@@ -46,6 +49,127 @@ pub fn media_lines(update: &FeedUpdate) -> Vec<String> {
     } else {
         update.media.iter().map(|media| format!("[media: {}]", media.path.display())).collect()
     }
+}
+
+pub struct PendingSnapshot {
+    pub unread: Vec<Reply>,
+    pub needs_you: Vec<ProjectSummary>,
+    pub names: HashMap<i64, String>,
+}
+
+impl PendingSnapshot {
+    pub fn load(store: &Store, project_id: Option<i64>) -> Result<Self, Error> {
+        let unread = store.unread_human_replies(project_id)?;
+        let summaries = store.projects()?;
+        let names = summaries.iter().map(|s| (s.project.id, s.project.name.clone())).collect();
+        let needs_you = summaries.into_iter().filter(|s| s.needs_you && project_id.is_none_or(|id| s.project.id == id)).collect();
+        Ok(Self { unread, needs_you, names })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.unread.is_empty() && self.needs_you.is_empty()
+    }
+
+    fn project_name(&self, project_id: i64) -> &str {
+        self.names.get(&project_id).map_or("Unknown", String::as_str)
+    }
+
+    pub fn unread_block(&self, now: i64) -> Option<String> {
+        if self.unread.is_empty() {
+            return None;
+        }
+        let mut out = format!("Unread human replies ({}):", self.unread.len());
+        for reply in &self.unread {
+            let _ = write!(out, "\n{}", unread_reply_line(self.project_name(reply.project_id), reply, now));
+        }
+        Some(out)
+    }
+
+    pub fn needs_you_block(&self, now: i64) -> Option<String> {
+        if self.needs_you.is_empty() {
+            return None;
+        }
+        let mut out = format!("Open Decision/Blocked cards ({}):", self.needs_you.len());
+        for summary in &self.needs_you {
+            let Some(pending) = summary.pending.as_ref() else { continue };
+            let _ = write!(out, "\n{}", pending_decision_line(&summary.project.name, pending, summary.last_at, now));
+        }
+        Some(out)
+    }
+
+    pub fn text(&self, now: i64) -> String {
+        if self.is_empty() {
+            return "No pending decisions or unread replies.".to_string();
+        }
+        [self.unread_block(now), self.needs_you_block(now)].into_iter().flatten().collect::<Vec<_>>().join("\n\n")
+    }
+
+    pub fn markdown(&self, now: i64) -> String {
+        let mut md = String::from("# Pending decisions and unread replies\n");
+        if self.is_empty() {
+            md.push_str("\nNo pending decisions or unread human replies.\n");
+        }
+        if !self.unread.is_empty() {
+            let _ = write!(md, "\n## Unread human replies ({})\n", self.unread.len());
+            for reply in &self.unread {
+                let _ = write!(md, "\n{}\n", unread_reply_line(self.project_name(reply.project_id), reply, now));
+            }
+        }
+        if !self.needs_you.is_empty() {
+            let _ = write!(md, "\n## Open Decision / Blocked cards ({})\n", self.needs_you.len());
+            for summary in &self.needs_you {
+                let Some(pending) = summary.pending.as_ref() else { continue };
+                let _ = write!(md, "\n{}\n", pending_decision_line(&summary.project.name, pending, summary.last_at, now));
+            }
+        }
+        md
+    }
+
+    pub fn unread_json(&self) -> Vec<Value> {
+        self.unread
+            .iter()
+            .map(|reply| {
+                let mut value = reply_json(reply, ReplyShape::Record);
+                value["project"] = json!(self.names.get(&reply.project_id).cloned().unwrap_or_default());
+                value
+            })
+            .collect()
+    }
+
+    pub fn needs_you_json(&self) -> Vec<Value> {
+        self.needs_you
+            .iter()
+            .filter_map(|summary| {
+                let pending = summary.pending.as_ref()?;
+                Some(json!({
+                    "id": pending.update_id,
+                    "project_id": summary.project.id,
+                    "project": summary.project.name,
+                    "agent": summary.last_agent,
+                    "body": pending.body,
+                    "created_at": summary.last_at,
+                }))
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn flag_json(flag: &Flag) -> Value {
+    json!({
+        "id": flag.id,
+        "kind": flag.kind.as_str(),
+        "page_id": flag.page_id,
+        "project_id": flag.project_id,
+        "agent": flag.agent,
+        "note": flag.note,
+        "suggestion": flag.suggestion,
+        "status": flag.status.as_str(),
+        "resolution": flag.resolution,
+        "change_id": flag.change_id,
+        "source_update_id": flag.source_update_id,
+        "created_at": flag.created_at,
+        "resolved_at": flag.resolved_at,
+    })
 }
 
 #[cfg(test)]

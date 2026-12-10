@@ -1,4 +1,4 @@
-use feeder_core::gardener::{Scope, SessionMode};
+use feeder_core::gardener::{Scope, SessionMode, clip};
 use feeder_core::{Curation, FlagStatus, Kind, PageDraft, PageFilter, Provenance, Store, ago, now_ms};
 use feeder_gardener::GardenerStoreExt;
 use serde::Deserialize;
@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use super::protocol::{ann_local_write, ann_read_only, decode_args, non_empty};
 use super::{Server, ToolOutput};
 use crate::notebook::{page_json_with, page_summary_json_with, project_name};
+use crate::render::flag_json;
 use std::fmt::Write as _;
 
 pub(super) fn tool_names(mode: SessionMode) -> &'static [&'static str] {
@@ -176,20 +177,7 @@ impl Server {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        let data: Vec<Value> = flags
-            .iter()
-            .map(|f| {
-                json!({
-                    "id": f.id,
-                    "kind": f.kind.as_str(),
-                    "page_id": f.page_id,
-                    "source_update_id": f.source_update_id,
-                    "agent": f.agent,
-                    "note": f.note,
-                    "suggestion": f.suggestion,
-                })
-            })
-            .collect();
+        let data: Vec<Value> = flags.iter().map(flag_json).collect();
         Ok(ToolOutput::text(text, json!({ "flags": data })))
     }
 
@@ -370,10 +358,6 @@ fn gardener_page_summary_json(p: &feeder_core::Page, project: Option<&str>) -> V
     let mut v = page_summary_json_with(p, project);
     v["human_edited"] = json!(p.human_edited);
     v
-}
-
-fn clip(s: &str, max: usize) -> String {
-    if s.chars().count() <= max { s.to_string() } else { format!("{}…", s.chars().take(max).collect::<String>()) }
 }
 
 pub(super) fn tools(mode: SessionMode, is_chat: bool) -> Vec<Value> {
@@ -572,11 +556,31 @@ mod tests {
     }
 
     #[test]
-    fn clip_cuts_on_character_boundaries_and_marks_the_cut() {
-        assert_eq!(clip("short", 5), "short");
-        assert_eq!(clip("", 3), "");
-        assert_eq!(clip("shorter", 5), "short…");
-        assert_eq!(clip("🙂🙂🙂🙂", 3), "🙂🙂🙂…");
+    fn list_flags_returns_the_full_flag_record_as_structured_data() {
+        let home = TempDir::new("mcp-gardener-flags");
+        let (_work, server) = test_server("mcp-gardener-flags", &home);
+        let run = {
+            let store = Store::open(home.path()).unwrap();
+            store
+                .flag_knowledge_with_source(
+                    feeder_core::NewFlag {
+                        kind: feeder_core::FlagKind::Missing,
+                        page_id: None,
+                        project_id: None,
+                        note: "No note on deploy order.".into(),
+                        suggestion: Some("Write one.".into()),
+                    },
+                    "Codex",
+                    None,
+                )
+                .unwrap();
+            store.start_curator_run(Backend::Codex, Scope::Notebook, SessionMode::Review).unwrap()
+        };
+        let listed = server.gardener_call(run, "list_flags", &json!({})).unwrap();
+        assert!(listed.text.contains("No note on deploy order."));
+        let flag = &listed.data["flags"][0];
+        assert_eq!(flag["status"], "open");
+        assert!(flag["created_at"].is_i64(), "{flag}");
     }
 
     #[test]

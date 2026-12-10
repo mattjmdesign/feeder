@@ -13,6 +13,7 @@ use feeder_gardener::{
 use serde_json::{Value, json};
 
 use crate::error::{CliError, CliResult};
+use crate::render::flag_json;
 
 #[derive(Subcommand)]
 pub enum GardenerCmd {
@@ -558,24 +559,6 @@ fn restore_signal_action(signal: libc::c_int, previous: &libc::sigaction) {
     unsafe {
         libc::sigaction(signal, previous, std::ptr::null_mut());
     }
-}
-
-fn flag_json(f: &Flag) -> Value {
-    json!({
-        "id": f.id,
-        "kind": f.kind.as_str(),
-        "page_id": f.page_id,
-        "project_id": f.project_id,
-        "agent": f.agent,
-        "note": f.note,
-        "suggestion": f.suggestion,
-        "status": f.status.as_str(),
-        "resolution": f.resolution,
-        "change_id": f.change_id,
-        "source_update_id": f.source_update_id,
-        "created_at": f.created_at,
-        "resolved_at": f.resolved_at,
-    })
 }
 
 fn change_json(c: &Change) -> Value {
