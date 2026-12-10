@@ -389,20 +389,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn move_calendar_event(&self, id: i64, starts_at: i64, ends_at: i64) -> Result<CalendarEvent> {
-        if ends_at <= starts_at {
-            return Err(Error::Invalid("an event must end after it starts".into()));
-        }
-        let changed = self.conn.execute(
-            "UPDATE calendar_events SET starts_at = ?1, ends_at = ?2, updated_at = ?3 WHERE id = ?4 AND removed_at IS NULL",
-            params![starts_at, ends_at, now_ms(), id],
-        )?;
-        if changed == 0 {
-            return Err(Error::NotFound(format!("no calendar event {id}")));
-        }
-        self.calendar_event(id)?.ok_or_else(|| Error::NotFound(format!("no calendar event {id}")))
-    }
-
     pub fn delete_calendar_event(&self, id: i64) -> Result<()> {
         let changed = self.conn.execute(
             "UPDATE calendar_events SET removed_at = ?2, updated_at = ?2 WHERE id = ?1 AND external_id IS NOT NULL AND removed_at IS NULL",

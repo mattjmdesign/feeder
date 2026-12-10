@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use feeder_core::{CalendarEvent, Task, TaskStatus, ago, day_key, local_day_start, local_time};
 use rune::{
@@ -7,8 +9,8 @@ use rune::{
 };
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem, Placement, SidebarHeader, SidebarRow, SplitView, Toolbar, context_menu,
-    scroll_bar,
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, SidebarHeader, SidebarRow,
+    SplitView, Toolbar, context_menu, scroll_bar,
 };
 
 use crate::style::{self, Palette};
@@ -57,6 +59,18 @@ static OPEN_LINK_ICON: Icon = Icon {
     body: r#"<path d="M6.25 3.75h6v6M12.25 3.75 4.75 11.25" stroke="currentColor" stroke-width="1.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+static MORE_ICON: Icon = Icon {
+    name: "planner-more",
+    view: 16.0,
+    body: r#"<circle cx="4" cy="8" r="1" fill="currentColor"/><circle cx="8" cy="8" r="1" fill="currentColor"/><circle cx="12" cy="8" r="1" fill="currentColor"/>"#,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoveTarget {
+    Task(i64),
+    Event(i64),
+}
+
 #[derive(Default)]
 pub struct Planner {
     pub data: WorkspaceData,
@@ -68,11 +82,32 @@ pub struct Planner {
     pub draft: TextEdit,
     pub event_menu: Option<(i64, i64, PointerPress)>,
     pub task_menu: Option<(i64, Option<PointerPress>)>,
+    pub confirm_remove: Option<RemoveTarget>,
     pub cal_view_h: f32,
     pub tasks_w: f32,
     pub columns: [Option<[f32; 4]>; 3],
     pub drag: Option<TaskDrag>,
+    revision: u64,
+    sources_cache: SourcesCache,
+    categories_cache: CategoriesCache,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DataStamp {
+    revision: u64,
+    tasks: usize,
+    events: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CategoryStamp {
+    data: DataStamp,
+    projects: usize,
+    project_ids: i64,
+}
+
+type SourcesCache = Cell<Option<(DataStamp, Rc<BTreeMap<String, usize>>)>>;
+type CategoriesCache = Cell<Option<(CategoryStamp, Rc<Categories>)>>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TaskDrag {
@@ -110,11 +145,17 @@ impl Planner {
     }
 
     pub fn set_data(&mut self, data: WorkspaceData) {
-        if self.task_menu.is_some_and(|(id, _)| !data.tasks.iter().any(|task| task.id == id)) {
+        if self.data != data {
+            self.data = data;
+            self.revision += 1;
+        }
+        if self.task_menu.is_some_and(|(id, _)| !self.data.tasks.iter().any(|task| task.id == id)) {
             self.task_menu = None;
         }
-        self.data = data;
         self.loaded = true;
+        if self.confirm_remove.as_ref().is_some_and(|target| !self.has_remove_target(target)) {
+            self.confirm_remove = None;
+        }
         if let Some(active) = self.source.as_deref()
             && !self.sources().contains_key(active)
         {
@@ -127,7 +168,7 @@ impl Planner {
     }
 
     pub fn events_on(&self, day: i64) -> usize {
-        self.data.events.iter().filter(|e| day_key(e.starts_at) <= day && day_key((e.ends_at - 1).max(e.starts_at)) >= day).count()
+        self.data.events.iter().filter(|e| event_on_day(e, day)).count()
     }
 
     fn last_relay(&self) -> Option<i64> {
@@ -136,7 +177,19 @@ impl Planner {
         tasks.chain(events).max()
     }
 
-    fn sources(&self) -> BTreeMap<String, usize> {
+    fn data_stamp(&self) -> DataStamp {
+        DataStamp { revision: self.revision, tasks: self.data.tasks.len(), events: self.data.events.len() }
+    }
+
+    fn sources(&self) -> Rc<BTreeMap<String, usize>> {
+        let stamp = self.data_stamp();
+        if let Some((cached, sources)) = self.sources_cache.take()
+            && cached == stamp
+        {
+            let out = Rc::clone(&sources);
+            self.sources_cache.set(Some((cached, sources)));
+            return out;
+        }
         let mut out = BTreeMap::new();
         for task in &self.data.tasks {
             if let Some(src) = task.source.as_deref() {
@@ -149,7 +202,24 @@ impl Planner {
         for src in self.data.events.iter().filter_map(|e| e.source.as_deref()) {
             *out.entry(src.to_string()).or_insert(0) += 1;
         }
+        let out = Rc::new(out);
+        self.sources_cache.set(Some((stamp, Rc::clone(&out))));
         out
+    }
+
+    fn categories(&self, projects: &[(i64, String)]) -> Rc<Categories> {
+        let stamp =
+            CategoryStamp { data: self.data_stamp(), projects: projects.len(), project_ids: projects.iter().map(|(id, _)| *id).sum() };
+        if let Some((cached, categories)) = self.categories_cache.take()
+            && cached == stamp
+        {
+            let out = Rc::clone(&categories);
+            self.categories_cache.set(Some((cached, categories)));
+            return out;
+        }
+        let categories = Rc::new(Categories::new(&self.data.events, projects));
+        self.categories_cache.set(Some((stamp, Rc::clone(&categories))));
+        categories
     }
 
     fn source_matches(&self, source: Option<&str>) -> bool {
@@ -162,7 +232,41 @@ impl Planner {
             return false;
         }
         task.status = status;
+        self.revision += 1;
         true
+    }
+
+    fn remove_task(&mut self, id: i64) -> bool {
+        let before = self.data.tasks.len();
+        self.data.tasks.retain(|task| task.id != id);
+        let removed = self.data.tasks.len() != before;
+        if removed {
+            self.revision += 1;
+        }
+        removed
+    }
+
+    fn remove_event(&mut self, id: i64) -> bool {
+        let before = self.data.events.len();
+        self.data.events.retain(|event| event.id != id);
+        let removed = self.data.events.len() != before;
+        if removed {
+            self.revision += 1;
+        }
+        removed
+    }
+
+    fn has_remove_target(&self, target: &RemoveTarget) -> bool {
+        match target {
+            RemoveTarget::Task(id) => self.data.tasks.iter().any(|task| task.id == *id),
+            RemoveTarget::Event(id) => self.data.events.iter().any(|event| event.id == *id),
+        }
+    }
+
+    pub fn request_remove(&mut self, target: RemoveTarget) {
+        self.task_menu = None;
+        self.event_menu = None;
+        self.confirm_remove = Some(target);
     }
 }
 
@@ -202,6 +306,9 @@ impl State {
     }
 
     pub fn planner_escape(&mut self) -> bool {
+        if self.planner.confirm_remove.take().is_some() {
+            return true;
+        }
         if self.planner.composer.take().is_some() {
             self.planner.draft = TextEdit::new("");
             return true;
@@ -212,10 +319,22 @@ impl State {
         self.planner.source.take().is_some()
     }
 
+    pub fn planner_confirm_remove(&mut self) {
+        let Some(target) = self.planner.confirm_remove.take() else { return };
+        match target {
+            RemoveTarget::Task(id) => self.planner_delete_task(id),
+            RemoveTarget::Event(id) => {
+                if self.planner.remove_event(id)
+                    && let Some(w) = &self.watcher
+                {
+                    w.workspace(WorkspaceOp::RemoveEvent(id));
+                }
+            }
+        }
+    }
+
     pub fn planner_delete_task(&mut self, id: i64) {
-        let before = self.planner.data.tasks.len();
-        self.planner.data.tasks.retain(|t| t.id != id);
-        if self.planner.data.tasks.len() != before
+        if self.planner.remove_task(id)
             && let Some(w) = &self.watcher
         {
             w.workspace(WorkspaceOp::DeleteTask(id));
@@ -342,11 +461,74 @@ fn priority_label(priority: &str) -> Option<&'static str> {
     }
 }
 
+fn remove_confirm(s: &State, p: &Palette, k: &Kit) -> Option<El> {
+    let target = s.planner.confirm_remove.clone()?;
+    let (title, relayed) = match &target {
+        RemoveTarget::Task(id) => {
+            let task = s.planner.data.tasks.iter().find(|task| task.id == *id)?;
+            (task.title.clone(), task.source.is_some())
+        }
+        RemoveTarget::Event(id) => {
+            let event = s.planner.data.events.iter().find(|event| event.id == *id)?;
+            (event.title.clone(), event.source.is_some())
+        }
+    };
+    let detail = if relayed { "Agents that relay it again won't bring it back." } else { "This can't be undone." };
+    let panel = col()
+        .key("planner-remove-confirm")
+        .role("dialog")
+        .label(format!("Remove {title}"))
+        .w(380.0)
+        .padding(22.0)
+        .gap(14.0)
+        .radius(14.0)
+        .fill(p.card)
+        .border(1.0, p.hairline)
+        .shadow(18.0, 60.0, oklch(0.0, 0.0, 0.0).alpha(if p.dark { 0.5 } else { 0.18 }))
+        .transition(Transition::scale(0.96).combined(Transition::opacity()))
+        .modal(true, |s: &mut State| s.planner.confirm_remove = None)
+        .child(text(format!("Remove “{title}”?")).font(style::HEADING).color(p.text))
+        .child(text(detail).font(style::META).color(p.text_3).wrap())
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(rune::spacer())
+                .child(
+                    Button::new("Cancel")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|s: &mut State| s.planner.confirm_remove = None)
+                        .build(k)
+                        .key("planner-remove-cancel"),
+                )
+                .child(
+                    Button::new("Remove")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(|s: &mut State| s.planner_confirm_remove())
+                        .build(k)
+                        .key("planner-remove-confirm-button"),
+                ),
+        );
+    Some(
+        el().key("planner-remove-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(p.scrim)
+            .center()
+            .transition(Transition::opacity())
+            .child(panel),
+    )
+}
+
 pub fn view(s: &State, p: &Palette, k: &Kit, inset: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
     let body = match s.nav.tab {
         Tab::Calendar => calendar_view(s, p, k, layer),
         _ => tasks_view(s, p, k, layer),
     };
+    if let Some(confirm) = remove_confirm(s, p, k) {
+        layer.push(confirm);
+    }
     let content = if s.nav.tab == Tab::Calendar {
         col().w_full().grow(1.0).min_h(0.0).px(style::PAGE_PAD).pt(24.0).pb(style::PAGE_PAD).child(body)
     } else {
@@ -393,15 +575,15 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
 
     let sources = pl.sources();
     if !sources.is_empty() {
-        sb = sb.child(SidebarHeader::new("Sources").count(sources.len()).build(&style::section_kit(k, p)).key("planner-sources-head"));
+        sb = sb.child(SidebarHeader::new("Sources").build(&style::section_kit(k, p)).key("planner-sources-head"));
         let mut list = col().w_full().px(10.0).gap(2.0).role("list").label("Sources");
-        for (source, count) in sources {
+        for (source, count) in sources.iter() {
             let selected = pl.source.as_deref() == Some(source.as_str());
-            let (_, fg) = source_tint(&source, p);
+            let (_, fg) = source_tint(source, p);
             let dot = el().size(8.0, 8.0).radius(4.0).fill(fg);
             let pick = source.clone();
             list = list.child(
-                SidebarRow::new(source_label(&source))
+                SidebarRow::new(source_label(source))
                     .avatar(el().size(16.0, 16.0).center().child(dot))
                     .badge(count.to_string())
                     .selected(selected)
@@ -415,7 +597,7 @@ fn sidebar_view(s: &State, p: &Palette, k: &Kit) -> El {
         }
         sb = sb.child(list);
     }
-    sb
+    sb.child(el().w_full().mt(8.0).px(14.0).child(freshness(s, p)))
 }
 
 fn sync_names(sources: &[String]) -> String {
@@ -430,12 +612,12 @@ fn sync_names(sources: &[String]) -> String {
 
 fn freshness(s: &State, p: &Palette) -> El {
     let pl = &s.planner;
-    let mut line = row().key("planner-freshness").gap(6.0).center_y().min_w(0.0);
+    let mut line = row().key("planner-freshness").w_full().gap(6.0).center_y().min_w(0.0);
     let Some(at) = pl.last_relay() else {
         return line.child(text("Not synced yet").font(style::META).color(p.text_3));
     };
     let stale = s.now - at > FRESH_MS;
-    let sources: Vec<String> = pl.sources().into_keys().collect();
+    let sources: Vec<String> = pl.sources().keys().cloned().collect();
     let label = if stale {
         format!("Last synced {} · may be out of date", ago(at, s.now))
     } else if sources.is_empty() {
@@ -446,7 +628,7 @@ fn freshness(s: &State, p: &Palette) -> El {
     if stale {
         line = line.child(el().size(6.0, 6.0).radius(3.0).fill(p.amber));
     }
-    line.child(text(label).font(style::META).color(if stale { p.text_2 } else { p.text_3 }).truncate().min_w(0.0))
+    line.child(text(label).font(style::META).color(if stale { p.text_2 } else { p.text_3 }).wrap().min_w(0.0))
 }
 
 fn heading(title: &str, p: &Palette) -> El {
@@ -501,7 +683,6 @@ fn setup_hint(p: &Palette) -> El {
 }
 
 const MARK_W: f32 = 16.0;
-const LINK_W: f32 = 24.0;
 const GROUP_H: f32 = 36.0;
 const BOARD_GAP: f32 = 12.0;
 const BOARD_COLUMN_MIN_W: f32 = 240.0;
@@ -532,20 +713,13 @@ fn new_task_button(k: &Kit) -> El {
         .key("planner-new-task")
 }
 
-fn group_add_button(status: TaskStatus, label: &str, p: &Palette, k: &Kit) -> El {
-    el().key(format!("planner-group-add-{}", status.as_str()))
-        .size(LINK_W, LINK_W)
-        .center()
-        .radius(6.0)
-        .role("button")
+fn group_add_button(status: TaskStatus, label: &str, k: &Kit) -> El {
+    IconButton::new(&PLUS_ICON)
+        .variant(IconButtonVariant::GhostMuted)
         .label(format!("Add task to {label}"))
-        .focusable(true)
-        .focus_ring(2.0, 0.0, k.c.border_focus)
-        .cursor(Cursor::Pointer)
-        .hover(p.hover)
-        .press_scale(0.92)
         .on_press_tx(move |s: &mut State, tx: &mut Tx| s.planner_compose(status, tx))
-        .child(icon(&PLUS_ICON, 13.0).color(p.text_3).a11y_hidden())
+        .build(k)
+        .key(format!("planner-group-add-{}", status.as_str()))
 }
 
 fn composer_card(s: &State, status: TaskStatus, p: &Palette, k: &Kit) -> El {
@@ -613,13 +787,7 @@ fn composer_card(s: &State, status: TaskStatus, p: &Palette, k: &Kit) -> El {
 
 fn tasks_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let pl = &s.planner;
-    let title = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(col().gap(4.0).min_w(0.0).child(heading("Tasks", p)).child(freshness(s, p)))
-        .child(rune::spacer())
-        .child(new_task_button(k));
+    let title = row().w_full().gap(12.0).center_y().child(heading("Tasks", p)).child(rune::spacer()).child(new_task_button(k));
     let page = col()
         .key("planner-tasks")
         .on_layout_tx(|s: &mut State, r, tx| {
@@ -692,7 +860,7 @@ fn tasks_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
                 );
             }
         } else {
-            head = head.child(group_add_button(status, label, p, k));
+            head = head.child(group_add_button(status, label, k));
         }
         let mut cards = col().key(format!("planner-tasks-{}", status.as_str())).w_full().gap(8.0).role("list").label(label);
         if composing {
@@ -782,41 +950,31 @@ fn status_control(task: &Task, p: &Palette, k: &Kit) -> El {
         .focus_ring(2.0, 0.0, k.c.border_focus)
         .radius(8.0)
         .cursor(Cursor::Pointer)
+        .hover(p.hover)
         .press_scale(0.92)
         .on_press(move |s: &mut State| s.planner_task(id, next))
         .child(mark)
 }
 
-fn open_link_button(id: i64, url: &str, source: Option<&str>, p: &Palette, k: &Kit) -> El {
+fn open_link_button(id: i64, url: &str, source: Option<&str>, k: &Kit) -> El {
     let label = match source {
         Some(src) => format!("Open in {}", source_label(src)),
-        None => "Open link".to_string(),
+        None => "Open Link".to_string(),
     };
     let target = url.to_string();
-    el().key(format!("planner-task-open-{id}"))
-        .size(LINK_W, LINK_W)
-        .center()
-        .radius(6.0)
-        .role("link")
+    IconButton::new(&OPEN_LINK_ICON)
+        .variant(IconButtonVariant::GhostMuted)
         .label(label)
-        .focusable(true)
-        .focus_ring(2.0, 0.0, k.c.border_focus)
-        .cursor(Cursor::Pointer)
-        .hover(p.hover)
-        .press_scale(0.92)
         .on_press_tx(move |_: &mut State, tx| {
             let _ = tx.open_url(&target);
         })
-        .child(icon(&OPEN_LINK_ICON, 13.0).color(p.text_3).a11y_hidden())
-}
-
-fn task_has_menu(_task: &Task) -> bool {
-    true
+        .build(k)
+        .key(format!("planner-task-open-{id}"))
+        .role("link")
 }
 
 fn task_menu_items(mut m: Menu, task: &Task) -> Menu {
     let id = task.id;
-    let manual = task.source.is_none();
     let moves = [(TaskStatus::Todo, "Move to To Do"), (TaskStatus::Doing, "Move to In Progress"), (TaskStatus::Done, "Move to Done")];
     for (status, label) in moves {
         if status != task.status {
@@ -836,37 +994,29 @@ fn task_menu_items(mut m: Menu, task: &Task) -> Menu {
             let _ = tx.open_url(&url);
         }));
     }
-    let remove = if manual { "Delete Task" } else { "Remove from Feeder" };
+    let remove = if task.source.is_none() { "Delete Task" } else { "Remove from Feeder" };
     m = m.separator().item(MenuItem::new(remove).danger(true).on_select(move |s: &mut State| {
-        s.planner.task_menu = None;
-        s.planner_delete_task(id);
+        s.planner.request_remove(RemoveTarget::Task(id));
     }));
     m.on_close(|s: &mut State| s.planner.task_menu = None)
 }
 
-fn task_more_button(task: &Task, p: &Palette, k: &Kit) -> El {
+fn task_more_button(task: &Task, expanded: bool, k: &Kit) -> El {
     let id = task.id;
-    el().key(format!("planner-task-more-{id}"))
-        .size(LINK_W, LINK_W)
-        .center()
-        .radius(6.0)
-        .role("button")
+    IconButton::new(&MORE_ICON)
+        .variant(IconButtonVariant::GhostMuted)
+        .expanded(expanded)
         .label(format!("Actions for {}", task.title))
-        .focusable(true)
-        .focus_ring(2.0, 0.0, k.c.border_focus)
-        .cursor(Cursor::Pointer)
-        .hover(p.hover)
-        .press_scale(0.92)
         .on_press(move |s: &mut State| {
             s.planner.task_menu = if matches!(s.planner.task_menu, Some((m, None)) if m == id) { None } else { Some((id, None)) };
         })
-        .child(row().gap(2.0).center_y().children((0..3).map(|_| crate::feed::action_dot(p))).a11y_hidden())
+        .build(k)
+        .key(format!("planner-task-more-{id}"))
 }
 
 fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
     let id = task.id;
     let done = task.status == TaskStatus::Done;
-    let has_menu = task_has_menu(task);
     let open = s.planner.task_menu.filter(|(m, _)| *m == id).map(|(_, at)| at);
     let mut top = row()
         .w_full()
@@ -874,19 +1024,17 @@ fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         .items_start()
         .child(el().pt(1.0).child(status_control(task, p, k)))
         .child(text(task.title.clone()).font(style::CONTROL).color(if done { p.text_3 } else { p.text }).wrap().grow(1.0).min_w(0.0));
-    if has_menu {
-        let more = task_more_button(task, p, k);
-        let more = if open == Some(None) {
-            task_menu_items(
-                Menu::new(format!("planner-task-menu-{id}")).trigger(more).open(true).placement(Placement::BottomEnd).min_width(180.0),
-                task,
-            )
-            .build(k, layer)
-        } else {
-            more
-        };
-        top = top.child(el().mt(-3.0).child(more));
-    }
+    let more = task_more_button(task, open.is_some(), k);
+    let more = if open == Some(None) {
+        task_menu_items(
+            Menu::new(format!("planner-task-menu-{id}")).trigger(more).open(true).placement(Placement::BottomEnd).min_width(180.0),
+            task,
+        )
+        .build(k, layer)
+    } else {
+        more
+    };
+    top = top.child(el().mt(-3.0).child(more));
 
     let mut meta = row().w_full().gap(8.0).center_y().flex_wrap().min_w(0.0).pl(MARK_W + 10.0);
     let mut trail = row().gap(8.0).center_y();
@@ -913,7 +1061,7 @@ fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
         any_meta = true;
     }
     if let Some(url) = task.url.as_deref() {
-        trail = trail.child(open_link_button(id, url, task.source.as_deref(), p, k));
+        trail = trail.child(open_link_button(id, url, task.source.as_deref(), k));
         any_meta = true;
     }
 
@@ -938,9 +1086,6 @@ fn task_card(s: &State, task: &Task, p: &Palette, k: &Kit, layer: &mut Vec<El>) 
     }
     if let Some(drag) = dragging {
         card = card.offset(drag.offset[0], drag.offset[1]).raise().opacity(0.92).border(1.0, p.text_3);
-    }
-    if !has_menu {
-        return card;
     }
     let card = card.on_secondary_press(move |s: &mut State, ptr, _| s.planner.task_menu = Some((id, Some(ptr))));
     let point = open.flatten();
@@ -1155,16 +1300,10 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
                 .label(format!("Next {step_label}"))
                 .key("planner-cal-next"),
         );
-    let top = row()
-        .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(col().gap(4.0).min_w(0.0).child(heading(&title, p)).child(freshness(s, p)))
-        .child(rune::spacer())
-        .child(nav);
+    let top = row().w_full().gap(12.0).center_y().child(col().min_w(0.0).child(heading(&title, p))).child(rune::spacer()).child(nav);
 
     let projects: Vec<(i64, String)> = s.projects.iter().map(|sum| (sum.project.id, sum.project.name.clone())).collect();
-    let cats = Categories::new(&pl.data.events, &projects);
+    let cats = pl.categories(&projects);
     let events: Vec<&CalendarEvent> = pl.data.events.iter().filter(|e| pl.source_matches(e.source.as_deref())).collect();
     let in_view: Vec<&&CalendarEvent> = events.iter().filter(|e| days.iter().any(|d| event_on_day(e, *d))).collect();
     let timed: Vec<&&CalendarEvent> = in_view.iter().copied().filter(|e| !e.all_day).collect();
@@ -1211,6 +1350,7 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
         for e in events.iter().filter(|e| e.all_day && event_on_day(e, *day)) {
             any_all_day = true;
             let card = el().key(format!("planner-allday-{}-{day}", e.id)).w_full().child(event_card(e, cats.tint(e, p), None, false));
+            let card = focus_event(card, e, format!("{}, all day", e.title), k);
             cell = cell.child(event_menu(s, e.id, *day, card, k, layer).w_full());
         }
         all_day = all_day.child(cell.min_h(28.0));
@@ -1249,7 +1389,7 @@ fn calendar_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
             let top = ((start_min - i64::from(first_hour) * 60).max(0) as f32 / 60.0) * hour_h;
             let bottom = ((end_min - i64::from(first_hour) * 60).max(0) as f32 / 60.0 * hour_h).min(grid_h);
             let height = (bottom - top).max(20.0);
-            let block = event_block(e, *day, cats.tint(e, p), (*lane, *lane_count), roomy, height);
+            let block = event_block(e, *day, cats.tint(e, p), (*lane, *lane_count), roomy, height, k);
             let block = event_menu(s, e.id, *day, block, k, layer);
             column = column.child(lane_row(block, top, height, *lane, *lane_count));
         }
@@ -1395,7 +1535,7 @@ fn event_card(e: &CalendarEvent, tint: Tint, time: Option<String>, inline: bool)
         .child(col().grow(1.0).min_w(0.0).pl(6.0).pr(5.0).py(if inline { 2.0 } else { 4.0 }).child(body))
 }
 
-fn event_block(e: &CalendarEvent, day: i64, tint: Tint, (_, lanes): (usize, usize), roomy: bool, height: f32) -> El {
+fn event_block(e: &CalendarEvent, day: i64, tint: Tint, (_, lanes): (usize, usize), roomy: bool, height: f32, k: &Kit) -> El {
     let start = local_time(e.starts_at).minute_of_day;
     let end = local_time(e.ends_at).minute_of_day;
     let short = height < SHORT_EVENT_H;
@@ -1404,20 +1544,20 @@ fn event_block(e: &CalendarEvent, day: i64, tint: Tint, (_, lanes): (usize, usiz
     if let Some(loc) = e.location.as_deref() {
         label = format!("{label}, {loc}");
     }
-    let mut block = el()
-        .key(format!("planner-event-{}-{day}", e.id))
-        .role(if e.url.is_some() || e.meeting_url.is_some() { "link" } else { "group" })
-        .label(label)
-        .w_full()
-        .h_full()
-        .px(2.0)
-        .child(event_card(e, tint, time, short).h_full());
-    if let Some(url) = e.url.clone().or_else(|| e.meeting_url.clone()) {
-        block = block.cursor(Cursor::Pointer).on_press_tx(move |_: &mut State, tx| {
+    let block =
+        el().key(format!("planner-event-{}-{day}", e.id)).w_full().h_full().px(2.0).child(event_card(e, tint, time, short).h_full());
+    focus_event(block, e, label, k)
+}
+
+fn focus_event(block: El, e: &CalendarEvent, label: String, k: &Kit) -> El {
+    let opens = e.url.is_some() || e.meeting_url.is_some();
+    let block = block.role(if opens { "link" } else { "group" }).label(label).focusable(true).focus_ring(2.0, 0.0, k.c.border_focus);
+    match e.url.clone().or_else(|| e.meeting_url.clone()) {
+        Some(url) => block.cursor(Cursor::Pointer).on_press_tx(move |_: &mut State, tx| {
             let _ = tx.open_url(&url);
-        });
+        }),
+        None => block,
     }
-    block
 }
 
 fn event_menu(s: &State, id: i64, day: i64, target: El, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -1425,11 +1565,7 @@ fn event_menu(s: &State, id: i64, day: i64, target: El, k: &Kit, layer: &mut Vec
     let point = s.planner.event_menu.and_then(|(mid, mday, ptr)| ((mid, mday) == (id, day)).then_some(ptr));
     context_menu(format!("planner-event-ctx-{id}-{day}"), target, point)
         .item(MenuItem::new("Remove from Feeder").on_select(move |s: &mut State| {
-            s.planner.event_menu = None;
-            s.planner.data.events.retain(|e| e.id != id);
-            if let Some(w) = &s.watcher {
-                w.workspace(WorkspaceOp::RemoveEvent(id));
-            }
+            s.planner.request_remove(RemoveTarget::Event(id));
         }))
         .on_close(|s: &mut State| s.planner.event_menu = None)
         .build(k, layer)
@@ -1467,6 +1603,86 @@ mod tests {
             meeting_url: None,
             color: None,
         }
+    }
+
+    fn task(id: i64, title: &str, source: Option<&str>) -> Task {
+        Task {
+            id,
+            title: title.into(),
+            notes: None,
+            status: TaskStatus::Todo,
+            priority: None,
+            due_at: None,
+            project_id: None,
+            url: None,
+            source: source.map(String::from),
+            external_id: None,
+            created_at: 0,
+            updated_at: 0,
+            completed_at: None,
+            removed_at: None,
+        }
+    }
+
+    #[test]
+    fn removing_a_relayed_item_asks_first_and_keeps_it() {
+        let mut planner = Planner { task_menu: Some((4, None)), ..Planner::default() };
+        planner.set_data(WorkspaceData {
+            tasks: vec![Task {
+                id: 4,
+                title: "Ship the fix".into(),
+                notes: None,
+                status: TaskStatus::Todo,
+                priority: None,
+                due_at: None,
+                project_id: None,
+                url: None,
+                source: Some("linear".into()),
+                external_id: Some("lin-4".into()),
+                created_at: 10,
+                updated_at: 20,
+                completed_at: None,
+                removed_at: None,
+            }],
+            events: vec![event(7, 0, 60)],
+        });
+
+        planner.request_remove(RemoveTarget::Task(4));
+        assert_eq!(planner.confirm_remove, Some(RemoveTarget::Task(4)));
+        assert!(planner.task_menu.is_none(), "the menu closes behind the confirmation");
+        assert_eq!(planner.data.tasks.len(), 1, "nothing is removed until the confirmation");
+
+        planner.request_remove(RemoveTarget::Event(7));
+        assert_eq!(planner.confirm_remove, Some(RemoveTarget::Event(7)));
+        assert_eq!(planner.data.events.len(), 1, "events wait for the confirmation too");
+    }
+
+    #[test]
+    fn derivations_compute_once_until_the_data_changes() {
+        let mut planner = Planner::default();
+        planner.set_data(WorkspaceData { tasks: vec![task(1, "Ship the fix", Some("linear"))], events: vec![event(2, 0, 60)] });
+
+        let sources = planner.sources();
+        assert!(Rc::ptr_eq(&sources, &planner.sources()), "a second call in the same frame reuses the cache");
+
+        planner.set_data(WorkspaceData { tasks: vec![task(1, "Ship the fix", Some("linear"))], events: vec![event(2, 0, 60)] });
+        assert!(Rc::ptr_eq(&sources, &planner.sources()), "relaying the same data again reuses the cache");
+
+        planner.set_task_status(1, TaskStatus::Done);
+        let done = planner.sources();
+        assert!(!Rc::ptr_eq(&sources, &done), "a status change recomputes the counts");
+        assert_eq!(done.get("linear"), Some(&0));
+
+        planner.set_data(WorkspaceData { tasks: vec![task(1, "Ship the fix", Some("asana"))], events: Vec::new() });
+        let relayed = planner.sources();
+        assert!(!Rc::ptr_eq(&done, &relayed), "new data recomputes the counts");
+        assert_eq!(relayed.get("asana"), Some(&1));
+
+        let projects = vec![(4, "Blue Harbor".to_string())];
+        let categories = planner.categories(&projects);
+        assert!(Rc::ptr_eq(&categories, &planner.categories(&projects)), "categories reuse the cache");
+        let widened = planner.categories(&[(4, "Blue Harbor".to_string()), (5, "Northwind".to_string())]);
+        assert!(!Rc::ptr_eq(&categories, &widened), "another project list recomputes the categories");
     }
 
     #[test]
