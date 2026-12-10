@@ -15,10 +15,13 @@ use rune_kit::{
     Toolbar, scroll_bar,
 };
 
-use crate::State;
-use crate::curator_chat::{Chat, Item, LastLaunch, Phase, SEND_ICON, ToolResult, apply, current_run, drop_session_bg, is_busy, show_saved};
+use crate::curator_chat::{
+    Chat, CuratorBusy, Item, LastLaunch, Phase, SEND_ICON, SavedChat, ToolResult, apply, busy, current_run, drop_session_bg, is_busy,
+    show_saved,
+};
 use crate::style::{self, Palette};
 use crate::watch::NotebookOp;
+use crate::{State, ToastItem, ToastKind};
 
 const TOOL_OUTPUT_LINES: usize = 24;
 const FOLD_AFTER: usize = 2;
@@ -36,7 +39,7 @@ impl State {
         let Some((mode, typed)) = self.notebook.chat.draft() else { return };
         let typed = typed.to_string();
         let chat = &self.notebook.chat;
-        if chat.phase == Phase::Working {
+        if matches!(busy(self), CuratorBusy::Visible) {
             return;
         }
         let Some(backend) = crate::curator_settings::selected(self) else { return };
@@ -59,7 +62,7 @@ impl State {
     }
 
     fn gardener_retry(&mut self) {
-        if self.notebook.chat.phase == Phase::Working || is_busy(self) {
+        if is_busy(self) {
             return;
         }
         let launch = self.notebook.chat.last_launch.clone().or_else(|| {
@@ -111,7 +114,7 @@ impl State {
             return;
         }
         let mut background = self.notebook.chat.background.take();
-        if self.notebook.chat.phase == Phase::Working {
+        if matches!(busy(self), CuratorBusy::Visible) {
             if background.is_some() {
                 self.notebook.chat.background = background;
                 return;
@@ -124,6 +127,7 @@ impl State {
         if let Some(w) = &self.watcher {
             w.curator_chat(Some(summary.run_id));
         }
+        let wake = self.wake.clone();
         let chat = &mut self.notebook.chat;
         *chat = Chat::default();
         chat.background = background;
@@ -132,19 +136,10 @@ impl State {
         chat.mode = summary.mode;
         chat.scope = summary.scope;
         chat.phase = Phase::Ended;
-        let (run_id, saved, wake) = (summary.run_id, Arc::clone(&chat.saved), self.wake.clone());
-        std::thread::spawn(move || {
-            let stored = feeder_core::Store::open_default()
-                .and_then(|s| {
-                    feeder_gardener::migrate(&s)?;
-                    s.curator_chat_events(run_id)
-                })
-                .map_err(|e| e.to_string());
-            *saved.lock().unwrap_or_else(|e| e.into_inner()) = Some((run_id, stored));
-            if let Some(wake) = wake {
-                wake();
-            }
-        });
+        if let Some(wake) = wake {
+            chat.saved.set_waker(wake);
+        }
+        chat.saved.request(summary.run_id, load_saved_chat);
     }
 
     fn gardener_delete_chat(&mut self, run_id: i64) {
@@ -167,8 +162,7 @@ impl State {
     }
 
     pub fn start_standup_review(&mut self, prompt: String, tx: &mut Tx) -> bool {
-        if self.notebook.chat.phase == Phase::Working
-            || is_busy(self)
+        if is_busy(self)
             || self.wake.is_none()
             || crate::curator_settings::selected(self).is_none()
             || self.notebook.gardener.running.is_some()
@@ -187,7 +181,7 @@ impl State {
         self.nav.open = None;
         self.dismiss_menus();
         self.nav.tab = crate::Tab::Curator;
-        if self.notebook.chat.phase == Phase::Working || self.notebook.chat.background_working().is_some() {
+        if matches!(busy(self), CuratorBusy::Visible | CuratorBusy::Background) {
             return;
         }
         if self.notebook.chat.phase != Phase::Idle {
@@ -199,7 +193,7 @@ impl State {
 
     pub fn start_project_curator(&mut self, project_id: i64, tx: &mut Tx) {
         self.select_tab(crate::Tab::Curator, tx);
-        if self.notebook.chat.phase == Phase::Working {
+        if matches!(busy(self), CuratorBusy::Visible) {
             return;
         }
         if matches!(self.notebook.chat.phase, Phase::Ready | Phase::Ended)
@@ -215,6 +209,18 @@ impl State {
         self.gardener_launch(scope, mode, message, job, None);
     }
 
+    fn note_curator_busy(&mut self) {
+        self.push_toast(
+            "curator-busy",
+            ToastItem {
+                title: "Curator is still working on another chat".into(),
+                description: Some("Open it from the sidebar, or wait for it to finish.".into()),
+                kind: ToastKind::Info,
+            },
+            Some(6.0),
+        );
+    }
+
     fn gardener_launch(&mut self, scope: Scope, mode: SessionMode, message: String, job: Option<&'static str>, from: Option<i64>) {
         let Some(backend) = crate::curator_settings::selected(self) else { return };
         let Some(wake) = self.wake.clone() else { return };
@@ -224,6 +230,7 @@ impl State {
         let previous_session =
             from.filter(|id| chat.viewing.is_none() && current_run(chat) == Some(*id)).map(|_| Arc::clone(&chat.session));
         if self.notebook.gardener.running.as_ref().is_some_and(|run| previous_session.is_none() || Some(run.id) != from) {
+            self.note_curator_busy();
             return;
         }
         self.curator_sign_in.begin_run();
@@ -333,6 +340,16 @@ impl State {
 }
 
 const REVIEW_JOB: &str = "Review flagged lessons";
+
+fn load_saved_chat(run_id: i64) -> SavedChat {
+    let stored = feeder_core::Store::open_default()
+        .and_then(|s| {
+            feeder_gardener::migrate(&s)?;
+            s.curator_chat_events(run_id)
+        })
+        .map_err(|e| e.to_string());
+    (run_id, stored)
+}
 
 pub fn scoped_flags(s: &State) -> Vec<&Flag> {
     let scope = s.notebook.chat.scope;
@@ -679,12 +696,7 @@ pub fn composer(s: &State, p: &Palette, k: &Kit, max_w: f32, layer: &mut Vec<El>
         IconButton::new(&SEND_ICON)
             .variant(IconButtonVariant::Submit)
             .label(if matches!(chat.phase, Phase::Idle | Phase::Ended) { "Ask" } else { "Send" })
-            .disabled(
-                backend.is_none()
-                    || background_working
-                    || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
-                    || draft.is_none(),
-            )
+            .disabled(backend.is_none() || matches!(busy(s), CuratorBusy::Background | CuratorBusy::OtherRun(_)) || draft.is_none())
             .on_press(|s: &mut State| s.gardener_submit())
             .build(k)
             .key("gardener-send")
@@ -962,6 +974,39 @@ fn shows_edit_diff(action: ChangeAction, before: Option<&str>) -> bool {
     action != ChangeAction::Revised || before.is_some()
 }
 
+fn edit_actions(s: &State, gap: f32, open: Option<(i64, String)>, change: Option<i64>, k: &Kit) -> El {
+    let mut actions = row().gap(gap).pt(2.0);
+    if let Some((id, key)) = open {
+        actions = actions.child(
+            Button::new("Open")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut State| s.open_notebook_page_from_anywhere(id))
+                .build(k)
+                .key(key),
+        );
+    }
+    if let Some(cid) = change {
+        let reverted = s.notebook.gardener.changes.iter().find(|c| c.id == cid).is_some_and(Change::is_reverted);
+        let reverting = s.notebook.chat.in_flight_changes.contains(&cid);
+        actions = actions.child(if reverted {
+            Badge::new("Reverted").variant(BadgeVariant::Subtle).build(k)
+        } else {
+            Button::new(if reverting { "Reverting…" } else { "Revert" })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(reverting)
+                .on_press(move |s: &mut State| {
+                    s.notebook.chat.in_flight_changes.insert(cid);
+                    s.gardener_send_op(NotebookOp::Revert(cid));
+                })
+                .build(k)
+                .key(format!("gardener-revert-{cid}"))
+        });
+    }
+    actions
+}
+
 fn edit_card(s: &State, i: usize, call: &ToolCall, result: &ToolResult, p: &Palette, k: &Kit) -> El {
     if let Some(pid) = proposal_id(&result.output) {
         return proposal_card(s, i, pid, call, result, p, k);
@@ -1003,36 +1048,8 @@ fn edit_card(s: &State, i: usize, call: &ToolCall, result: &ToolResult, p: &Pale
         }
         _ => {}
     }
-    let mut actions = row().gap(4.0).pt(2.0);
-    if let Some(id) = page.filter(|_| found.is_some()) {
-        actions = actions.child(
-            Button::new("Open")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut State| s.open_notebook_page_from_anywhere(id))
-                .build(k)
-                .key(format!("gardener-open-{i}")),
-        );
-    }
-    if let Some(cid) = change.map(|c| c.id) {
-        let reverted = s.notebook.gardener.changes.iter().find(|c| c.id == cid).is_some_and(Change::is_reverted);
-        let reverting = s.notebook.chat.in_flight_changes.contains(&cid);
-        actions = actions.child(if reverted {
-            Badge::new("Reverted").variant(BadgeVariant::Subtle).build(k)
-        } else {
-            Button::new(if reverting { "Reverting…" } else { "Revert" })
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .disabled(reverting)
-                .on_press(move |s: &mut State| {
-                    s.notebook.chat.in_flight_changes.insert(cid);
-                    s.gardener_send_op(NotebookOp::Revert(cid));
-                })
-                .build(k)
-                .key(format!("gardener-revert-{cid}"))
-        });
-    }
-    card.child(actions)
+    let open = page.filter(|_| found.is_some()).map(|id| (id, format!("gardener-open-{i}")));
+    card.child(edit_actions(s, 4.0, open, change.map(|c| c.id), k))
 }
 
 fn proposal_card(s: &State, i: usize, pid: i64, call: &ToolCall, result: &ToolResult, p: &Palette, k: &Kit) -> El {
@@ -1138,34 +1155,8 @@ fn proposal_card(s: &State, i: usize, pid: i64, call: &ToolCall, result: &ToolRe
             actions = actions.child(Badge::new("Dismissed").variant(BadgeVariant::Subtle).build(k));
         }
         ProposalStatus::Applied => {
-            if let Some(id) = page_id.filter(|_| existing.is_some()) {
-                actions = actions.child(
-                    Button::new("Open")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| s.open_notebook_page_from_anywhere(id))
-                        .build(k)
-                        .key(format!("gardener-open-proposal-{pid}")),
-                );
-            }
-            if let Some(cid) = proposal.and_then(|pr| pr.change_id) {
-                let reverted = s.notebook.gardener.changes.iter().find(|c| c.id == cid).is_some_and(Change::is_reverted);
-                let reverting = s.notebook.chat.in_flight_changes.contains(&cid);
-                actions = actions.child(if reverted {
-                    Badge::new("Reverted").variant(BadgeVariant::Subtle).build(k)
-                } else {
-                    Button::new(if reverting { "Reverting…" } else { "Revert" })
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(reverting)
-                        .on_press(move |s: &mut State| {
-                            s.notebook.chat.in_flight_changes.insert(cid);
-                            s.gardener_send_op(NotebookOp::Revert(cid));
-                        })
-                        .build(k)
-                        .key(format!("gardener-revert-{cid}"))
-                });
-            }
+            let open = page_id.filter(|_| existing.is_some()).map(|id| (id, format!("gardener-open-proposal-{pid}")));
+            actions = edit_actions(s, 6.0, open, proposal.and_then(|pr| pr.change_id), k);
         }
     }
     card.child(actions)
@@ -1443,7 +1434,7 @@ pub fn new_chat_row(k: &Kit) -> El {
     SidebarRow::new("New Chat")
         .icon(&crate::notebook::PLUS_ICON)
         .on_select(|s: &mut State, tx: &mut Tx| {
-            if s.notebook.chat.phase == Phase::Working {
+            if matches!(busy(s), CuratorBusy::Visible) {
                 s.notebook.chat.stash_running();
             } else if s.notebook.chat.background.is_some() {
                 let background = s.notebook.chat.background.take();
@@ -1480,11 +1471,34 @@ pub fn replay(chat: &mut Chat, backend: Backend, events: Vec<Event>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use feeder_gardener::RunConfig;
+    use feeder_gardener::{Run, RunConfig};
     use rune::Waker;
 
     fn call(id: &str, name: &str) -> ToolCall {
         ToolCall { id: id.into(), name: name.into(), input: Default::default() }
+    }
+
+    fn running_run(id: i64) -> Run {
+        Run {
+            id,
+            backend: "codex".into(),
+            status: RunStatus::Running,
+            started_at: 0,
+            finished_at: None,
+            summary: None,
+            edits: 0,
+            error: None,
+            scope: Scope::Notebook,
+            mode: SessionMode::Ask,
+        }
+    }
+
+    fn wait_for_saved(chat: &Chat) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while chat.saved.is_pending() {
+            assert!(std::time::Instant::now() < deadline, "the saved chat load must finish");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -1559,11 +1573,32 @@ mod tests {
     #[test]
     fn a_saved_chat_that_fails_to_load_shows_the_error() {
         let mut chat = Chat { viewing: Some(7), loading_saved: true, ..Chat::default() };
-        *chat.saved.lock().unwrap() = Some((7, Err("database is locked".into())));
+        chat.saved.request((), |()| (7, Err("database is locked".into())));
+        wait_for_saved(&chat);
         assert!(chat.drain());
         assert_eq!(chat.phase, Phase::Ended);
         assert!(!chat.loading_saved);
         assert!(matches!(chat.items.as_slice(), [Item::Failed(message)] if message.contains("database is locked")));
+    }
+
+    #[test]
+    fn a_blocked_send_explains_itself_and_keeps_the_draft() {
+        let mut s = State::new();
+        s.wake = Some(Arc::new(|| {}));
+        s.notebook.gardener.backends = vec![Backend::Codex];
+        s.notebook.curator_backend = Some(Backend::Codex);
+        s.curator.prefs.set_enabled(Backend::Codex, true);
+        s.notebook.gardener.running = Some(running_run(9));
+        s.notebook.chat.phase = Phase::Ended;
+        s.notebook.chat.input = TextEdit::new("Why did the release fail?");
+        s.gardener_submit();
+        assert_eq!(s.notebook.chat.input.text, "Why did the release fail?", "the draft stays for another try");
+        assert_eq!(s.notebook.chat.phase, Phase::Ended);
+        assert!(s.notebook.chat.items.is_empty(), "a blocked message never joins the transcript");
+        let toast = s.toasts.front().expect("a blocked send says why");
+        assert_eq!(toast.options.kind, ToastKind::Info);
+        assert!(toast.options.title.contains("another chat"));
+        assert!(toast.options.description.as_deref().unwrap_or_default().contains("sidebar"));
     }
 
     #[test]

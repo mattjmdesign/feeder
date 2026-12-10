@@ -3,11 +3,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use feeder_gardener::{Backend, Event, RunConfig, Scope, Session, SessionMode, StoredEvent, ToolCall};
-use rune::{Icon, TextEdit, Waker};
+use rune::{Icon, Latest, TextEdit, Waker};
 
 use crate::State;
 
-type SavedChat = (i64, Result<Vec<StoredEvent>, String>);
+pub(crate) type SavedChat = (i64, Result<Vec<StoredEvent>, String>);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Phase {
@@ -55,7 +55,7 @@ pub struct Chat {
     pub loading_saved: bool,
     pub delete_confirm: bool,
     pub(crate) last_launch: Option<LastLaunch>,
-    pub(crate) saved: Arc<Mutex<Option<SavedChat>>>,
+    pub(crate) saved: Latest<SavedChat>,
     pub expanded: Vec<usize>,
     pub expanded_diffs: HashSet<String>,
     pub in_flight_proposals: HashSet<i64>,
@@ -81,7 +81,7 @@ impl Default for Chat {
             loading_saved: false,
             delete_confirm: false,
             last_launch: None,
-            saved: Arc::new(Mutex::new(None)),
+            saved: Latest::default(),
             expanded: Vec::new(),
             expanded_diffs: HashSet::new(),
             in_flight_proposals: HashSet::new(),
@@ -115,7 +115,7 @@ impl Chat {
     }
 
     fn drain_here(&mut self) -> bool {
-        let saved = self.saved.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let saved = self.saved.take();
         let reopened = saved.is_some();
         if let Some((run_id, stored)) = saved
             && self.viewing == Some(run_id)
@@ -257,10 +257,29 @@ pub(crate) static SEND_ICON: Icon = Icon {
 };
 
 pub(crate) fn is_busy(s: &State) -> bool {
+    !matches!(busy(s), CuratorBusy::Free)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CuratorBusy {
+    Free,
+    Visible,
+    Background,
+    OtherRun(i64),
+}
+
+pub(crate) fn busy(s: &State) -> CuratorBusy {
     let chat = &s.notebook.chat;
-    chat.phase == Phase::Working
-        || chat.background_working().is_some()
-        || s.notebook.gardener.running.as_ref().is_some_and(|run| Some(run.id) != current_run(chat))
+    if chat.phase == Phase::Working {
+        return CuratorBusy::Visible;
+    }
+    if chat.background_working().is_some() {
+        return CuratorBusy::Background;
+    }
+    match &s.notebook.gardener.running {
+        Some(run) if Some(run.id) != current_run(chat) => CuratorBusy::OtherRun(run.id),
+        _ => CuratorBusy::Free,
+    }
 }
 
 pub(crate) fn current_run(chat: &Chat) -> Option<i64> {
@@ -276,6 +295,54 @@ mod tests {
         chat.items.push(Item::You("hello".into()));
         *chat.last_run.lock().unwrap() = Some(run_id);
         chat
+    }
+
+    fn other_run(id: i64) -> feeder_gardener::Run {
+        feeder_gardener::Run {
+            id,
+            backend: "codex".into(),
+            status: feeder_gardener::RunStatus::Running,
+            started_at: 0,
+            finished_at: None,
+            summary: None,
+            edits: 0,
+            error: None,
+            scope: Scope::Notebook,
+            mode: SessionMode::Ask,
+        }
+    }
+
+    #[test]
+    fn busy_names_which_chat_curator_is_working_on() {
+        let mut s = State::new();
+        assert_eq!(busy(&s), CuratorBusy::Free);
+        assert!(!is_busy(&s));
+
+        s.notebook.chat.phase = Phase::Working;
+        assert_eq!(busy(&s), CuratorBusy::Visible);
+        assert!(is_busy(&s));
+
+        s.notebook.chat.phase = Phase::Ready;
+        s.notebook.chat.background = Some(Box::new(working_chat(7)));
+        assert_eq!(busy(&s), CuratorBusy::Background);
+
+        s.notebook.chat.background = None;
+        s.notebook.gardener.running = Some(other_run(9));
+        assert_eq!(busy(&s), CuratorBusy::OtherRun(9));
+
+        *s.notebook.chat.last_run.lock().unwrap() = Some(9);
+        assert_eq!(busy(&s), CuratorBusy::Free, "the running chat is the one in view");
+    }
+
+    #[test]
+    fn a_finished_background_chat_leaves_only_another_runs_busy_state() {
+        let mut s = State::new();
+        let mut finished = working_chat(7);
+        finished.phase = Phase::Ended;
+        s.notebook.chat.background = Some(Box::new(finished));
+        assert_eq!(busy(&s), CuratorBusy::Free);
+        s.notebook.gardener.running = Some(other_run(9));
+        assert_eq!(busy(&s), CuratorBusy::OtherRun(9));
     }
 
     #[test]
