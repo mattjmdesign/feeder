@@ -1,13 +1,14 @@
 use std::collections::HashMap;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use feeder_gardener::{Backend, CuratorPrefs, ModelInfo, NICKNAME_CHARS, effort_label, models};
-use rune::{El, Key, KeyEvent, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text};
+use rune::{El, Key, KeyEvent, Latest, ScrollSpec, TextEdit, Tx, Waker, col, el, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Kit, Placement, SegmentedControl, Select, SelectAppearance, Switch, TextInput, popover, scroll_bar,
 };
 
+use crate::prefs_writer::PrefsWriter;
 use crate::style::{self, Palette};
 use crate::{State, agents};
 
@@ -27,10 +28,11 @@ pub enum Models {
 pub struct Curator {
     pub prefs: CuratorPrefs,
     models: HashMap<Backend, Models>,
-    tx: Sender<(Backend, Result<Vec<ModelInfo>, String>)>,
-    rx: Receiver<(Backend, Result<Vec<ModelInfo>, String>)>,
+    requests: HashMap<Backend, Latest<Result<Vec<ModelInfo>, String>>>,
     nicknames: HashMap<Backend, TextEdit>,
-    nickname_due: Option<(Backend, Instant)>,
+    nickname_due: HashMap<Backend, Instant>,
+    data_dir: PathBuf,
+    writer: Option<PrefsWriter<CuratorPrefs>>,
     pub open_select: Option<String>,
     pub picker_open: bool,
     pub picker_compact: bool,
@@ -40,14 +42,14 @@ pub struct Curator {
 
 impl Default for Curator {
     fn default() -> Self {
-        let (tx, rx) = mpsc::channel();
         Curator {
             prefs: CuratorPrefs::default(),
             models: HashMap::new(),
-            tx,
-            rx,
+            requests: HashMap::new(),
             nicknames: HashMap::new(),
-            nickname_due: None,
+            nickname_due: HashMap::new(),
+            data_dir: feeder_core::data_dir(),
+            writer: None,
             open_select: None,
             picker_open: false,
             picker_compact: false,
@@ -59,14 +61,24 @@ impl Default for Curator {
 
 impl Curator {
     pub fn load() -> Curator {
-        let prefs = CuratorPrefs::load(&feeder_core::data_dir());
-        let nicknames = Backend::ALL.into_iter().map(|b| (b, TextEdit::new(prefs.get(b).nickname))).collect();
-        Curator { prefs, nicknames, ..Curator::default() }
+        Curator::load_at(feeder_core::data_dir())
     }
 
-    fn save(&self) {
-        if let Err(e) = self.prefs.save(&feeder_core::data_dir()) {
-            eprintln!("feeder: couldn't save Curator settings: {e}");
+    fn load_at(dir: PathBuf) -> Curator {
+        let prefs = CuratorPrefs::load(&dir);
+        let nicknames = Backend::ALL.into_iter().map(|b| (b, TextEdit::new(prefs.get(b).nickname))).collect();
+        Curator { prefs, nicknames, data_dir: dir, ..Curator::default() }
+    }
+
+    fn save(&mut self) {
+        if self.writer.is_none() {
+            let dir = self.data_dir.clone();
+            self.writer = Some(PrefsWriter::spawn("feeder-curator-prefs", move |prefs: CuratorPrefs| {
+                prefs.save(&dir).map_err(|e| format!("feeder: couldn't save Curator settings: {e}"))
+            }));
+        }
+        if let Some(writer) = &self.writer {
+            writer.send(self.prefs.clone());
         }
     }
 
@@ -76,22 +88,19 @@ impl Curator {
     }
 
     pub fn want_models(&mut self, backend: Backend, wake: Option<&Waker>) {
-        if matches!(self.models.get(&backend), Some(Models::Loading | Models::Ready(_) | Models::Failed(_))) {
+        if self.models.contains_key(&backend) {
             return;
         }
+        let Some(wake) = wake else {
+            let result = models(backend, &self.data_dir).map_err(|e| e.to_string());
+            self.models.insert(backend, result.map_or_else(Models::Failed, Models::Ready));
+            return;
+        };
         self.models.insert(backend, Models::Loading);
-        let tx = self.tx.clone();
-        let wake = wake.cloned();
-        let spawned = std::thread::Builder::new().name("feeder-curator-models".into()).spawn(move || {
-            let result = models(backend, &feeder_core::data_dir()).map_err(|e| e.to_string());
-            let _ = tx.send((backend, result));
-            if let Some(wake) = wake {
-                wake();
-            }
-        });
-        if spawned.is_err() {
-            self.models.insert(backend, Models::Failed("Couldn't list models.".into()));
-        }
+        let dir = self.data_dir.clone();
+        let latest = self.requests.entry(backend).or_default();
+        latest.set_waker(wake.clone());
+        latest.request((), move |()| models(backend, &dir).map_err(|e| e.to_string()));
     }
 
     pub fn demo(&mut self) {
@@ -122,14 +131,16 @@ impl Curator {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok((backend, result)) = self.rx.try_recv() {
+        let landed: Vec<(Backend, Result<Vec<ModelInfo>, String>)> =
+            self.requests.iter().filter_map(|(backend, latest)| latest.take().map(|result| (*backend, result))).collect();
+        for (backend, result) in landed {
             self.models.insert(backend, result.map_or_else(Models::Failed, Models::Ready));
             changed = true;
         }
-        if let Some((backend, due)) = self.nickname_due
-            && Instant::now() >= due
-        {
-            self.nickname_due = None;
+        let now = Instant::now();
+        let due: Vec<Backend> = self.nickname_due.iter().filter(|(_, due)| now >= **due).map(|(backend, _)| *backend).collect();
+        for backend in due {
+            self.nickname_due.remove(&backend);
             let text = self.nicknames.get(&backend).map_or_default(|e| e.text.clone());
             if self.prefs.get(backend).nickname != text {
                 self.edit(|p| p.set_nickname(backend, &text));
@@ -383,7 +394,7 @@ fn details(s: &State, backend: Backend, p: &Palette, k: &Kit, layer: &mut Vec<El
             }
             let saved = s.curator.nicknames.get(&backend).map_or_default(|e| e.text.clone());
             if s.curator.prefs.get(backend).nickname != saved {
-                s.curator.nickname_due = Some((backend, Instant::now() + Duration::from_millis(600)));
+                s.curator.nickname_due.insert(backend, Instant::now() + Duration::from_millis(600));
             }
         })
         .build(k)
@@ -935,6 +946,27 @@ mod tests {
             pick_model_on_submit("deep", false, Some("opencode-go/deepseek-v4-pro".into())),
             Some(Some("opencode-go/deepseek-v4-pro".into()))
         );
+    }
+
+    #[test]
+    fn two_nicknames_set_within_the_debounce_are_both_saved() {
+        let dir = std::env::temp_dir().join(format!("feeder-curator-nick-{}-{}", std::process::id(), feeder_core::now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut curator = Curator::load_at(dir.clone());
+        let past = Instant::now() - Duration::from_secs(1);
+        for (backend, name) in [(Backend::ClaudeCode, "Work"), (Backend::Codex, "Personal")] {
+            curator.nicknames.insert(backend, TextEdit::new(name));
+            curator.nickname_due.insert(backend, past);
+        }
+        assert!(curator.poll());
+        assert!(curator.nickname_due.is_empty());
+        assert_eq!(curator.prefs.get(Backend::ClaudeCode).nickname, "Work");
+        assert_eq!(curator.prefs.get(Backend::Codex).nickname, "Personal");
+        drop(curator);
+        let reloaded = CuratorPrefs::load(&dir);
+        assert_eq!(reloaded.get(Backend::ClaudeCode).nickname, "Work");
+        assert_eq!(reloaded.get(Backend::Codex).nickname, "Personal");
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

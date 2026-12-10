@@ -17,6 +17,7 @@ mod notebook;
 mod notify;
 mod orb;
 mod planner;
+mod prefs_writer;
 mod prose;
 mod scenes;
 mod skills;

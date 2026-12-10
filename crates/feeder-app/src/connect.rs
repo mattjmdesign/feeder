@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use feeder_core::setup::{self, Outcome, Status, Tool, ToolPrefs, cap_nickname};
 use rune::{TextEdit, Waker};
 
+use crate::prefs_writer::PrefsWriter;
+
 const NICKNAME_DEBOUNCE: Duration = Duration::from_millis(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,6 +75,7 @@ pub struct Agents {
     editing_original: Option<String>,
     nickname_edits: HashMap<Tool, TextEdit>,
     nickname_due: HashMap<Tool, Instant>,
+    writer: Option<PrefsWriter<ToolPrefs>>,
     fresh: bool,
     scanning: bool,
     scan_generation: u64,
@@ -218,13 +221,18 @@ impl Agents {
         }
     }
 
-    fn save_prefs(&self) {
+    fn save_prefs(&mut self) {
         if self.preview {
             return;
         }
-        let dir = self.data_dir.as_deref().map_or_else(feeder_core::data_dir, Path::to_path_buf);
-        if let Err(error) = self.prefs.save(&dir) {
-            eprintln!("feeder: couldn't save tool nicknames: {error}");
+        if self.writer.is_none() {
+            let dir = self.data_dir.as_deref().map_or_else(feeder_core::data_dir, Path::to_path_buf);
+            self.writer = Some(PrefsWriter::spawn("feeder-tool-prefs", move |prefs: ToolPrefs| {
+                prefs.save(&dir).map_err(|error| format!("feeder: couldn't save tool nicknames: {error}"))
+            }));
+        }
+        if let Some(writer) = &self.writer {
+            writer.send(self.prefs.clone());
         }
     }
 
@@ -488,7 +496,14 @@ fn run(rx: &mpsc::Receiver<Job>, inbox: &Mutex<Vec<Msg>>) {
 
 impl Drop for Agents {
     fn drop(&mut self) {
-        self.flush_nicknames();
+        drop(self.writer.take());
+        if self.nickname_due.is_empty() || self.preview {
+            return;
+        }
+        let dir = self.data_dir.as_deref().map_or_else(feeder_core::data_dir, Path::to_path_buf);
+        if let Err(error) = self.prefs.save(&dir) {
+            eprintln!("feeder: couldn't save tool nicknames: {error}");
+        }
     }
 }
 
@@ -593,6 +608,7 @@ mod tests {
         agents.commit_nickname_edit();
         assert!(!agents.is_editing_nickname());
         assert!(!agents.is_typing());
+        drop(agents);
 
         let mut reloaded = Agents::load_at(Some(dir.0.clone()));
         assert_eq!(reloaded.display_name(Tool::ClaudeCode), "Work Claude");
@@ -603,6 +619,7 @@ mod tests {
         assert_eq!(reloaded.display_name(Tool::ClaudeCode), "Temporary Name");
         reloaded.cancel_nickname_edit();
         assert_eq!(reloaded.display_name(Tool::ClaudeCode), "Work Claude");
+        drop(reloaded);
         let after_cancel = Agents::load_at(Some(dir.0.clone()));
         assert_eq!(after_cancel.display_name(Tool::ClaudeCode), "Work Claude");
     }
@@ -624,6 +641,7 @@ mod tests {
         agents.nickname_due.insert(Tool::Codex, expired);
         assert!(agents.poll());
         assert!(agents.nickname_due.is_empty());
+        drop(agents);
 
         let reloaded = Agents::load_at(Some(dir.0.clone()));
         assert_eq!(reloaded.display_name(Tool::ClaudeCode), "Work");

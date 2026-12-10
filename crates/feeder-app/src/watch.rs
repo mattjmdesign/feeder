@@ -25,18 +25,7 @@ pub const TIMELINE_PAGE: usize = 25;
 enum Msg {
     Want(Want),
     Search(String),
-    Rename(i64, String),
-    SetBrief(i64, Option<String>),
-    SetArchived(i64, bool),
-    SetPinned(i64, bool),
-    MarkSeen(i64),
-    MarkAllSeen,
-    SetAttentionDismissed(i64, bool),
-    EditUpdate(i64, String),
-    DeleteUpdate(i64),
-    AddReply(i64, String),
     SaveSettings(Settings),
-    Notebook(NotebookOp),
     Timeline(usize),
     CuratorChat(Option<i64>),
     SetBackends(Vec<Backend>),
@@ -44,7 +33,7 @@ enum Msg {
     PreviewSkillSync,
     ClearSkillActivity,
     Skills(SkillOp),
-    Workspace(WorkspaceOp),
+    Write(WriteOp),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -366,18 +355,7 @@ impl Watcher {
                                 Msg::PreviewSkillSync => preview_skill_sync = true,
                                 Msg::ClearSkillActivity => clear_skill_activity = true,
                                 Msg::Skills(op) => skill_ops.push(op),
-                                Msg::Rename(id, name) => writes.push(WriteOp::Rename { id, name }),
-                                Msg::SetBrief(id, body) => writes.push(WriteOp::Brief { id, body }),
-                                Msg::SetArchived(id, archived) => writes.push(WriteOp::Archived { id, archived }),
-                                Msg::SetPinned(id, pinned) => writes.push(WriteOp::Pinned { id, pinned }),
-                                Msg::MarkSeen(id) => writes.push(WriteOp::Seen(id)),
-                                Msg::MarkAllSeen => writes.push(WriteOp::AllSeen),
-                                Msg::SetAttentionDismissed(id, dismissed) => writes.push(WriteOp::Attention { id, dismissed }),
-                                Msg::EditUpdate(id, body) => writes.push(WriteOp::Edit { id, body }),
-                                Msg::DeleteUpdate(id) => writes.push(WriteOp::Delete(id)),
-                                Msg::AddReply(update_id, body) => writes.push(WriteOp::Reply { update_id, body }),
-                                Msg::Notebook(op) => writes.push(WriteOp::Notebook(op)),
-                                Msg::Workspace(op) => writes.push(WriteOp::Workspace(op)),
+                                Msg::Write(op) => writes.push(op),
                                 Msg::SaveSettings(settings) => {
                                     if let Err(e) = settings.save(&feeder_core::data_dir()) {
                                         mutation_error = Some(format!("Couldn't save settings: {e}"));
@@ -589,47 +567,47 @@ impl Watcher {
     }
 
     pub fn rename(&self, id: i64, name: String) {
-        self.tx.send(Msg::Rename(id, name)).ok();
+        self.write(WriteOp::Rename { id, name });
     }
 
     pub fn set_brief(&self, id: i64, brief: Option<String>) {
-        self.tx.send(Msg::SetBrief(id, brief)).ok();
+        self.write(WriteOp::Brief { id, body: brief });
     }
 
     pub fn set_archived(&self, id: i64, archived: bool) {
-        self.tx.send(Msg::SetArchived(id, archived)).ok();
+        self.write(WriteOp::Archived { id, archived });
     }
 
     pub fn set_pinned(&self, id: i64, pinned: bool) {
-        self.tx.send(Msg::SetPinned(id, pinned)).ok();
+        self.write(WriteOp::Pinned { id, pinned });
     }
 
     pub fn mark_seen(&self, id: i64) {
-        self.tx.send(Msg::MarkSeen(id)).ok();
+        self.write(WriteOp::Seen(id));
     }
 
     pub fn mark_all_seen(&self) {
-        self.tx.send(Msg::MarkAllSeen).ok();
+        self.write(WriteOp::AllSeen);
     }
 
     pub fn dismiss_attention(&self, update_id: i64) {
-        self.tx.send(Msg::SetAttentionDismissed(update_id, true)).ok();
+        self.write(WriteOp::Attention { id: update_id, dismissed: true });
     }
 
     pub fn undismiss_attention(&self, update_id: i64) {
-        self.tx.send(Msg::SetAttentionDismissed(update_id, false)).ok();
+        self.write(WriteOp::Attention { id: update_id, dismissed: false });
     }
 
     pub fn edit_update(&self, id: i64, body: String) {
-        self.tx.send(Msg::EditUpdate(id, body)).ok();
+        self.write(WriteOp::Edit { id, body });
     }
 
     pub fn delete_update(&self, id: i64) {
-        self.tx.send(Msg::DeleteUpdate(id)).ok();
+        self.write(WriteOp::Delete(id));
     }
 
     pub fn add_reply(&self, update_id: i64, body: String) {
-        self.tx.send(Msg::AddReply(update_id, body)).ok();
+        self.write(WriteOp::Reply { update_id, body });
     }
 
     pub fn timeline(&self, n: usize) {
@@ -661,15 +639,19 @@ impl Watcher {
     }
 
     pub fn workspace(&self, op: WorkspaceOp) {
-        self.tx.send(Msg::Workspace(op)).ok();
+        self.write(WriteOp::Workspace(op));
     }
 
     pub fn notebook(&self, op: NotebookOp) {
-        self.tx.send(Msg::Notebook(op)).ok();
+        self.write(WriteOp::Notebook(op));
     }
 
     pub fn save_settings(&self, settings: Settings) {
         self.tx.send(Msg::SaveSettings(settings)).ok();
+    }
+
+    fn write(&self, op: WriteOp) {
+        self.tx.send(Msg::Write(op)).ok();
     }
 
     pub fn take(&self) -> Option<Snapshot> {
