@@ -285,7 +285,6 @@ pub struct Navigation {
     pub branch_filter: Option<String>,
     pub show_archived: bool,
     pub menu_open: bool,
-    pub project_menu_open: bool,
     pub orb_menu: Option<(i64, PointerPress)>,
     pub settings_open: bool,
     pub settings_page: widgets::SettingsPage,
@@ -455,7 +454,6 @@ impl State {
 
     pub fn dismiss_menus(&mut self) {
         self.nav.menu_open = false;
-        self.nav.project_menu_open = false;
         self.nav.orb_menu = None;
         self.nav.post_menu = None;
         self.notebook.action_menu_open = false;

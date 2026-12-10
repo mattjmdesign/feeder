@@ -126,6 +126,110 @@ fn handle_settings_escape(s: &mut State) {
     }
 }
 
+fn escape(s: &mut State, tx: &mut Tx) -> bool {
+    if s.nav.delete_confirm.is_some() {
+        s.nav.delete_confirm = None;
+        return true;
+    }
+    if s.nav.menu_open {
+        s.nav.menu_open = false;
+        return true;
+    }
+    if s.nav.post_menu.is_some() {
+        s.nav.post_menu = None;
+        return true;
+    }
+    if s.nav.orb_menu.is_some() {
+        s.nav.orb_menu = None;
+        return true;
+    }
+    if s.nav.settings_open {
+        handle_settings_escape(s);
+        return true;
+    }
+    if s.curator.picker_open {
+        if s.curator.open_select.is_some() {
+            s.curator.close_select();
+        } else {
+            s.curator.close_picker();
+            tx.focus_when_shown("curator-picker-chip", false);
+        }
+        return true;
+    }
+    #[cfg(feeder_sparkle)]
+    if s.updates.open {
+        s.updates.open = false;
+        tx.focus_when_shown("feeder-update-button", false);
+        return true;
+    }
+    if s.nav.tab == Tab::Curator && s.nav.open.is_none() {
+        if s.notebook.chat.phase == crate::curator_chat::Phase::Working {
+            s.gardener_stop();
+            return true;
+        }
+        if !s.search.curator.text.is_empty() {
+            s.search.curator = rune::TextEdit::new("");
+            return true;
+        }
+    }
+    if s.nav.tab == Tab::Notebook && s.nav.open.is_none() && s.notebook_escape() {
+        return true;
+    }
+    if s.nav.tab == Tab::Skills && s.nav.open.is_none() && s.skills_escape() {
+        return true;
+    }
+    if crate::planner::is_planner(s.nav.tab) && s.nav.open.is_none() && s.planner_escape() {
+        return true;
+    }
+    if s.editors.editing_update.is_some() {
+        s.editors.editing_update = None;
+        return true;
+    }
+    if s.editors.replying_to.is_some() {
+        s.editors.replying_to = None;
+        return true;
+    }
+    if s.editors.brief_editing.is_some() {
+        s.editors.brief_editing = None;
+        return true;
+    }
+    if s.editors.editing.is_some() {
+        s.cancel_rename();
+        return true;
+    }
+    if s.nav.open.is_none()
+        && s.nav.tab == Tab::Feed
+        && (!s.search.feed.text.is_empty()
+            || s.search.feed.focused
+            || s.nav.branch_filter.is_some()
+            || s.nav.home_filter != crate::HomeFilter::All)
+    {
+        if !s.search.feed.text.is_empty() {
+            s.search.feed.text.clear();
+            s.sync_search();
+        } else if s.search.feed.focused {
+            s.search.feed.focused = false;
+        } else if s.nav.branch_filter.take().is_none() {
+            s.nav.home_filter = crate::HomeFilter::All;
+        }
+        return true;
+    }
+    if s.nav.open.is_some() && (s.search.project_open || !s.search.project.text.is_empty()) {
+        if !s.search.project.text.is_empty() {
+            s.search.project.text.clear();
+        } else {
+            s.search.project_open = false;
+            s.search.project.focused = false;
+        }
+        return true;
+    }
+    if s.nav.open.is_some() {
+        s.close_project();
+        return true;
+    }
+    false
+}
+
 pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
     if let Some(handled) = early_shortcuts(s, e, tx) {
         return handled;
@@ -191,109 +295,7 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
             _ => {}
         }
     }
-    if matches!(e.key, Key::Escape) && s.nav.delete_confirm.is_some() {
-        s.nav.delete_confirm = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.menu_open {
-        s.nav.menu_open = false;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.project_menu_open {
-        s.nav.project_menu_open = false;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.post_menu.is_some() {
-        s.nav.post_menu = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.orb_menu.is_some() {
-        s.nav.orb_menu = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.settings_open {
-        handle_settings_escape(s);
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.curator.picker_open {
-        if s.curator.open_select.is_some() {
-            s.curator.close_select();
-        } else {
-            s.curator.close_picker();
-            tx.focus_when_shown("curator-picker-chip", false);
-        }
-        return true;
-    }
-    #[cfg(feeder_sparkle)]
-    if matches!(e.key, Key::Escape) && s.updates.open {
-        s.updates.open = false;
-        tx.focus_when_shown("feeder-update-button", false);
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Curator && s.nav.open.is_none() {
-        if s.notebook.chat.phase == crate::curator_chat::Phase::Working {
-            s.gardener_stop();
-            return true;
-        }
-        if !s.search.curator.text.is_empty() {
-            s.search.curator = rune::TextEdit::new("");
-            return true;
-        }
-    }
-    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Notebook && s.nav.open.is_none() && s.notebook_escape() {
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.tab == Tab::Skills && s.nav.open.is_none() && s.skills_escape() {
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && crate::planner::is_planner(s.nav.tab) && s.nav.open.is_none() && s.planner_escape() {
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.editors.editing_update.is_some() {
-        s.editors.editing_update = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.editors.replying_to.is_some() {
-        s.editors.replying_to = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.editors.brief_editing.is_some() {
-        s.editors.brief_editing = None;
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.editors.editing.is_some() {
-        s.cancel_rename();
-        return true;
-    }
-    if matches!(e.key, Key::Escape)
-        && s.nav.open.is_none()
-        && s.nav.tab == Tab::Feed
-        && (!s.search.feed.text.is_empty()
-            || s.search.feed.focused
-            || s.nav.branch_filter.is_some()
-            || s.nav.home_filter != crate::HomeFilter::All)
-    {
-        if !s.search.feed.text.is_empty() {
-            s.search.feed.text.clear();
-            s.sync_search();
-        } else if s.search.feed.focused {
-            s.search.feed.focused = false;
-        } else if s.nav.branch_filter.take().is_none() {
-            s.nav.home_filter = crate::HomeFilter::All;
-        }
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.open.is_some() && (s.search.project_open || !s.search.project.text.is_empty()) {
-        if !s.search.project.text.is_empty() {
-            s.search.project.text.clear();
-        } else {
-            s.search.project_open = false;
-            s.search.project.focused = false;
-        }
-        return true;
-    }
-    if matches!(e.key, Key::Escape) && s.nav.open.is_some() {
-        s.close_project();
+    if matches!(e.key, Key::Escape) && escape(s, tx) {
         return true;
     }
 
@@ -388,4 +390,101 @@ pub fn on_key(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HomeFilter;
+
+    fn pressed() -> rune::PointerPress {
+        rune::PointerPress { x: 8.0, y: 12.0 }
+    }
+
+    #[test]
+    fn escape_closes_the_delete_confirm_before_the_menu() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.nav.delete_confirm = Some(3);
+        s.nav.menu_open = true;
+
+        assert!(escape(&mut s, &mut tx));
+        assert_eq!(s.nav.delete_confirm, None);
+        assert!(s.nav.menu_open);
+
+        assert!(escape(&mut s, &mut tx));
+        assert!(!s.nav.menu_open);
+    }
+
+    #[test]
+    fn escape_closes_the_post_menu_before_settings() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.nav.post_menu = Some(4);
+        s.nav.settings_open = true;
+
+        assert!(escape(&mut s, &mut tx));
+        assert_eq!(s.nav.post_menu, None);
+        assert!(s.nav.settings_open);
+    }
+
+    #[test]
+    fn escape_closes_settings_before_the_open_project() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.nav.settings_open = true;
+        s.nav.open = Some(7);
+
+        assert!(escape(&mut s, &mut tx));
+        assert!(!s.nav.settings_open);
+        assert_eq!(s.nav.open, Some(7));
+    }
+
+    #[test]
+    fn escape_closes_an_update_editor_before_the_open_project() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.editors.editing_update = Some(11);
+        s.nav.open = Some(7);
+
+        assert!(escape(&mut s, &mut tx));
+        assert_eq!(s.editors.editing_update, None);
+        assert_eq!(s.nav.open, Some(7));
+    }
+
+    #[test]
+    fn escape_clears_the_feed_search_before_the_filter() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.search.feed = rune::TextEdit::new("curator");
+        s.nav.home_filter = HomeFilter::NeedsYou;
+
+        assert!(escape(&mut s, &mut tx));
+        assert!(s.search.feed.text.is_empty());
+        assert_eq!(s.nav.home_filter, HomeFilter::NeedsYou);
+
+        assert!(escape(&mut s, &mut tx));
+        assert_eq!(s.nav.home_filter, HomeFilter::All);
+    }
+
+    #[test]
+    fn escape_leaves_the_page_alone_when_nothing_is_open() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+
+        assert!(!escape(&mut s, &mut tx));
+    }
+
+    #[test]
+    fn dismissed_menus_leave_nothing_for_escape_to_close() {
+        let mut s = State::new();
+        let mut tx = Tx::default();
+        s.nav.menu_open = true;
+        s.nav.post_menu = Some(4);
+        s.nav.orb_menu = Some((7, pressed()));
+
+        s.dismiss_menus();
+
+        assert!(!escape(&mut s, &mut tx));
+    }
 }
