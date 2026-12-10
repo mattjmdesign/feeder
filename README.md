@@ -44,11 +44,15 @@ An update can include up to 8 screenshots or short clips as an interactive carou
 
 In the app:
 
-- **Home** (⌘1) shows every project. A ring means an agent is working on it right now.
-- **Feed** (⌘2) shows updates from every project in one list. ⌘F searches the current view (Feed,
+- **Feed** (⌘1) shows updates from every project in one list. ⌘F searches the current view (Feed,
   an open project, or Library).
+- **Planner** (⌘2) holds **Tasks** and **Calendar**: tasks from your connected tools and this
+  week's schedule.
 - **Library** (⌘3) holds freeform Markdown notes and engineering lessons across projects, with
   callouts, code blocks, tables, and interactive checklists. Agents search it before they start debugging.
+- **Skills** (⌘4) shows the skills your agent tools share, so you can sync and manage them in one place.
+- **Curator** (⌘5) answers questions from your notes and reviews flags.
+- **Progress** (⌘6) keeps weekly notes and standup drafts.
 - **⌘K** jumps to any project, update or library note.
 
 ### Capture a link or guide
@@ -75,7 +79,7 @@ matching current notes alongside the project's updates. This includes notes from
 and the shared Library. Save personal design and writing preferences as **Taste** notes in the
 shared Library. Project notes keep their project scope regardless of category.
 
-Open **Curator** (⌘4, or click its orb in the top-right corner) to ask a question from saved notes or review those flags:
+Open **Curator** (⌘5, or click its orb in the top-right corner) to ask a question from saved notes or review those flags:
 
 - **Ask** searches the Library and reads relevant Feed updates and open flags without editing anything.
 - **Review Open Flags** reads flags and relevant Feed replies. It uses that evidence to propose new

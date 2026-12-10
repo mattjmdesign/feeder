@@ -567,15 +567,9 @@ fn lightbox_top_chrome(
 
 #[derive(Clone)]
 pub enum PaletteAction {
-    GoProgress,
+    Go(Tab),
     OpenProject(i64),
     OpenUpdate(i64, i64),
-    GoFeed,
-    GoTasks,
-    GoCalendar,
-    GoNotebook,
-    GoCurator,
-    GoSkills,
     OpenPage(i64),
     MarkAllRead,
     ToggleArchived,
@@ -589,6 +583,30 @@ pub struct PaletteItem {
     pub badge: Option<String>,
     pub project_id: Option<i64>,
     pub unseen: bool,
+}
+
+fn palette_page_ids(s: &State, q: &str, fold: &Fold) -> Vec<i64> {
+    let pages_len = s.notebook.pages.len();
+    let mut cache = s.search.palette_pages.borrow_mut();
+    if !cache.as_ref().is_some_and(|(query, len, _)| query == q && *len == pages_len) {
+        let ids = s
+            .notebook
+            .pages
+            .iter()
+            .filter(|pg| {
+                !pg.is_archived()
+                    && (fold.contains(&pg.title, q)
+                        || fold.contains(&pg.body, q)
+                        || fold.contains(&pg.topic, q)
+                        || fold.contains(&feeder_core::topic_label(&pg.topic), q)
+                        || pg.tags.iter().any(|t| fold.contains(t, q)))
+            })
+            .take(4)
+            .map(|pg| pg.id)
+            .collect();
+        *cache = Some((q.to_string(), pages_len, ids));
+    }
+    cache.as_ref().map_or_else(Vec::new, |(_, _, ids)| ids.clone())
 }
 
 pub fn palette_items(s: &State) -> Vec<PaletteItem> {
@@ -625,22 +643,26 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
             unseen: sum.unseen(),
         });
     }
-    let commands = [
-        (PaletteAction::GoProgress, "Go to Progress", "Weekly updates and standup drafts · ⌘6"),
-        (PaletteAction::GoFeed, "Go to Feed", "Projects and active updates · ⌘1"),
-        (PaletteAction::GoTasks, "Go to Tasks", "Planner tasks across your sources · ⌘2"),
-        (PaletteAction::GoCalendar, "Go to Calendar", "This week's schedule in Planner"),
-        (PaletteAction::GoNotebook, "Go to Library", "Lessons learned across projects · ⌘3"),
-        (PaletteAction::GoSkills, "Go to Skills", "Shared skills across your agent tools · ⌘4"),
-        (PaletteAction::GoCurator, "Go to Curator", "Ask questions or review flags · ⌘5"),
-        (PaletteAction::MarkAllRead, "Mark All Read", "Clear unseen project dots"),
+    let mut commands: Vec<(PaletteAction, String, String)> =
+        [Tab::Progress, Tab::Feed, Tab::Tasks, Tab::Calendar, Tab::Notebook, Tab::Skills, Tab::Curator]
+            .into_iter()
+            .map(|tab| {
+                let subtitle = match tab.shortcut_label() {
+                    Some(shortcut) => format!("{} · {shortcut}", tab.palette_subtitle()),
+                    None => tab.palette_subtitle().to_string(),
+                };
+                (PaletteAction::Go(tab), format!("Go to {}", tab.label()), subtitle)
+            })
+            .collect();
+    commands.extend([
+        (PaletteAction::MarkAllRead, "Mark All Read".to_string(), "Clear unseen project dots".to_string()),
         (
             PaletteAction::ToggleArchived,
-            if s.nav.show_archived { "Hide Archived Projects" } else { "Show Archived Projects" },
-            "Toggle archived projects in Feed sidebar",
+            if s.nav.show_archived { "Hide Archived Projects" } else { "Show Archived Projects" }.to_string(),
+            "Toggle archived projects in Feed sidebar".to_string(),
         ),
-        (PaletteAction::OpenSettings, "Open Settings", "Appearance, notifications, agent setup · ⌘,"),
-    ];
+        (PaletteAction::OpenSettings, "Open Settings".to_string(), "Appearance, notifications, agent setup · ⌘,".to_string()),
+    ]);
     for (action, title, subtitle) in commands {
         if matches!(action, PaletteAction::MarkAllRead) && s.unseen_count() == 0 {
             continue;
@@ -648,21 +670,14 @@ pub fn palette_items(s: &State) -> Vec<PaletteItem> {
         if matches!(action, PaletteAction::ToggleArchived) && !s.projects.iter().any(|p| p.project.archived) {
             continue;
         }
-        if !q.is_empty() && !fold.contains(title, q) && !fold.contains(subtitle, q) {
+        if !q.is_empty() && !fold.contains(&title, q) && !fold.contains(&subtitle, q) {
             continue;
         }
-        items.push(PaletteItem { action, title: title.into(), subtitle: subtitle.into(), badge: None, project_id: None, unseen: false });
+        items.push(PaletteItem { action, title, subtitle, badge: None, project_id: None, unseen: false });
     }
     if !q.is_empty() {
-        let pages = s.notebook.pages.iter().filter(|pg| {
-            !pg.is_archived()
-                && (fold.contains(&pg.title, q)
-                    || fold.contains(&pg.body, q)
-                    || fold.contains(&pg.topic, q)
-                    || fold.contains(&feeder_core::topic_label(&pg.topic), q)
-                    || pg.tags.iter().any(|t| fold.contains(t, q)))
-        });
-        for pg in pages.take(4) {
+        for id in palette_page_ids(s, q, &fold) {
+            let Some(pg) = s.notebook.pages.iter().find(|pg| pg.id == id) else { continue };
             items.push(PaletteItem {
                 action: PaletteAction::OpenPage(pg.id),
                 title: pg.title.clone(),
@@ -713,15 +728,10 @@ pub fn run_palette(s: &mut State, tx: &mut Tx) {
 fn execute_palette_action(s: &mut State, action: &PaletteAction, tx: &mut Tx) {
     s.close_palette();
     match action {
-        PaletteAction::GoProgress => s.select_tab(Tab::Progress, tx),
+        PaletteAction::Go(Tab::Curator) => s.open_curator(tx),
+        PaletteAction::Go(tab) => s.select_tab(*tab, tx),
         PaletteAction::OpenProject(id) => s.open_project(*id),
         PaletteAction::OpenUpdate(pid, uid) => s.open_project_at(*pid, Some(*uid)),
-        PaletteAction::GoFeed => s.select_tab(Tab::Feed, tx),
-        PaletteAction::GoTasks => s.select_tab(Tab::Tasks, tx),
-        PaletteAction::GoCalendar => s.select_tab(Tab::Calendar, tx),
-        PaletteAction::GoNotebook => s.select_tab(Tab::Notebook, tx),
-        PaletteAction::GoCurator => s.open_curator(tx),
-        PaletteAction::GoSkills => s.select_tab(Tab::Skills, tx),
         PaletteAction::OpenPage(id) => {
             s.select_tab(Tab::Notebook, tx);
             s.notebook_open_page(*id);
@@ -1427,6 +1437,73 @@ fn section(p: &Palette, title: &str, rows: Vec<El>) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn go_to_rows(s: &State) -> Vec<(String, String)> {
+        palette_items(s).into_iter().filter(|item| item.title.starts_with("Go to ")).map(|item| (item.title, item.subtitle)).collect()
+    }
+
+    #[test]
+    fn palette_go_rows_match_the_tab_table() {
+        let s = State::new();
+        let expected = [
+            ("Go to Progress", "Weekly updates and standup drafts · ⌘6"),
+            ("Go to Feed", "Projects and active updates · ⌘1"),
+            ("Go to Tasks", "Planner tasks across your sources · ⌘2"),
+            ("Go to Calendar", "This week's schedule in Planner"),
+            ("Go to Library", "Lessons learned across projects · ⌘3"),
+            ("Go to Skills", "Shared skills across your agent tools · ⌘4"),
+            ("Go to Curator", "Ask questions or review flags · ⌘5"),
+        ]
+        .map(|(title, subtitle)| (title.to_string(), subtitle.to_string()));
+        assert_eq!(go_to_rows(&s), expected);
+    }
+
+    fn sample_page(id: i64, title: &str, body: &str) -> feeder_core::Page {
+        feeder_core::Page {
+            id,
+            kind: feeder_core::Kind::Note,
+            topic: "engineering".into(),
+            title: title.into(),
+            tags: Vec::new(),
+            body: body.into(),
+            project_id: None,
+            agent: "You".into(),
+            created_at: 1_000,
+            updated_at: 1_000,
+            revision: 1,
+            standing: Standing::Current,
+            helped: 0,
+            human_edited: false,
+        }
+    }
+
+    #[test]
+    fn palette_page_search_computes_once_per_query() {
+        let mut s = State::new();
+        s.notebook.pages = vec![sample_page(1, "Signing releases", "Use notarytool"), sample_page(2, "Other", "nothing here")];
+        let fold = Fold::default();
+        assert_eq!(palette_page_ids(&s, "notarytool", &fold), vec![1]);
+
+        *s.search.palette_pages.borrow_mut() = Some(("notarytool".into(), s.notebook.pages.len(), vec![99]));
+        assert_eq!(palette_page_ids(&s, "notarytool", &fold), vec![99], "the same query and page count reuse the cached ids");
+        assert_eq!(palette_page_ids(&s, "signing", &fold), vec![1], "a new query recomputes");
+    }
+
+    #[test]
+    fn palette_page_search_matches_titles_bodies_and_skips_archived_notes() {
+        let mut s = State::new();
+        let mut archived = sample_page(3, "Needle in a haystack", "");
+        archived.standing = Standing::Archived;
+        s.notebook.pages = vec![
+            sample_page(1, "Needle title", ""),
+            sample_page(2, "Body", "the needle is here"),
+            archived,
+            sample_page(4, "Note four", "needle"),
+            sample_page(5, "Note five", "needle"),
+            sample_page(6, "Note six", "needle"),
+        ];
+        assert_eq!(palette_page_ids(&s, "needle", &Fold::default()), vec![1, 2, 4, 5], "archived notes are skipped and four is the cap");
+    }
 
     #[test]
     fn tool_context_detail_combines_nickname_tool_name_and_account() {

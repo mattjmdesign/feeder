@@ -84,6 +84,31 @@ impl Tab {
             Tab::Progress => "Progress",
         }
     }
+
+    pub fn shortcut_digit(self) -> Option<char> {
+        let index = Self::ALL.iter().position(|tab| *tab == self)?;
+        char::from_digit(index as u32 + 1, 10)
+    }
+
+    pub fn from_shortcut_digit(digit: char) -> Option<Tab> {
+        Self::ALL.iter().copied().find(|tab| tab.shortcut_digit() == Some(digit))
+    }
+
+    pub fn shortcut_label(self) -> Option<String> {
+        self.shortcut_digit().map(|digit| format!("⌘{digit}"))
+    }
+
+    pub fn palette_subtitle(self) -> &'static str {
+        match self {
+            Tab::Feed => "Projects and active updates",
+            Tab::Notebook => "Lessons learned across projects",
+            Tab::Curator => "Ask questions or review flags",
+            Tab::Skills => "Shared skills across your agent tools",
+            Tab::Tasks => "Planner tasks across your sources",
+            Tab::Calendar => "This week's schedule in Planner",
+            Tab::Progress => "Weekly updates and standup drafts",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -208,6 +233,7 @@ pub struct Search {
     pub palette_open: bool,
     pub palette_query: TextEdit,
     pub palette_index: usize,
+    palette_pages: std::cell::RefCell<Option<(String, usize, Vec<i64>)>>,
     pub project_open: bool,
     pub project: TextEdit,
     pub feed: TextEdit,
@@ -882,6 +908,7 @@ impl State {
         self.nav.delete_confirm = None;
         self.search.palette_open = true;
         self.search.palette_index = 0;
+        self.search.palette_pages.borrow_mut().take();
         let mut edit = TextEdit::new("");
         edit.focused = true;
         self.search.palette_query = edit;
@@ -2295,6 +2322,28 @@ mod tests {
         assert!(s.update_is_flagged_or_reviewed(10));
         s.review_statuses.insert(10, FeedReviewStatus::Reviewed { note_id: Some(7) });
         assert!(s.update_is_flagged_or_reviewed(10));
+    }
+
+    #[test]
+    fn shortcut_digits_follow_the_tab_table() {
+        let expected = [
+            (0, '1', Tab::Feed),
+            (1, '2', Tab::Tasks),
+            (2, '3', Tab::Notebook),
+            (3, '4', Tab::Skills),
+            (4, '5', Tab::Curator),
+            (5, '6', Tab::Progress),
+        ];
+        for (index, digit, tab) in expected {
+            assert_eq!(Tab::ALL[index], tab);
+            assert_eq!(tab.shortcut_digit(), Some(digit));
+            assert_eq!(Tab::from_shortcut_digit(digit), Some(tab));
+            assert_eq!(char::from_digit(index as u32 + 1, 10), Some(digit));
+        }
+        assert!(!Tab::ALL.contains(&Tab::Calendar), "Calendar has no digit");
+        assert_eq!(Tab::Calendar.shortcut_digit(), None);
+        assert_eq!(Tab::from_shortcut_digit('7'), None);
+        assert_eq!(Tab::Curator.shortcut_label().as_deref(), Some("⌘5"));
     }
 
     #[test]

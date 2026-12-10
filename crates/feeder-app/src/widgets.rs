@@ -53,7 +53,7 @@ pub fn curator_button(s: &State, p: &Palette, k: &Kit) -> El {
         .key("curator-button")
         .role("button")
         .label(curator_label(flags))
-        .help("Curator (⌘4)")
+        .help(format!("Curator ({})", Tab::Curator.shortcut_label().unwrap_or_default()))
         .focusable(true)
         .h(28.0)
         .px(10.0)

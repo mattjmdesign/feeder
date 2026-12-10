@@ -101,7 +101,7 @@ fn early_shortcuts(s: &mut State, e: &KeyEvent, tx: &mut Tx) -> Option<bool> {
         && !s.nav.settings_open
         && s.lightbox.open.is_none()
         && s.nav.delete_confirm.is_none()
-        && let Some(tab) = ['1', '2', '3', '4', '5', '6'].iter().position(|c| e.is_command(*c)).map(|i| Tab::ALL[i])
+        && let Some(tab) = Tab::ALL.iter().copied().find(|tab| tab.shortcut_digit().is_some_and(|digit| e.is_command(digit)))
     {
         if tab == Tab::Curator {
             if s.nav.open.is_some() {
