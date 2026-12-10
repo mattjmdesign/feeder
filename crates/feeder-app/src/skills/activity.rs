@@ -43,7 +43,12 @@ pub(super) fn activity_view(s: &State, p: &Palette, k: &Kit) -> El {
     if !sk.activity_summary.skills.is_empty() {
         page = page.child(skills_section(s, p));
     }
-    page.child(recent_section(s, p))
+    page.child(recent_section(s, p)).child(
+        text("Last used counts searches and skill loads through Feeder, not just a connection. Feeder only sees calls that go through its MCP server.")
+            .font(style::META)
+            .color(p.text_3)
+            .wrap(),
+    )
 }
 
 fn clear_log_control(confirming: bool, k: &Kit) -> El {
@@ -190,24 +195,25 @@ fn tool_row(s: &State, tool: &ToolActivity, p: &Palette) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(tool.name.clone()).font(style::NAME).color(p.text).truncate())
-                .child(text(tool_status(tool)).font(style::META).color(p.text_2).wrap()),
+                .child(text(tool_status(tool, s.now)).font(style::META).color(p.text_2).wrap()),
         )
         .child(count_cell(tool.searches.to_string(), quiet(tool.searches)))
         .child(count_cell(tool.loads.to_string(), quiet(tool.loads)));
     if !narrow {
-        line = line.child(row().w(WHEN_COLUMN_W).justify_end().child(text(ago(tool.last_seen, s.now)).font(style::META).color(p.text_3)));
+        let when = tool.last_used.map_or_else(|| "Never".to_string(), |at| ago(at, s.now));
+        line = line.child(row().w(WHEN_COLUMN_W).justify_end().child(text(when).font(style::META).color(p.text_3)));
     }
     line
 }
 
-fn tool_status(tool: &ToolActivity) -> String {
-    let doing = if tool.loads > 0 {
-        "Loads skills from Feeder"
-    } else if tool.searches > 0 {
-        "Searches Feeder but hasn't loaded a skill"
-    } else {
-        "Connected, hasn't searched yet"
-    };
+fn tool_status(tool: &ToolActivity, now: i64) -> String {
+    if tool.last_used.is_none() {
+        return match tool.last_connected {
+            Some(at) => format!("Connected {} · no skill lookups yet", ago(at, now)),
+            None => "No skill lookups yet".to_string(),
+        };
+    }
+    let doing = if tool.loads > 0 { "Loads skills from Feeder" } else { "Searches Feeder but hasn't loaded a skill" };
     match tool.own_skills {
         Some(1) => format!("{doing} · 1 also installed locally"),
         Some(own) if own > 1 => format!("{doing} · {own} also installed locally"),
@@ -281,8 +287,8 @@ fn empty_recent_state(sk: &crate::skills::Skills) -> EmptyRecent {
 fn empty_recent_note(kind: EmptyRecent) -> &'static str {
     match kind {
         EmptyRecent::HiddenEvents => "No searches or skill loads from known tools yet. Activity from other clients is hidden.",
-        EmptyRecent::OnlyHiddenConnections => "No searches or skill loads yet. Only hidden clients have connected.",
-        EmptyRecent::OnlyConnections => "No searches or skill loads yet. Connections are counted under Tools.",
+        EmptyRecent::OnlyHiddenConnections => "No searches or skill loads from known tools yet. Only hidden clients have connected.",
+        EmptyRecent::OnlyConnections => "No skill searches or loads yet. Your tools connected, but none has asked Feeder for a skill.",
     }
 }
 
@@ -399,21 +405,37 @@ mod tests {
     use super::*;
 
     fn tool(searches: usize, loads: usize, own_skills: Option<usize>) -> ToolActivity {
-        ToolActivity { name: "Codex".into(), clients: vec!["codex".into()], own_skills, searches, matched: 0, loads, last_seen: 0 }
+        ToolActivity {
+            name: "Codex".into(),
+            clients: vec!["codex".into()],
+            own_skills,
+            searches,
+            matched: 0,
+            loads,
+            last_used: (searches + loads > 0).then_some(1),
+            last_connected: None,
+        }
     }
 
     #[test]
     fn tool_status_says_whether_skills_come_from_feeder() {
-        assert_eq!(tool_status(&tool(3, 2, None)), "Loads skills from Feeder");
-        assert_eq!(tool_status(&tool(3, 0, None)), "Searches Feeder but hasn't loaded a skill");
-        assert_eq!(tool_status(&tool(0, 0, None)), "Connected, hasn't searched yet");
+        assert_eq!(tool_status(&tool(3, 2, None), 0), "Loads skills from Feeder");
+        assert_eq!(tool_status(&tool(3, 0, None), 0), "Searches Feeder but hasn't loaded a skill");
+    }
+
+    #[test]
+    fn a_tool_that_only_connected_says_so_without_calling_it_use() {
+        let mut connected = tool(0, 0, None);
+        connected.last_connected = Some(4 * 60_000);
+        assert_eq!(tool_status(&connected, 5 * 60_000), "Connected 1m ago · no skill lookups yet");
     }
 
     #[test]
     fn tool_status_mentions_the_tools_own_skills() {
-        assert_eq!(tool_status(&tool(0, 1, Some(22))), "Loads skills from Feeder · 22 also installed locally");
-        assert_eq!(tool_status(&tool(0, 1, Some(1))), "Loads skills from Feeder · 1 also installed locally");
-        assert_eq!(tool_status(&tool(0, 1, Some(0))), "Loads skills from Feeder");
+        let now = 60_000;
+        assert_eq!(tool_status(&tool(0, 1, Some(22)), now), "Loads skills from Feeder · 22 also installed locally");
+        assert_eq!(tool_status(&tool(0, 1, Some(1)), now), "Loads skills from Feeder · 1 also installed locally");
+        assert_eq!(tool_status(&tool(0, 1, Some(0)), now), "Loads skills from Feeder");
     }
 
     #[test]

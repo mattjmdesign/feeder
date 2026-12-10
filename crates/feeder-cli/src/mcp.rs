@@ -163,9 +163,9 @@ fn agent_instructions() -> String {
          Include what changed, proof, and any next step or decision. Pass media, to-dos, replies, and Library feedback in the same call when useful.\n\n\
          Library: Use `search_library` before unfamiliar work, then `read_library` on matching IDs. \
          Submit corrections and reusable lessons with `flag_knowledge` and a Markdown draft in `suggestion` for Curator review.\n\n\
-         Skills: If asked to check Feeder for skills, call `list_skills` with the task in `query`. \
-         Use a local match when Feeder identifies one. Otherwise choose a relevant result, load it with `read_skill`, and fetch files with `read_skill_file` by relative path or skill:// URI. \
-         Omit `query` to browse packages. Continue without a skill if none fits.\n\n\
+         Skills: Before unfamiliar work, call `list_skills` with the task in `query`. \
+         Load a clearly matching skill with `read_skill` before you improvise, then fetch its files with `read_skill_file` by relative path or skill:// URI. \
+         Use a local match when Feeder identifies one. If none fits, continue without a skill.\n\n\
          Relay: \"relay/sync my tasks or calendar\" means call `add_tasks` or `add_calendar_events` now, without asking; then `get_workspace`. Mirror only.\n\n\
          Keep secrets and keys out of Feeder."
     )

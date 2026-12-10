@@ -102,7 +102,8 @@ pub struct ToolActivity {
     pub searches: usize,
     pub matched: usize,
     pub loads: usize,
-    pub last_seen: i64,
+    pub last_used: Option<i64>,
+    pub last_connected: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +177,8 @@ impl SkillActivitySummary {
                     searches: 0,
                     matched: 0,
                     loads: 0,
-                    last_seen: event.at,
+                    last_used: None,
+                    last_connected: None,
                 });
                 tools.len() - 1
             });
@@ -184,7 +186,11 @@ impl SkillActivitySummary {
             if !tool.clients.iter().any(|known| known == client) {
                 tool.clients.push(client.to_string());
             }
-            tool.last_seen = tool.last_seen.max(event.at);
+            if event.kind == SkillEventKind::Connect {
+                tool.last_connected = tool.last_connected.max(Some(event.at));
+            } else {
+                tool.last_used = tool.last_used.max(Some(event.at));
+            }
             match event.kind {
                 SkillEventKind::Connect if event.detail.is_some() => tool.own_skills = Some(event.left_out),
                 kind if kind.finds_skills() => {
@@ -211,7 +217,7 @@ impl SkillActivitySummary {
                 _ => {}
             }
         }
-        tools.sort_by_key(|tool| std::cmp::Reverse(tool.last_seen));
+        tools.sort_by_key(|tool| (std::cmp::Reverse(tool.last_used), std::cmp::Reverse(tool.last_connected)));
         skills.sort_by_key(|used| (std::cmp::Reverse(used.loads), std::cmp::Reverse(used.last_loaded)));
         (tools, skills)
     }
@@ -431,11 +437,24 @@ mod tests {
         assert_eq!(summary.tools.len(), 2);
         let claude = summary.tools.iter().find(|tool| tool.name == "Claude Code").expect("claude is listed by its tool name");
         assert_eq!((claude.searches, claude.matched, claude.loads, claude.own_skills), (2, 1, 1, Some(22)));
-        assert_eq!(claude.last_seen, 50);
+        assert_eq!(claude.last_used, Some(50));
+        assert_eq!(claude.last_connected, Some(0));
         assert_eq!(summary.tool_for("claude-code"), "Claude Code");
         let probe = summary.tools.iter().find(|tool| tool.name == "probe").expect("an unrecognised client keeps its own name");
         assert_eq!(probe.own_skills, None);
-        assert_eq!(summary.tools[0].name, "Claude Code", "the most recently seen tool comes first");
+        assert_eq!(summary.tools[0].name, "Claude Code", "the most recently used tool comes first");
+    }
+
+    #[test]
+    fn a_connection_is_not_a_skill_use() {
+        let mut codex = event(2, 500, "codex", SkillEventKind::Connect, None, &[]);
+        codex.detail = Some("Codex".into());
+        let events = vec![event(1, 10, "claude-code", SkillEventKind::Read, Some("animate"), &[]), codex];
+        let summary = SkillActivitySummary::from_events(&events);
+        assert_eq!(summary.tools[0].name, "Claude Code", "real use sorts above a newer connection");
+        let codex = summary.tools.iter().find(|tool| tool.name == "Codex").expect("Codex connected");
+        assert_eq!(codex.last_used, None, "a connection alone is not use");
+        assert_eq!(codex.last_connected, Some(500));
     }
 
     #[test]

@@ -9,17 +9,17 @@ use super::{Server, ToolOutput, protocol::ann_read_only};
 const MAX_FILES: usize = 8;
 const MAX_TEXT_BYTES: usize = 96 * 1024;
 
-pub(super) const INSTRUCTIONS: &str = "Feeder shares skills from this Mac. If asked to check Feeder for skills, search for the task. \
+pub(super) const INSTRUCTIONS: &str = "Feeder shares skills from this Mac. Before unfamiliar work, search for the task. \
      Use native Skills discovery if available, or call skills_search with the task in query. \
      Omit the query for a collection glossary, or add package to narrow the search. \
-     Use an exact local skill when Feeder identifies one. Otherwise use skills_read for the best relevant SKILL.md and only the references you need. \
-     Append relative paths to the skill:// root. Continue without a Feeder skill if none fits.";
+     Load a clearly matching skill with skills_read before you improvise, and only the references you need. \
+     Use an exact local skill when Feeder identifies one. Append relative paths to the skill:// root. If none fits, continue without a Feeder skill.";
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "skills_search",
-            "description": "Find shared skills by task, optionally within a collection. Omit query and package for the collection glossary.",
+            "description": "Find a shared skill before unfamiliar work. Query ranks by task; add package to narrow it.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false,
                 "properties": { "query": { "type": "string" }, "package": { "type": "string" },
@@ -29,7 +29,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "skills_read",
-            "description": "Read selected skill:// text files in one call. Use file_list to include supporting paths for SKILL.md.",
+            "description": "Load a skill's SKILL.md and supporting text files. Use file_list to include supporting paths.",
             "inputSchema": {
                 "type": "object", "additionalProperties": false, "required": ["uris"],
                 "properties": {

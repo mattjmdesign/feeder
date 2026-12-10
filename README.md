@@ -151,7 +151,9 @@ three skills alongside Library notes. `read_skill` loads a skill, `read_skill_fi
 supporting files, `skills_status` checks upstreams, and `manage_skills` installs, updates, removes
 or creates. If the connected tool already loads a matching skill from its own folder, Feeder
 returns it as a `local: true` result with a `read_skill` path instead of reporting no match.
-Add `local: true` to `list_skills` to browse every skill installed in the calling tool. The
+Add `local: true` to `list_skills` to browse every skill installed in the calling tool. Agents are
+asked to search before unfamiliar work. Skills → Activity records each search, suggestion, load
+and file open, and keeps connections separate so "last used" means a real skill request. The
 server also implements the official
 [Skills over MCP](https://modelcontextprotocol.io/extensions/skills/overview) extension
 (`skills/list`, `skills/get`, `resources/read`, `resources/directory/read`) for clients that

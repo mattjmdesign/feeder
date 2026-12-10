@@ -182,7 +182,7 @@ pub(super) fn tools() -> Vec<Value> {
     vec![
         json!({
             "name": "list_skills",
-            "description": "Skills: query ranks, package lists, local lists installed, no args shows overview.",
+            "description": "Find a shared skill before unfamiliar work. Query ranks by task; load a match with read_skill.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -197,7 +197,7 @@ pub(super) fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "read_skill",
-            "description": "Load a skill's SKILL.md and manifest; open files with read_skill_file.",
+            "description": "Load a skill's instructions so you can follow it. Fetch supporting files with read_skill_file.",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,

@@ -1944,7 +1944,8 @@ mod tests {
             searches: 0,
             matched: 0,
             loads: 1,
-            last_seen: 0,
+            last_used: None,
+            last_connected: None,
         };
         assert!(!is_other_client(&dummy("OpenBot")));
         assert!(!is_other_client(&dummy("T3 Code")));
@@ -1961,7 +1962,8 @@ mod tests {
             searches: 0,
             matched: 0,
             loads: 0,
-            last_seen: 0,
+            last_used: None,
+            last_connected: None,
         };
 
         for label in ["Claude Code", "Codex", "OpenCode", "Cursor", "Antigravity", "T3 Code", "Claude", "OpenBot", "Amp", "Copilot"] {
