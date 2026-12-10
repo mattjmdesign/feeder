@@ -12,29 +12,45 @@ static SHARED_FOLDER: Icon = Icon {
     body: r#"<path d="M2 4.6c0-.6.5-1.1 1.1-1.1h3l1.4 1.5h5.4c.6 0 1.1.5 1.1 1.1v6.2c0 .6-.5 1.1-1.1 1.1H3.1c-.6 0-1.1-.5-1.1-1.1V4.6Z" stroke="currentColor" stroke-width="1.3" fill="none" stroke-linejoin="round"/><circle cx="6.4" cy="9.4" r="1" fill="currentColor"/><circle cx="9.6" cy="9.4" r="1" fill="currentColor"/>"#,
 };
 
-fn known(agent: &str, p: &Palette) -> Option<(&'static Icon, Color)> {
+#[derive(Clone, Copy)]
+enum Tint {
+    Ink,
+    Muted,
+    Fixed(Color),
+}
+
+impl Tint {
+    fn color(self, p: &Palette) -> Color {
+        match self {
+            Tint::Ink => p.text,
+            Tint::Muted => p.text_2,
+            Tint::Fixed(color) => color,
+        }
+    }
+}
+
+fn logo(agent: &str) -> Option<(&'static Icon, Tint)> {
     let a = agent.to_ascii_lowercase();
-    let ink = p.text;
     let mark = if a == "shared agents" {
-        (&SHARED_FOLDER, p.text_2)
+        (&SHARED_FOLDER, Tint::Muted)
     } else if a.contains("claude") {
-        (&logos::CLAUDE, oklch(0.68, 0.13, 42.0))
+        (&logos::CLAUDE, Tint::Fixed(oklch(0.68, 0.13, 42.0)))
     } else if a.contains("codex") || a.contains("openai") || a.contains("chatgpt") {
-        (&logos::OPENAI, ink)
+        (&logos::OPENAI, Tint::Ink)
     } else if a.contains("opencode") {
-        (&logos::OPENCODE, ink)
+        (&logos::OPENCODE, Tint::Ink)
     } else if a.contains("cursor") {
-        (&logos::CURSOR, ink)
+        (&logos::CURSOR, Tint::Ink)
     } else if a.contains("gemini") {
-        (&logos::GEMINI, oklch(0.66, 0.14, 285.0))
+        (&logos::GEMINI, Tint::Fixed(oklch(0.66, 0.14, 285.0)))
     } else if a.contains("copilot") {
-        (&logos::COPILOT, ink)
+        (&logos::COPILOT, Tint::Ink)
     } else if a.contains("windsurf") {
-        (&logos::WINDSURF, ink)
+        (&logos::WINDSURF, Tint::Ink)
     } else if a.contains("antigravity") || a == "agy" {
-        (&logos::ANTIGRAVITY, ink)
+        (&logos::ANTIGRAVITY, Tint::Ink)
     } else if a.contains("zed") {
-        (&logos::ZED, ink)
+        (&logos::ZED, Tint::Ink)
     } else {
         return None;
     };
@@ -108,7 +124,7 @@ pub fn model_mark(model: &str, subscription: &str, p: &Palette, size: f32, app: 
 }
 
 pub fn has_logo(agent: &str) -> bool {
-    known(agent, &crate::style::palette(true)).is_some()
+    logo(agent).is_some()
 }
 
 pub fn mark(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
@@ -116,8 +132,8 @@ pub fn mark(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
 }
 
 pub fn glyph(agent: &str, p: &Palette, size: f32, app: Option<&Image>) -> El {
-    if let Some((logo, color)) = known(agent, p) {
-        return icon(logo, size).color(color);
+    if let Some((sign, tint)) = logo(agent) {
+        return icon(sign, size).color(tint.color(p));
     }
     if let Some(img) = app.filter(|i| i.size().is_some()) {
         let s = size * 1.2;
@@ -142,7 +158,7 @@ fn initial_mark(name: &str, p: &Palette, size: f32) -> El {
 #[cfg(test)]
 mod tests {
     use super::ModelService::{Branded, Unbranded};
-    use super::model_service;
+    use super::{has_logo, model_service};
 
     #[test]
     fn models_map_to_the_service_they_come_from() {
@@ -153,6 +169,15 @@ mod tests {
         assert_eq!(model_service("sonnet"), Some(Branded("claude")));
         assert_eq!(model_service("gpt-6-sol"), Some(Branded("openai")));
         assert_eq!(model_service("o3-mini"), Some(Branded("openai")));
+    }
+
+    #[test]
+    fn agent_names_resolve_to_a_mark_without_building_a_palette() {
+        assert!(has_logo("Claude Code"));
+        assert!(has_logo("Codex"));
+        assert!(has_logo("openai/gpt-5"));
+        assert!(has_logo("agy"));
+        assert!(!has_logo("Opaque Tool"));
     }
 
     #[test]

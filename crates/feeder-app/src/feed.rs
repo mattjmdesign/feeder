@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 const ORB: f32 = 44.0;
 const COLUMN: f32 = 720.0;
 const SHOT_MAX_H: f32 = 520.0;
+const AVATAR: f32 = 28.0;
+const GUTTER: f32 = 12.0;
 
 pub fn visible_feed(s: &State) -> Vec<&FeedUpdate> {
     let query = s.search.project.text.trim();
@@ -41,7 +43,7 @@ fn copy_project_context(s: &mut State, id: i64, tx: &mut Tx) {
     }
 }
 
-fn rename_project(s: &mut State, tx: &mut Tx) {
+pub(crate) fn rename_project(s: &mut State, tx: &mut Tx) {
     if s.editors.editing.is_some() {
         s.commit_rename();
     } else {
@@ -49,61 +51,7 @@ fn rename_project(s: &mut State, tx: &mut Tx) {
     }
 }
 
-fn project_actions_menu(s: &State, id: i64, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El {
-    let Some(summary) = s.summary(id) else { return el() };
-    let archived = summary.project.archived;
-    let pinned = summary.project.pinned;
-    let unseen = summary.unseen();
-    let dots = row().gap(2.0).center_y().children((0..3).map(|_| action_dot(p))).a11y_hidden();
-    let trigger = Button::new("")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press(|s: &mut State| s.nav.project_menu_open = !s.nav.project_menu_open)
-        .build(k)
-        .key("project-menu-btn")
-        .label("Project actions")
-        .child(dots);
-    if !s.nav.project_menu_open {
-        return trigger;
-    }
-    let mut m = Menu::new("project-actions-menu")
-        .trigger(trigger)
-        .open(true)
-        .placement(Placement::BottomEnd)
-        .min_width(184.0)
-        .on_close(|s: &mut State| s.nav.project_menu_open = false);
-    if s.editors.editing.is_none() {
-        m = m.item(MenuItem::new("Rename").on_select_tx(|s: &mut State, tx: &mut Tx| {
-            s.nav.project_menu_open = false;
-            rename_project(s, tx);
-        }));
-    }
-    if unseen {
-        m = m.item(MenuItem::new("Mark as Read").on_select(move |s: &mut State| {
-            s.nav.project_menu_open = false;
-            s.mark_seen(id);
-        }));
-    }
-    m = m.item(MenuItem::new(if pinned { "Unpin" } else { "Pin to Front" }).on_select(move |s: &mut State| {
-        s.nav.project_menu_open = false;
-        s.set_pinned(id, !pinned);
-    }));
-    if let Some(path) = summary.project.path.clone() {
-        m = m.item(MenuItem::new("Show in Finder").on_select(move |s: &mut State| {
-            s.nav.project_menu_open = false;
-            crate::widgets::reveal_path(&path);
-        }));
-    }
-    let archive = if archived { "Unarchive" } else { "Archive" };
-    m.separator()
-        .item(MenuItem::new(archive).on_select(move |s: &mut State| {
-            s.nav.project_menu_open = false;
-            s.set_archived(id, !archived);
-        }))
-        .build(k, layer)
-}
-
-fn project_head_row(s: &State, id: i64, summary: &ProjectSummary, p: &Palette, k: &Kit, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+fn project_head_row(s: &State, id: i64, summary: &ProjectSummary, p: &Palette, k: &Kit, reduced_motion: bool) -> El {
     let archived = summary.project.archived;
     let pinned = summary.project.pinned;
     let count = if summary.updates == 1 { "1 update".to_string() } else { format!("{} updates", summary.updates) };
@@ -198,7 +146,6 @@ fn project_head_row(s: &State, id: i64, summary: &ProjectSummary, p: &Palette, k
                     .key("copy-context"),
             );
         }
-        actions = actions.child(project_actions_menu(s, id, p, k, layer));
     }
 
     let top =
@@ -215,7 +162,7 @@ pub fn project_content(s: &State, id: i64, p: &Palette, k: &Kit, reduced_motion:
     let Some(summary) = s.summary(id) else {
         return col().key("feed").w_full().max_w(COLUMN);
     };
-    let head = project_head_row(s, id, summary, p, k, reduced_motion, layer);
+    let head = project_head_row(s, id, summary, p, k, reduced_motion);
     let intro = intro_extras(s, p, k, summary, col().key("intro").w_full().pb(20.0).child(head));
 
     let mut timeline = col().key("timeline").w_full();
@@ -228,18 +175,22 @@ pub fn project_content(s: &State, id: i64, p: &Palette, k: &Kit, reduced_motion:
         let visible = visible_feed(s);
         let menu = s.nav.post_menu.filter(|mid| visible.iter().any(|u| u.id == *mid)).map(|mid| (mid, post_menu(mid, p, k, layer)));
         struct PostRow {
+            src: usize,
             id: i64,
             key: String,
             starts_day: bool,
         }
         if !visible.is_empty() {
             let mut prev_day: Option<i64> = None;
+            let mut cursor = 0_usize;
             let post_rows: Rc<[PostRow]> = visible
                 .iter()
                 .map(|u| {
                     let dk = day_key(u.created_at);
                     let starts_day = prev_day.replace(dk) != Some(dk);
-                    PostRow { id: u.id, key: format!("u-{}", u.id), starts_day }
+                    let src = s.feed.iter().skip(cursor).position(|f| f.id == u.id).map_or(s.feed.len(), |at| cursor + at);
+                    cursor = src.saturating_add(1);
+                    PostRow { src, id: u.id, key: format!("u-{}", u.id), starts_day }
                 })
                 .collect();
             let keys = post_rows.clone();
@@ -255,14 +206,20 @@ pub fn project_content(s: &State, id: i64, p: &Palette, k: &Kit, reduced_motion:
                     move |_: &State, i| keys[i].key.clone().into(),
                     move |s: &State, i| {
                         let row_info = &post_rows[i];
-                        let Some(u) = s.feed.iter().find(|u| u.id == row_info.id) else { return el() };
+                        let Some(u) = s.feed.get(row_info.src).filter(|u| u.id == row_info.id) else { return el() };
                         let Some(summary) = s.summary(id) else { return el() };
                         let menu_trigger = menu.as_ref().filter(|(mid, _)| *mid == row_info.id).map(|(_, trigger)| trigger.clone());
                         let mut row_el = col().w_full();
                         if row_info.starts_day {
                             row_el = row_el.child(day_divider(&day_label(u.created_at, s.now), &row_p, i > 0));
                         }
-                        row_el.child(entry(s, (&row_p, &row_k, &row_md), u, &summary.project.orb, i == 0, menu_trigger))
+                        row_el.child(update_card(
+                            s,
+                            (&row_p, &row_k, &row_md),
+                            u,
+                            CardHeader::Project { orb: &summary.project.orb, latest: i == 0 },
+                            menu_trigger,
+                        ))
                     },
                 )
                 .on_visible_rows(|s: &mut State, range| {
@@ -802,30 +759,35 @@ pub fn notebook_link(s: &State, p: &Palette, update_id: i64) -> Option<El> {
     )
 }
 
-fn entry(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate, orb: &Orb, latest: bool, menu_trigger: Option<El>) -> El {
-    let accent = orb::accent(orb);
-    let selected = s.nav.feed_selected == Some(u.id);
+#[derive(Clone, Copy)]
+pub(crate) enum CardHeader<'a> {
+    Project { orb: &'a Orb, latest: bool },
+    Feed { summary: &'a ProjectSummary },
+}
 
-    let who = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 16.0))
-        .child(text(u.agent.clone()).font(style::AGENT).color(p.text))
-        .child(text("·").font(style::META).color(p.text_3))
-        .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3))
-        .child(rune::spacer())
-        .child(update_actions(s, p, u, false, menu_trigger));
+pub(crate) fn update_card(
+    s: &State,
+    (p, k, md): (&Palette, &Kit, &MarkdownStyle),
+    u: &FeedUpdate,
+    header: CardHeader<'_>,
+    menu_trigger: Option<El>,
+) -> El {
+    let strong = match header {
+        CardHeader::Project { latest, .. } => latest,
+        CardHeader::Feed { .. } => true,
+    };
 
     let mut tags = row().w_full().flex_wrap().gap(6.0).center_y();
     let mut has_tags = false;
-    if let Some(pill) = branch_pill_clickable(s, p, u.branch.as_deref()) {
-        tags = tags.child(pill);
-        has_tags = true;
-    }
-    if let Some(diff) = diff_badge(p, u.diff_stat.as_deref()) {
-        tags = tags.child(diff);
-        has_tags = true;
+    if let CardHeader::Project { .. } = header {
+        if let Some(pill) = branch_pill_clickable(s, p, u.branch.as_deref()) {
+            tags = tags.child(pill);
+            has_tags = true;
+        }
+        if let Some(diff) = diff_badge(p, u.diff_stat.as_deref()) {
+            tags = tags.child(diff);
+            has_tags = true;
+        }
     }
     for badge in card_attention_tags(s, p, u) {
         tags = tags.child(badge);
@@ -835,32 +797,147 @@ fn entry(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate
         tags = tags.child(flag);
         has_tags = true;
     }
+    let body = edit_or_body(s, p, k, md, u, strong);
 
-    let border_color = if selected { accent.alpha(0.75) } else { p.hairline };
-    let mut card = col()
-        .w_full()
-        .min_w(0.0)
-        .gap(12.0)
-        .padding(20.0)
-        .radius(14.0)
-        .fill(p.card)
-        .border(if selected { 1.5 } else { 1.0 }, border_color)
-        .child(who);
-    if has_tags {
-        card = card.child(tags);
-    }
-    card = card.child(rune::rule(1.0, p.hairline)).child(edit_or_body(s, p, k, md, u, latest));
-    if let Some(media) = media_view(s, p, u, COLUMN - 40.0) {
-        card = card.child(media);
-    }
-    if let Some(link) = notebook_link(s, p, u.id) {
-        card = card.child(row().w_full().child(link));
-    }
-    if let Some(replies) = replies_section(s, p, k, u) {
-        card = card.child(replies);
-    }
+    match header {
+        CardHeader::Project { orb, .. } => {
+            let selected = s.nav.feed_selected == Some(u.id);
+            let accent = orb::accent(orb);
+            let who = row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 16.0))
+                .child(text(u.agent.clone()).font(style::AGENT).color(p.text))
+                .child(text("·").font(style::META).color(p.text_3))
+                .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3))
+                .child(rune::spacer())
+                .child(update_actions(s, p, u, false, menu_trigger));
+            let mut card = col()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .padding(20.0)
+                .radius(14.0)
+                .fill(p.card)
+                .border(if selected { 1.5 } else { 1.0 }, if selected { accent.alpha(0.75) } else { p.hairline })
+                .child(who);
+            if has_tags {
+                card = card.child(tags);
+            }
+            card = card.child(rune::rule(1.0, p.hairline)).child(body);
+            if let Some(media) = media_view(s, p, u, COLUMN - 40.0) {
+                card = card.child(media);
+            }
+            if let Some(link) = notebook_link(s, p, u.id) {
+                card = card.child(row().w_full().child(link));
+            }
+            if let Some(replies) = replies_section(s, p, k, u) {
+                card = card.child(replies);
+            }
+            el().w_full().pb(12.0).child(card)
+        }
+        CardHeader::Feed { summary } => {
+            let uid = u.id;
+            let id = summary.project.id;
+            let selected = s.nav.timeline_selected == Some(uid);
+            let accent = orb::accent(&summary.project.orb);
+            let open_project = |key: &str, child: El| {
+                row()
+                    .key(key.to_string())
+                    .role("button")
+                    .label(format!("Open {}", summary.project.name))
+                    .focusable(true)
+                    .cursor(Cursor::Pointer)
+                    .on_press(move |s: &mut State| s.open_project(id))
+                    .child(child)
+            };
+            let avatar = open_project("avatar", memo(format!("t-orb-{uid}"), id, || orb::orb(&summary.project.orb, AVATAR)))
+                .size(AVATAR, AVATAR)
+                .press_scale(0.96);
 
-    el().w_full().pb(12.0).child(card)
+            let mut head = row()
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(open_project("project", text(summary.project.name.clone()).font(style::NAME).color(p.text).truncate()).shrink())
+                .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 14.0))
+                .child(text(u.agent.clone()).font(style::META).color(p.text_2).truncate().shrink())
+                .child(action_dot(p))
+                .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3));
+            head = head.child(rune::spacer()).child(update_actions(s, p, u, true, menu_trigger));
+
+            let mut words = col().grow(1.0).min_w(0.0).gap(8.0).child(head);
+            if has_tags {
+                words = words.child(tags);
+            }
+            words = words.child(body);
+            if let Some(media) = media_view(s, p, u, COLUMN - 36.0 - AVATAR - GUTTER) {
+                words = words.child(media);
+            }
+            if let Some(footer) = feed_footer(s, p, u) {
+                words = words.child(footer);
+            }
+
+            row()
+                .w_full()
+                .gap(GUTTER)
+                .items_start()
+                .px(18.0)
+                .py(16.0)
+                .radius(12.0)
+                .fill(p.card)
+                .border(if selected { 1.5 } else { 1.0 }, if selected { accent.alpha(0.75) } else { p.hairline })
+                .hover(p.hover)
+                .child(avatar)
+                .child(words)
+        }
+    }
+}
+
+fn feed_footer(s: &State, p: &Palette, u: &FeedUpdate) -> Option<El> {
+    let diff = u.diff_stat.as_deref().map(str::trim).filter(|d| !d.is_empty());
+    let link = notebook_link(s, p, u.id);
+    let reply_count = s.replies.get(&u.id).map_or(0, Vec::len);
+    let reply_link = (reply_count > 0).then(|| {
+        let label = if reply_count == 1 { "1 reply".to_string() } else { format!("{reply_count} replies") };
+        let (uid, pid) = (u.id, u.project_id);
+        row()
+            .key(format!("t-replies-{uid}"))
+            .role("button")
+            .label(format!("{label}, open thread"))
+            .focusable(true)
+            .center_y()
+            .cursor(Cursor::Pointer)
+            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
+                s.open_project_at(pid, Some(uid));
+                s.start_reply(uid, tx);
+            })
+            .child(text(label).font(style::META).color(p.text_2))
+    });
+    if reply_link.is_none() && diff.is_none() && link.is_none() {
+        return None;
+    }
+    let mut r = row().w_full().gap(8.0).center_y();
+    let mut has_item = false;
+    if let Some(reply_link) = reply_link {
+        r = r.child(reply_link);
+        has_item = true;
+    }
+    if let Some(diff) = diff {
+        if has_item {
+            r = r.child(action_dot(p));
+        }
+        r = r.child(text(diff.to_string()).font(style::META).color(p.text_3).truncate().max_w(220.0));
+        has_item = true;
+    }
+    if let Some(link) = link {
+        if has_item {
+            r = r.child(action_dot(p));
+        }
+        r = r.child(link);
+    }
+    Some(r)
 }
 
 pub fn edit_or_body(s: &State, p: &Palette, k: &Kit, md: &MarkdownStyle, u: &FeedUpdate, strong: bool) -> El {
@@ -914,11 +991,13 @@ pub fn edit_or_body(s: &State, p: &Palette, k: &Kit, md: &MarkdownStyle, u: &Fee
 }
 
 pub fn body(p: &Palette, md: &MarkdownStyle, u: &FeedUpdate, strong: bool) -> El {
-    let mut body = col().w_full().gap(11.0);
+    let mut body = col().w_full().gap(10.0);
     for (i, section) in prose::sections(&u.body).into_iter().enumerate() {
-        let mut block = col().key(format!("s{i}")).w_full().gap(4.0);
-        if let Some(label) = section.label {
-            block = block.child(text(label.to_uppercase()).font(style::LABEL).color(p.text_3));
+        let mut block = col().key(format!("s{i}")).w_full().gap(3.0);
+        if let Some(label) = section.label
+            && !(i == 0 && label.eq_ignore_ascii_case("done"))
+        {
+            block = block.child(text(prose::sentence_case(&label)).font(style::META).color(p.text_3));
         }
         let rendered = Markdown::new(section.markdown)
             .selectable(true)

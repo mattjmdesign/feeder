@@ -2,22 +2,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use feeder_core::{FeedUpdate, ProjectSummary, ago, day_key, day_label};
-use rune::{Cursor, El, GrowthSpec, Icon, Key, KeyEvent, ScrollPos, ScrollSpec, Transition, Tx, col, el, memo, row, text};
+use feeder_core::{FeedUpdate, ProjectSummary, day_key, day_label};
+use rune::{Cursor, El, GrowthSpec, Icon, Key, KeyEvent, ScrollPos, ScrollSpec, Transition, Tx, col, el, row, text};
 use rune_kit::shell::{SidebarPeek, SidebarToggle};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, Divider, Kit, MarkdownStyle, MenuItem, SidebarHeader, SidebarRow, Spinner, SplitView, TextInput,
-    Toolbar, context_menu, scroll_bar,
+    Button, ButtonVariant, ControlSize, Divider, Kit, MenuItem, SidebarHeader, SidebarRow, Spinner, SplitView, TextInput, Toolbar,
+    context_menu, scroll_bar,
 };
 
 use crate::notebook::CRUMB_PAD;
 use crate::style::{self, Palette};
 use crate::watch::TIMELINE_PAGE;
-use crate::{HomeFilter, State, agents, feed, home, orb};
+use crate::{HomeFilter, State, feed, home, orb};
 
 const FEED_MAX_W: f32 = 720.0;
-const AVATAR: f32 = 28.0;
-const GUTTER: f32 = 12.0;
 const PRELOAD: f32 = 1200.0;
 
 pub(crate) static ALL_ACTIVITY_ICON: Icon = Icon {
@@ -299,6 +297,12 @@ fn project_sidebar_row(s: &State, summary: &ProjectSummary, p: &Palette, k: &Kit
     let point = s.nav.orb_menu.and_then(|(mid, ptr)| (mid == id).then_some(ptr));
     let mut ctx =
         context_menu(format!("orb-ctx-{id}"), row_el, point).item(MenuItem::new("Open").on_select(move |s: &mut State| s.open_project(id)));
+    if s.editors.editing.is_none() {
+        ctx = ctx.item(MenuItem::new("Rename").on_select_tx(move |s: &mut State, tx: &mut Tx| {
+            s.open_project(id);
+            feed::rename_project(s, tx);
+        }));
+    }
     if unseen {
         ctx = ctx.item(MenuItem::new("Mark as Read").on_select(move |s: &mut State| s.mark_seen(id)));
     }
@@ -445,6 +449,7 @@ fn all_activity_view(s: &State, p: &Palette, k: &Kit, layer: &mut Vec<El>) -> El
 }
 
 struct PostRow {
+    src: usize,
     id: i64,
     key: String,
     starts_day: bool,
@@ -452,11 +457,15 @@ struct PostRow {
 
 fn posts(s: &State, p: &Palette, k: &Kit, visible: &[(&FeedUpdate, &ProjectSummary)], layer: &mut Vec<El>) -> El {
     let mut previous_day = None;
+    let mut cursor = 0_usize;
+    let (_, source) = s.timeline_source();
     let rows: Rc<[PostRow]> = visible
         .iter()
         .map(|(update, _)| {
             let day = day_key(update.created_at);
-            PostRow { id: update.id, key: format!("t-{}", update.id), starts_day: previous_day.replace(day) != Some(day) }
+            let src = source.iter().skip(cursor).position(|u| u.id == update.id).map_or(source.len(), |at| cursor + at);
+            cursor = src.saturating_add(1);
+            PostRow { src, id: update.id, key: format!("t-{}", update.id), starts_day: previous_day.replace(day) != Some(day) }
         })
         .collect();
     let keys = rows.clone();
@@ -473,16 +482,15 @@ fn posts(s: &State, p: &Palette, k: &Kit, visible: &[(&FeedUpdate, &ProjectSumma
             240.0,
             move |_: &State, i| keys[i].key.clone().into(),
             move |s: &State, i| {
-                let PostRow { id, starts_day, .. } = rows[i];
-                let (_, source) = s.timeline_source();
-                let Some(u) = source.iter().find(|u| u.id == id) else { return el() };
+                let PostRow { id, src, starts_day, .. } = rows[i];
+                let Some(u) = s.timeline_source().1.get(src).filter(|u| u.id == id) else { return el() };
                 let Some(summary) = s.summary(u.project_id) else { return el() };
                 let menu_trigger = menu.as_ref().filter(|(menu_id, _)| *menu_id == id).map(|(_, trigger)| trigger.clone());
                 let mut item = col().w_full().gap(10.0);
                 if starts_day {
                     item = item.child(feed::day_divider(&day_label(u.created_at, s.now), &p, i > 0));
                 }
-                item.child(post(s, (&p, &k, &md), u, summary, menu_trigger))
+                item.child(feed::update_card(s, (&p, &k, &md), u, feed::CardHeader::Feed { summary }, menu_trigger))
             },
         )
         .on_visible_rows(|s: &mut State, range| {
@@ -610,137 +618,4 @@ fn working_now(s: &State, p: &Palette, k: &Kit) -> Option<El> {
         );
     }
     Some(rows)
-}
-
-fn post(s: &State, (p, k, md): (&Palette, &Kit, &MarkdownStyle), u: &FeedUpdate, summary: &ProjectSummary, menu_trigger: Option<El>) -> El {
-    let id = summary.project.id;
-    let uid = u.id;
-    let selected = s.nav.timeline_selected == Some(uid);
-    let accent = orb::accent(&summary.project.orb);
-    let open_project = |key: &str, child: El| {
-        row()
-            .key(key.to_string())
-            .role("button")
-            .label(format!("Open {}", summary.project.name))
-            .focusable(true)
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut State| s.open_project(id))
-            .child(child)
-    };
-    let avatar = open_project("avatar", memo(format!("t-orb-{uid}"), id, || orb::orb(&summary.project.orb, AVATAR)))
-        .size(AVATAR, AVATAR)
-        .press_scale(0.96);
-
-    let mut header = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(open_project("project", text(summary.project.name.clone()).font(style::NAME).color(p.text).truncate()).shrink())
-        .child(agents::post_mark(s, &u.agent, u.via.as_deref(), p, 14.0))
-        .child(text(u.agent.clone()).font(style::META).color(p.text_2).truncate().shrink())
-        .child(feed::action_dot(p))
-        .child(text(ago(u.created_at, s.now)).font(style::META).color(p.text_3));
-    header = header.child(rune::spacer()).child(feed::update_actions(s, p, u, true, menu_trigger));
-
-    let mut words = col().grow(1.0).min_w(0.0).gap(8.0).child(header);
-    let mut attention = feed::card_attention_tags(s, p, u);
-    attention.extend(feed::flag_pill(s, p, u));
-    if !attention.is_empty() {
-        let mut tags = row().gap(6.0).center_y();
-        for tag in attention {
-            tags = tags.child(tag);
-        }
-        words = words.child(tags);
-    }
-    words = words.child(if s.editors.editing_update == Some(uid) {
-        feed::edit_or_body(s, p, k, md, u, true)
-    } else {
-        memo(format!("t-body-{uid}"), (p.dark, &u.body), || post_body(p, md, u))
-    });
-    if let Some(media) = feed::media_view(s, p, u, FEED_MAX_W - 36.0 - AVATAR - GUTTER) {
-        words = words.child(media);
-    }
-    if let Some(footer) = post_footer(s, p, u) {
-        words = words.child(footer);
-    }
-
-    row()
-        .w_full()
-        .gap(GUTTER)
-        .items_start()
-        .px(18.0)
-        .py(16.0)
-        .radius(12.0)
-        .fill(p.card)
-        .border(if selected { 1.5 } else { 1.0 }, if selected { accent.alpha(0.75) } else { p.hairline })
-        .hover(p.hover)
-        .child(avatar)
-        .child(words)
-}
-
-fn post_body(p: &Palette, md: &MarkdownStyle, u: &FeedUpdate) -> El {
-    let mut body = col().w_full().gap(10.0);
-    for (i, section) in crate::prose::sections(&u.body).into_iter().enumerate() {
-        let rendered = rune_kit::Markdown::new(section.markdown)
-            .selectable(true)
-            .on_link_tx(|s: &mut State, url: &str, tx: &mut Tx| {
-                if !s.open_feeder_url(url) {
-                    let _ = tx.open_url(url);
-                }
-            })
-            .render(md);
-        let mut block = col().key(format!("s{i}")).w_full().gap(3.0);
-        if let Some(label) = section.label
-            && !(i == 0 && label.eq_ignore_ascii_case("done"))
-        {
-            block = block.child(text(crate::prose::sentence_case(&label)).font(style::META).color(p.text_3));
-        }
-        body = body.child(block.child(rendered));
-    }
-    body
-}
-
-fn post_footer(s: &State, p: &Palette, u: &FeedUpdate) -> Option<El> {
-    let diff = u.diff_stat.as_deref().map(str::trim).filter(|d| !d.is_empty());
-    let link = feed::notebook_link(s, p, u.id);
-    let reply_count = s.replies.get(&u.id).map_or(0, Vec::len);
-    let reply_link = (reply_count > 0).then(|| {
-        let label = if reply_count == 1 { "1 reply".to_string() } else { format!("{reply_count} replies") };
-        let (uid, pid) = (u.id, u.project_id);
-        row()
-            .key(format!("t-replies-{uid}"))
-            .role("button")
-            .label(format!("{label}, open thread"))
-            .focusable(true)
-            .center_y()
-            .cursor(Cursor::Pointer)
-            .on_press_tx(move |s: &mut State, tx: &mut Tx| {
-                s.open_project_at(pid, Some(uid));
-                s.start_reply(uid, tx);
-            })
-            .child(text(label).font(style::META).color(p.text_2))
-    });
-    if reply_link.is_none() && diff.is_none() && link.is_none() {
-        return None;
-    }
-    let mut r = row().w_full().gap(8.0).center_y();
-    let mut has_item = false;
-    if let Some(reply_link) = reply_link {
-        r = r.child(reply_link);
-        has_item = true;
-    }
-    if let Some(diff) = diff {
-        if has_item {
-            r = r.child(feed::action_dot(p));
-        }
-        r = r.child(text(diff.to_string()).font(style::META).color(p.text_3).truncate().max_w(220.0));
-        has_item = true;
-    }
-    if let Some(link) = link {
-        if has_item {
-            r = r.child(feed::action_dot(p));
-        }
-        r = r.child(link);
-    }
-    Some(r)
 }
